@@ -5,8 +5,8 @@ use std::ops::Bound;
 use crate::error::DBError;
 use crate::sql::parser::{CompareOp, Predicate, RawPartitionBound, RawRangeBoundValue};
 use crate::sql::types::{
-    KeyCodec, PartitionBound, PartitionInfo, PartitionStrategy, RangeBoundValue, SqlType, SqlValue,
-    TableSchema, cmp_values, coerce_literal, eq_values,
+    IndexDef, KeyCodec, PartitionBound, PartitionInfo, PartitionStrategy, RangeBoundValue, SqlType,
+    SqlValue, TableSchema, cmp_values, coerce_literal, eq_values,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -15,6 +15,13 @@ pub enum ScanAccess {
     RangeScan {
         start: Bound<Vec<u8>>,
         end: Bound<Vec<u8>>,
+    },
+    IndexScan {
+        index_name: String,
+        index_file_id: u64,
+        start: Bound<Vec<u8>>,
+        end: Bound<Vec<u8>>,
+        order_matches: bool,
     },
     FullScan,
 }
@@ -371,6 +378,15 @@ pub fn plan_select(
     target_child: Option<&str>,
     filter: Option<&Predicate>,
 ) -> Result<ExplainPlan, DBError> {
+    plan_select_with_order(schema, target_child, filter, &[])
+}
+
+pub fn plan_select_with_order(
+    schema: &TableSchema,
+    target_child: Option<&str>,
+    filter: Option<&Predicate>,
+    order_by: &[(usize, bool, bool)],
+) -> Result<ExplainPlan, DBError> {
     let nnf = match filter {
         Some(pred) => {
             validate_predicate(schema, pred)?;
@@ -398,12 +414,14 @@ pub fn plan_select(
             .filter(|p| p.name != child_name)
             .map(|p| p.name.clone())
             .collect();
+        let chosen_access =
+            maybe_choose_index_access(schema, child.file_id, access, nnf.as_ref(), order_by)?;
         return Ok(ExplainPlan {
             table: schema.name.clone(),
             scanned_partitions: vec![PartitionScanPlan {
                 partition_name: child.name.clone(),
                 file_id: child.file_id,
-                access,
+                access: chosen_access,
             }],
             pruned_partitions,
         });
@@ -413,12 +431,14 @@ pub fn plan_select(
         let file_id = schema.unpartitioned_file_id.ok_or_else(|| {
             DBError::StorageError(format!("table {} has no storage file", schema.name))
         })?;
+        let chosen_access =
+            maybe_choose_index_access(schema, file_id, access, nnf.as_ref(), order_by)?;
         return Ok(ExplainPlan {
             table: schema.name.clone(),
             scanned_partitions: vec![PartitionScanPlan {
                 partition_name: schema.name.clone(),
                 file_id,
-                access,
+                access: chosen_access,
             }],
             pruned_partitions: Vec::new(),
         });
@@ -457,10 +477,17 @@ pub fn plan_select(
         {
             pruned_partitions.push(part.name.clone());
         } else {
+            let chosen_access = maybe_choose_index_access(
+                schema,
+                part.file_id,
+                access.clone(),
+                nnf.as_ref(),
+                order_by,
+            )?;
             scanned_partitions.push(PartitionScanPlan {
                 partition_name: part.name.clone(),
                 file_id: part.file_id,
-                access: access.clone(),
+                access: chosen_access,
             });
         }
     }
@@ -1303,6 +1330,362 @@ fn byte_bounds_ordered(start: &Bound<Vec<u8>>, end: &Bound<Vec<u8>>) -> bool {
     }
 }
 
+fn maybe_choose_index_access(
+    schema: &TableSchema,
+    data_file_id: u64,
+    pk_access: ScanAccess,
+    nnf: Option<&Nnf>,
+    order_by: &[(usize, bool, bool)],
+) -> Result<ScanAccess, DBError> {
+    if matches!(pk_access, ScanAccess::PointLookup(_)) || schema.indexes.is_empty() {
+        return Ok(pk_access);
+    }
+    let Some(expr) = nnf else {
+        return Ok(pk_access);
+    };
+    let mut bounds_by_col = BTreeMap::new();
+    collect_top_level_bounds(expr, &mut bounds_by_col);
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(expr, &mut conjuncts);
+
+    let (pk_matched_cols, pk_order_matches) = match &pk_access {
+        ScanAccess::FullScan => (0, false),
+        ScanAccess::RangeScan { .. } => {
+            count_key_matches(schema, &schema.primary_key, &bounds_by_col, order_by)
+        }
+        ScanAccess::PointLookup(_) | ScanAccess::IndexScan { .. } => return Ok(pk_access),
+    };
+
+    let mut best: Option<(usize, bool, ScanAccess)> = None;
+    for index in &schema.indexes {
+        let Some(&index_file_id) = index.partition_files.get(&data_file_id) else {
+            continue;
+        };
+        let Some((matched_cols, order_matches, candidate)) = plan_index_candidate(
+            schema,
+            index,
+            index_file_id,
+            &bounds_by_col,
+            &conjuncts,
+            order_by,
+        )?
+        else {
+            continue;
+        };
+        let beats_pk = matched_cols > pk_matched_cols
+            || (matched_cols == pk_matched_cols && order_matches && !pk_order_matches);
+        if !beats_pk {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some((best_matched, best_order, _)) => {
+                matched_cols > *best_matched
+                    || (matched_cols == *best_matched && order_matches && !*best_order)
+            }
+        };
+        if replace {
+            best = Some((matched_cols, order_matches, candidate));
+        }
+    }
+
+    Ok(best.map(|(_, _, access)| access).unwrap_or(pk_access))
+}
+
+fn count_key_matches(
+    schema: &TableSchema,
+    key_cols: &[String],
+    bounds_by_col: &BTreeMap<&str, ColumnKeyBounds>,
+    order_by: &[(usize, bool, bool)],
+) -> (usize, bool) {
+    let mut eq_len = 0usize;
+    for col_name in key_cols {
+        let Some(col_def) = schema.column(col_name) else {
+            break;
+        };
+        if col_def.data_type == SqlType::Double {
+            break;
+        }
+        match bounds_by_col.get(col_name.as_str()) {
+            Some(cb) if !cb.conflicting_eq && cb.eq.is_some() => eq_len += 1,
+            _ => break,
+        }
+    }
+    let has_next_range = key_cols
+        .get(eq_len)
+        .and_then(|next_col| {
+            let col_def = schema.column(next_col)?;
+            if col_def.data_type == SqlType::Double {
+                return None;
+            }
+            bounds_by_col.get(next_col.as_str())
+        })
+        .map(|cb| cb.lower.is_some() || cb.upper.is_some())
+        .unwrap_or(false);
+    let order_matches = !order_by.is_empty()
+        && order_by.len() <= key_cols.len().saturating_sub(eq_len)
+        && order_by.iter().enumerate().all(|(offset, &(col_idx, asc, _))| {
+            asc && schema
+                .columns
+                .get(col_idx)
+                .map(|c| c.name.as_str() == key_cols[eq_len + offset].as_str())
+                .unwrap_or(false)
+        });
+    (eq_len + usize::from(has_next_range), order_matches)
+}
+
+fn collect_and_conjuncts<'a>(nnf: &'a Nnf, out: &mut Vec<&'a Nnf>) {
+    match nnf {
+        Nnf::And(left, right) => {
+            collect_and_conjuncts(left, out);
+            collect_and_conjuncts(right, out);
+        }
+        other => out.push(other),
+    }
+}
+
+fn match_gt_compare<'a>(nnf: &'a Nnf, target_col: &str) -> Option<&'a SqlValue> {
+    match nnf {
+        Nnf::Compare {
+            column,
+            op: CompareOp::Gt,
+            value,
+        } if column == target_col => Some(value),
+        _ => None,
+    }
+}
+
+fn match_eq_and_gt<'a>(nnf: &'a Nnf, col1: &str, col2: &str) -> Option<(&'a SqlValue, &'a SqlValue)> {
+    let Nnf::And(left, right) = nnf else {
+        return None;
+    };
+    let check_pair = |eq_side: &'a Nnf, gt_side: &'a Nnf| -> Option<(&'a SqlValue, &'a SqlValue)> {
+        let Nnf::Compare {
+            column: c1,
+            op: CompareOp::Eq,
+            value: v1,
+        } = eq_side
+        else {
+            return None;
+        };
+        let Nnf::Compare {
+            column: c2,
+            op: CompareOp::Gt,
+            value: v2,
+        } = gt_side
+        else {
+            return None;
+        };
+        if c1 == col1 && c2 == col2 {
+            Some((v1, v2))
+        } else {
+            None
+        }
+    };
+    check_pair(left, right).or_else(|| check_pair(right, left))
+}
+
+fn extract_keyset_cursor(
+    conjuncts: &[&Nnf],
+    col1: &str,
+    col2: &str,
+) -> Option<(SqlValue, SqlValue)> {
+    for conjunct in conjuncts {
+        let Nnf::Or(left, right) = conjunct else {
+            continue;
+        };
+        if let (Some(gt1), Some((eq1, gt2))) =
+            (match_gt_compare(left, col1), match_eq_and_gt(right, col1, col2))
+            && eq_values(gt1, eq1)
+        {
+            return Some((gt1.clone(), gt2.clone()));
+        }
+        if let (Some(gt1), Some((eq1, gt2))) =
+            (match_gt_compare(right, col1), match_eq_and_gt(left, col1, col2))
+            && eq_values(gt1, eq1)
+        {
+            return Some((gt1.clone(), gt2.clone()));
+        }
+    }
+    None
+}
+
+fn plan_index_candidate(
+    schema: &TableSchema,
+    index: &IndexDef,
+    index_file_id: u64,
+    bounds_by_col: &BTreeMap<&str, ColumnKeyBounds>,
+    conjuncts: &[&Nnf],
+    order_by: &[(usize, bool, bool)],
+) -> Result<Option<(usize, bool, ScanAccess)>, DBError> {
+    if index.columns.is_empty() {
+        return Ok(None);
+    }
+
+    let mut eq_values = Vec::new();
+    for col_name in &index.columns {
+        let Some(col_def) = schema.column(col_name) else {
+            return Ok(None);
+        };
+        if col_def.data_type == SqlType::Double {
+            break;
+        }
+        match bounds_by_col.get(col_name.as_str()) {
+            Some(cb) if !cb.conflicting_eq => {
+                if let Some(eq_val) = &cb.eq {
+                    eq_values.push(eq_val.clone());
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    let eq_len = eq_values.len();
+    let order_matches = !order_by.is_empty()
+        && order_by.len() <= index.columns.len().saturating_sub(eq_len)
+        && order_by.iter().enumerate().all(|(offset, &(col_idx, asc, _))| {
+            asc && schema
+                .columns
+                .get(col_idx)
+                .map(|c| c.name.as_str() == index.columns[eq_len + offset].as_str())
+                .unwrap_or(false)
+        });
+
+    let prefix_bytes = if eq_len == 0 {
+        Vec::new()
+    } else {
+        KeyCodec::encode_nullable_key(&eq_values)?
+    };
+    let prefix_end = if eq_len == 0 {
+        Bound::Unbounded
+    } else {
+        match KeyCodec::encode_prefix_upper_bound(&prefix_bytes) {
+            Some(upper) => Bound::Excluded(upper),
+            None => Bound::Unbounded,
+        }
+    };
+
+    if eq_len + 1 < index.columns.len() {
+        let col1 = &index.columns[eq_len];
+        let col2 = &index.columns[eq_len + 1];
+        let col1_ok = schema
+            .column(col1)
+            .map(|c| c.data_type != SqlType::Double)
+            .unwrap_or(false);
+        let col2_ok = schema
+            .column(col2)
+            .map(|c| c.data_type != SqlType::Double)
+            .unwrap_or(false);
+        if col1_ok && col2_ok
+            && let Some((v1, v2)) = extract_keyset_cursor(conjuncts, col1, col2)
+        {
+            let mut cursor_vals = eq_values.clone();
+            cursor_vals.push(v1);
+            cursor_vals.push(v2);
+            let cursor_bytes = KeyCodec::encode_nullable_key(&cursor_vals)?;
+            let start = match KeyCodec::encode_prefix_upper_bound(&cursor_bytes) {
+                Some(upper) => Bound::Included(upper),
+                None => Bound::Excluded(cursor_bytes),
+            };
+            if byte_bounds_ordered(&start, &prefix_end) {
+                return Ok(Some((
+                    eq_len + 2,
+                    order_matches,
+                    ScanAccess::IndexScan {
+                        index_name: index.name.clone(),
+                        index_file_id,
+                        start,
+                        end: prefix_end,
+                        order_matches,
+                    },
+                )));
+            }
+        }
+    }
+
+    let next_bounds = if eq_len < index.columns.len() {
+        let next_col = &index.columns[eq_len];
+        let next_ok = schema
+            .column(next_col)
+            .map(|c| c.data_type != SqlType::Double)
+            .unwrap_or(false);
+        if next_ok {
+            bounds_by_col.get(next_col.as_str())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let next_lower = next_bounds.and_then(|cb| cb.lower.as_ref());
+    let next_upper = next_bounds.and_then(|cb| cb.upper.as_ref());
+    let matched_cols = eq_len + usize::from(next_lower.is_some() || next_upper.is_some());
+    if matched_cols == 0 {
+        return Ok(None);
+    }
+
+    let start = match next_lower {
+        None | Some(Bound::Unbounded) => {
+            if eq_len == 0 {
+                Bound::Unbounded
+            } else {
+                Bound::Included(prefix_bytes.clone())
+            }
+        }
+        Some(Bound::Included(val)) => {
+            let mut key_vals = eq_values.clone();
+            key_vals.push(val.clone());
+            Bound::Included(KeyCodec::encode_nullable_key(&key_vals)?)
+        }
+        Some(Bound::Excluded(val)) => {
+            let mut key_vals = eq_values.clone();
+            key_vals.push(val.clone());
+            let encoded = KeyCodec::encode_nullable_key(&key_vals)?;
+            match KeyCodec::encode_prefix_upper_bound(&encoded) {
+                Some(upper) => Bound::Included(upper),
+                None => Bound::Excluded(encoded),
+            }
+        }
+    };
+
+    let end = match next_upper {
+        None | Some(Bound::Unbounded) => prefix_end,
+        Some(Bound::Excluded(val)) => {
+            let mut key_vals = eq_values;
+            key_vals.push(val.clone());
+            Bound::Excluded(KeyCodec::encode_nullable_key(&key_vals)?)
+        }
+        Some(Bound::Included(val)) => {
+            let mut key_vals = eq_values;
+            key_vals.push(val.clone());
+            let encoded = KeyCodec::encode_nullable_key(&key_vals)?;
+            match KeyCodec::encode_prefix_upper_bound(&encoded) {
+                Some(upper) => Bound::Excluded(upper),
+                None => Bound::Unbounded,
+            }
+        }
+    };
+
+    if !byte_bounds_ordered(&start, &end) {
+        return Ok(None);
+    }
+
+    Ok(Some((
+        matched_cols,
+        order_matches,
+        ScanAccess::IndexScan {
+            index_name: index.name.clone(),
+            index_file_id,
+            start,
+            end,
+            order_matches,
+        },
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1358,6 +1741,7 @@ mod tests {
                     bound: PartitionBound::Default,
                 },
             ],
+            indexes: Vec::new(),
         }
     }
 
@@ -1406,6 +1790,7 @@ mod tests {
                     bound: PartitionBound::Default,
                 },
             ],
+            indexes: Vec::new(),
         }
     }
 
@@ -1713,6 +2098,7 @@ mod tests {
             partition_strategy: None,
             unpartitioned_file_id: Some(77),
             partitions: Vec::new(),
+            indexes: Vec::new(),
         };
         let plan = plan_select(
             &schema,

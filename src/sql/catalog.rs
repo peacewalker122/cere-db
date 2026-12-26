@@ -11,6 +11,7 @@ use crate::storage::btree::FileId;
 const NEXT_FILE_ID_KEY: &[u8] = b"meta:next_file_id";
 const TABLE_PREFIX: &[u8] = b"table:";
 const CHILD_PREFIX: &[u8] = b"child:";
+const INDEX_PREFIX: &[u8] = b"index:";
 
 pub struct Catalog;
 
@@ -143,6 +144,11 @@ impl Catalog {
             for part in schema.partitions {
                 ids.insert(part.file_id);
             }
+            for index in schema.indexes {
+                for index_file_id in index.partition_files.values() {
+                    ids.insert(*index_file_id);
+                }
+            }
         }
         Ok(ids)
     }
@@ -187,6 +193,53 @@ impl Catalog {
         let key = prefixed_key(CHILD_PREFIX, child_name);
         store.delete(txn, CATALOG_ID, &key)?;
         Ok(())
+    }
+
+    pub(crate) fn put_index_mapping(
+        store: &SqlStore,
+        txn: &mut SqlTxn,
+        index_name: &str,
+        table_name: &str,
+    ) -> Result<(), DBError> {
+        let key = prefixed_key(INDEX_PREFIX, index_name);
+        store.put(txn, CATALOG_ID, &key, table_name.as_bytes())?;
+        Ok(())
+    }
+
+    pub(crate) fn delete_index_mapping(
+        store: &SqlStore,
+        txn: &mut SqlTxn,
+        index_name: &str,
+    ) -> Result<(), DBError> {
+        let key = prefixed_key(INDEX_PREFIX, index_name);
+        store.delete(txn, CATALOG_ID, &key)?;
+        Ok(())
+    }
+
+    pub(crate) fn load_index_table(
+        store: &SqlStore,
+        txn: Option<&SqlTxn>,
+        index_name: &str,
+    ) -> Result<Option<String>, DBError> {
+        let key = prefixed_key(INDEX_PREFIX, index_name);
+        let Some(bytes) = store.get(txn, CATALOG_ID, &key)? else {
+            return Ok(None);
+        };
+        let table_name = String::from_utf8(bytes).map_err(|err| {
+            DBError::Corrupted(format!(
+                "invalid UTF-8 table name for index {index_name}: {err}"
+            ))
+        })?;
+        Ok(Some(table_name))
+    }
+
+    pub(crate) fn index_exists(
+        store: &SqlStore,
+        txn: Option<&SqlTxn>,
+        index_name: &str,
+    ) -> Result<bool, DBError> {
+        let key = prefixed_key(INDEX_PREFIX, index_name);
+        Ok(store.get(txn, CATALOG_ID, &key)?.is_some())
     }
 
     pub(crate) fn validate_new_partition(

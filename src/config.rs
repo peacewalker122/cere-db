@@ -186,6 +186,7 @@ impl Config {
             backend,
             lsm,
             group_commit,
+            ..SqlConfig::default()
         })
     }
 
