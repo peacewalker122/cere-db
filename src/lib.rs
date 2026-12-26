@@ -24,9 +24,10 @@ pub use server::{
 };
 pub use sql::{
     BinaryAppendBatch, BinaryBatchConfig, BinaryIndexFetch, BinaryRow, CommitDelayConfig,
-    ExplainPlan, GroupCommitConfig, IndexDef, QueryResult, RaftSqlConfig, RaftSqlDatabase,
-    ReadConsistency, SecondaryIndexConfig, SingleWalApplyConfig, SqlCommitMetricsSnapshot,
-    SqlConfig, SqlDatabase, SqlStorageBackend, SqlStorageStats, SqlType, SqlValue,
+    ExplainPlan, GroupCommitConfig, IndexDef, MultiRaftCluster, MultiRaftConfig,
+    MultiRaftShardStatus, QueryResult, RaftSqlConfig, RaftSqlDatabase, ReadConsistency,
+    SecondaryIndexConfig, SingleWalApplyConfig, SqlCommitMetricsSnapshot, SqlConfig, SqlDatabase,
+    SqlStorageBackend, SqlStorageStats, SqlType, SqlValue,
 };
 pub use storage::cf_lsm::{
     BackgroundMaintenanceConfig, BackgroundMaintenanceMetrics, CfLsmConfig, CfLsmStats,
