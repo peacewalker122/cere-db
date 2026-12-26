@@ -23,8 +23,9 @@ pub use server::{
     TaskSpawner, TcpClient, TcpTransport, TokioSpawner,
 };
 pub use sql::{
-    CommitDelayConfig, ExplainPlan, GroupCommitConfig, QueryResult, SqlCommitMetricsSnapshot,
-    SqlConfig, SqlDatabase, SqlStorageBackend, SqlStorageStats, SqlType, SqlValue,
+    CommitDelayConfig, ExplainPlan, GroupCommitConfig, QueryResult, RaftSqlConfig,
+    RaftSqlDatabase, ReadConsistency, SqlCommitMetricsSnapshot, SqlConfig, SqlDatabase,
+    SqlStorageBackend, SqlStorageStats, SqlType, SqlValue,
 };
 pub use storage::cf_lsm::{
     BackgroundMaintenanceConfig, BackgroundMaintenanceMetrics, CfLsmConfig, CfLsmStats,
@@ -33,3 +34,4 @@ pub use storage::cf_lsm::{
 pub use storage::config::StorageConfig;
 pub use storage::experimental::{CleanStats, ExperimentalEngine};
 pub use storage::kv2::KV2;
+pub use storage::raft_wal::{RaftWalConfig, SegmentedRaftLogStore};
