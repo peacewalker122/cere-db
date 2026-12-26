@@ -207,6 +207,21 @@ impl SqlStore {
         }
     }
 
+    pub(crate) fn scan_range_limit(
+        &self,
+        txn: Option<&SqlTxn>,
+        partition_id: u64,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        limit: Option<usize>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, DBError> {
+        let mut entries = self.scan_range(txn, partition_id, start, end)?;
+        if let Some(max_rows) = limit {
+            entries.truncate(max_rows);
+        }
+        Ok(entries)
+    }
+
     pub(crate) fn gc_unreferenced(&mut self, live_ids: &BTreeSet<u64>) -> Result<usize, DBError> {
         match self {
             Self::PagedBTree(store) => store.gc_unreferenced_partitions(live_ids),

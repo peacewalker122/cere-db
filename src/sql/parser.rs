@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 
 use sqlparser::ast::{
-    AssignmentTarget, BinaryOperator, ColumnOption, CreateTable, DataType, Delete, Expr, ForValues,
-    FromTable, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget,
-    Insert, LimitClause, ObjectName, ObjectNamePart, ObjectType, OrderByKind, OrderBySort,
-    PartitionBoundValue, Query, SelectItem, SetExpr, Statement, TableConstraint, TableFactor,
-    TableObject, TableWithJoins, UnaryOperator, Update, Value,
+    AssignmentTarget, BinaryOperator, ColumnOption, CreateIndex, CreateTable, DataType, Delete,
+    Expr, ForValues, FromTable, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
+    Ident, InTarget, Insert, LimitClause, ObjectName, ObjectNamePart, ObjectType, OrderByKind,
+    OrderBySort, PartitionBoundValue, Query, SelectItem, SetExpr, Statement, TableConstraint,
+    TableFactor, TableObject, TableWithJoins, UnaryOperator, Update, Value,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -134,6 +134,16 @@ pub enum SqlStatement {
         cascade: bool,
         if_exists: bool,
     },
+    CreateIndex {
+        name: String,
+        table: String,
+        columns: Vec<String>,
+        if_not_exists: bool,
+    },
+    DropIndex {
+        name: String,
+        if_exists: bool,
+    },
     Insert {
         table: String,
         columns: Option<Vec<String>>,
@@ -185,6 +195,7 @@ pub fn parse_sql(sql: &str) -> Result<SqlStatement, DBError> {
 fn convert_statement(statement: Statement) -> Result<SqlStatement, DBError> {
     match statement {
         Statement::CreateTable(create) => parse_create_table(create),
+        Statement::CreateIndex(create) => parse_create_index(create),
         Statement::Drop {
             object_type,
             if_exists,
@@ -194,28 +205,44 @@ fn convert_statement(statement: Statement) -> Result<SqlStatement, DBError> {
             purge,
             temporary,
             table,
-        } => {
-            if object_type != ObjectType::Table {
-                return Err(DBError::StorageError(format!(
-                    "unsupported DROP object type: {object_type}"
-                )));
+        } => match object_type {
+            ObjectType::Table => {
+                if restrict || purge || temporary || table.is_some() {
+                    return Err(DBError::StorageError(
+                        "unsupported DROP TABLE modifiers".to_string(),
+                    ));
+                }
+                if names.len() != 1 {
+                    return Err(DBError::StorageError(
+                        "DROP TABLE supports exactly one table name".to_string(),
+                    ));
+                }
+                Ok(SqlStatement::DropTable {
+                    name: single_object_name(&names[0])?,
+                    cascade,
+                    if_exists,
+                })
             }
-            if restrict || purge || temporary || table.is_some() {
-                return Err(DBError::StorageError(
-                    "unsupported DROP TABLE modifiers".to_string(),
-                ));
+            ObjectType::Index => {
+                if cascade || restrict || purge || temporary || table.is_some() {
+                    return Err(DBError::StorageError(
+                        "unsupported DROP INDEX modifiers".to_string(),
+                    ));
+                }
+                if names.len() != 1 {
+                    return Err(DBError::StorageError(
+                        "DROP INDEX supports exactly one index name".to_string(),
+                    ));
+                }
+                Ok(SqlStatement::DropIndex {
+                    name: single_object_name(&names[0])?,
+                    if_exists,
+                })
             }
-            if names.len() != 1 {
-                return Err(DBError::StorageError(
-                    "DROP TABLE supports exactly one table name".to_string(),
-                ));
-            }
-            Ok(SqlStatement::DropTable {
-                name: single_object_name(&names[0])?,
-                cascade,
-                if_exists,
-            })
-        }
+            other => Err(DBError::StorageError(format!(
+                "unsupported DROP object type: {other}"
+            ))),
+        },
         Statement::Insert(insert) => parse_insert(insert),
         Statement::Query(query) => parse_select(*query).map(SqlStatement::Select),
         Statement::Update(update) => parse_update(update),
@@ -319,6 +346,63 @@ fn parse_data_type(data_type: &DataType) -> Result<SqlType, DBError> {
             "unsupported SQL data type: {other}"
         ))),
     }
+}
+
+fn parse_create_index(create: CreateIndex) -> Result<SqlStatement, DBError> {
+    if create.unique
+        || create.concurrently
+        || create.r#async
+        || create.using.is_some()
+        || !create.include.is_empty()
+        || create.nulls_distinct.is_some()
+        || !create.with.is_empty()
+        || create.predicate.is_some()
+        || !create.index_options.is_empty()
+        || !create.alter_options.is_empty()
+    {
+        return Err(DBError::StorageError(
+            "unsupported CREATE INDEX modifiers".to_string(),
+        ));
+    }
+    let name = create
+        .name
+        .as_ref()
+        .ok_or_else(|| DBError::StorageError("CREATE INDEX requires an index name".to_string()))?;
+    let name = single_object_name(name)?;
+    let table = single_object_name(&create.table_name)?;
+    if create.columns.is_empty() {
+        return Err(DBError::StorageError(
+            "CREATE INDEX requires at least one column".to_string(),
+        ));
+    }
+    let mut columns = Vec::with_capacity(create.columns.len());
+    for index_col in create.columns {
+        if index_col.operator_class.is_some() || index_col.column.with_fill.is_some() {
+            return Err(DBError::StorageError(
+                "unsupported CREATE INDEX column options".to_string(),
+            ));
+        }
+        if index_col.column.options.nulls_first.is_some() {
+            return Err(DBError::StorageError(
+                "CREATE INDEX NULLS FIRST/LAST is not supported".to_string(),
+            ));
+        }
+        match index_col.column.options.sort {
+            None | Some(OrderBySort::Asc) => {}
+            Some(OrderBySort::Desc) | Some(OrderBySort::Using(_)) => {
+                return Err(DBError::StorageError(
+                    "CREATE INDEX supports only ascending column order".to_string(),
+                ));
+            }
+        }
+        columns.push(single_column_name(&index_col.column.expr)?);
+    }
+    Ok(SqlStatement::CreateIndex {
+        name,
+        table,
+        columns,
+        if_not_exists: create.if_not_exists,
+    })
 }
 
 fn parse_create_table(create: CreateTable) -> Result<SqlStatement, DBError> {

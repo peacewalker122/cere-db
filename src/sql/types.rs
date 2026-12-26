@@ -1,11 +1,14 @@
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 
 use crate::error::DBError;
 use crate::sql::parser::LiteralExpr;
+use crate::storage::btree::FileId;
 
 const SCHEMA_CODEC_VERSION: u8 = 1;
+const SCHEMA_CODEC_VERSION_V2: u8 = 2;
 const ROW_CODEC_VERSION: u8 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -242,6 +245,33 @@ pub struct PartitionInfo {
     pub bound: PartitionBound,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IndexDef {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub partition_files: BTreeMap<FileId, FileId>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BinaryRow {
+    pub values: Vec<SqlValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BinaryAppendBatch {
+    pub table: String,
+    pub rows: Vec<BinaryRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BinaryIndexFetch {
+    pub table: String,
+    pub index_name: String,
+    pub prefix_values: Vec<SqlValue>,
+    pub after_cursor: Vec<SqlValue>,
+    pub limit: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableSchema {
     pub name: String,
@@ -251,6 +281,7 @@ pub struct TableSchema {
     pub partition_strategy: Option<PartitionStrategy>,
     pub unpartitioned_file_id: Option<u64>,
     pub partitions: Vec<PartitionInfo>,
+    pub indexes: Vec<IndexDef>,
 }
 
 impl TableSchema {
@@ -272,7 +303,12 @@ impl TableSchema {
 
     pub fn encode(&self) -> Result<Vec<u8>, DBError> {
         let mut out = Vec::new();
-        out.push(SCHEMA_CODEC_VERSION);
+        let version = if self.indexes.is_empty() {
+            SCHEMA_CODEC_VERSION
+        } else {
+            SCHEMA_CODEC_VERSION_V2
+        };
+        out.push(version);
         write_string(&mut out, &self.name)?;
         write_u32(&mut out, self.schema_version);
         write_len(&mut out, self.columns.len())?;
@@ -323,13 +359,28 @@ impl TableSchema {
                 PartitionBound::Default => out.push(3),
             }
         }
+        if !self.indexes.is_empty() {
+            write_len(&mut out, self.indexes.len())?;
+            for index in &self.indexes {
+                write_string(&mut out, &index.name)?;
+                write_len(&mut out, index.columns.len())?;
+                for col_name in &index.columns {
+                    write_string(&mut out, col_name)?;
+                }
+                write_len(&mut out, index.partition_files.len())?;
+                for (&data_file_id, &index_file_id) in &index.partition_files {
+                    write_u64(&mut out, data_file_id);
+                    write_u64(&mut out, index_file_id);
+                }
+            }
+        }
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, DBError> {
         let mut reader = ByteReader::new(bytes);
         let version = reader.read_u8()?;
-        if version != SCHEMA_CODEC_VERSION {
+        if version != SCHEMA_CODEC_VERSION && version != SCHEMA_CODEC_VERSION_V2 {
             return Err(DBError::Corrupted(format!(
                 "unsupported schema codec version: {version}"
             )));
@@ -407,6 +458,33 @@ impl TableSchema {
                 bound,
             });
         }
+        let indexes = if version == SCHEMA_CODEC_VERSION_V2 {
+            let index_count = reader.read_count(12)?;
+            let mut decoded_indexes = Vec::with_capacity(index_count);
+            for _ in 0..index_count {
+                let index_name = reader.read_string()?;
+                let col_count = reader.read_count(4)?;
+                let mut columns = Vec::with_capacity(col_count);
+                for _ in 0..col_count {
+                    columns.push(reader.read_string()?);
+                }
+                let map_count = reader.read_count(16)?;
+                let mut partition_files = BTreeMap::new();
+                for _ in 0..map_count {
+                    let data_file_id = reader.read_u64()?;
+                    let index_file_id = reader.read_u64()?;
+                    partition_files.insert(data_file_id, index_file_id);
+                }
+                decoded_indexes.push(IndexDef {
+                    name: index_name,
+                    columns,
+                    partition_files,
+                });
+            }
+            decoded_indexes
+        } else {
+            Vec::new()
+        };
         reader.finish()?;
         Ok(TableSchema {
             name,
@@ -416,6 +494,7 @@ impl TableSchema {
             partition_strategy,
             unpartitioned_file_id,
             partitions,
+            indexes,
         })
     }
 }
@@ -447,6 +526,26 @@ impl KeyCodec {
                     return Err(DBError::StorageError(
                         "NULL cannot be encoded in key".to_string(),
                     ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn encode_nullable_key(values: &[SqlValue]) -> Result<Vec<u8>, DBError> {
+        let mut out = Vec::new();
+        for value in values {
+            match value {
+                SqlValue::Null => out.push(0x01),
+                SqlValue::Double(_) => {
+                    return Err(DBError::StorageError(
+                        "DOUBLE cannot be encoded in key".to_string(),
+                    ));
+                }
+                non_null => {
+                    out.push(0x00);
+                    let encoded = KeyCodec::encode_key(std::slice::from_ref(non_null))?;
+                    out.extend_from_slice(&encoded);
                 }
             }
         }
@@ -807,6 +906,7 @@ mod tests {
                     bound: PartitionBound::Default,
                 },
             ],
+            indexes: Vec::new(),
         }
     }
 
