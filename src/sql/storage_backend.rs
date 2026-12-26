@@ -6,7 +6,9 @@ use crate::error::DBError;
 use crate::storage::btree::{
     BTreeStats, CATALOG_FILE_ID, FileId, PageTxn, PagedBTree, PagerStore,
 };
-use crate::storage::cf_lsm::{CATALOG_CF_ID, CfLsmConfig, CfLsmStats, CfLsmStore, CfLsmTxn};
+use crate::storage::cf_lsm::{
+    CATALOG_CF_ID, CfLsmConfig, CfLsmSnapshot, CfLsmStats, CfLsmStore, CfLsmTxn,
+};
 
 const _: () = assert!(CATALOG_FILE_ID == CATALOG_CF_ID);
 
@@ -236,6 +238,38 @@ impl SqlStore {
                     .to_string(),
             )),
         }
+    }
+
+    pub(crate) fn is_column_family_lsm(&self) -> bool {
+        matches!(self, Self::ColumnFamilyLsm(_))
+    }
+
+    pub(crate) fn export_snapshot(&self) -> Result<CfLsmSnapshot, DBError> {
+        match self {
+            Self::PagedBTree(_) => Err(DBError::StorageError(
+                "export_snapshot is only supported on the ColumnFamilyLsm backend".to_string(),
+            )),
+            Self::ColumnFamilyLsm(store) => store.export_full_snapshot(),
+        }
+    }
+
+    pub(crate) fn install_snapshot(&mut self, snapshot: &CfLsmSnapshot) -> Result<(), DBError> {
+        match self {
+            Self::PagedBTree(_) => Err(DBError::StorageError(
+                "install_snapshot is only supported on the ColumnFamilyLsm backend".to_string(),
+            )),
+            Self::ColumnFamilyLsm(store) => store.replace_all_from_snapshot(snapshot),
+        }
+    }
+
+    pub(crate) fn get_catalog_meta(&self, key: &[u8]) -> Result<Option<Vec<u8>>, DBError> {
+        self.get(None, CATALOG_ID, key)
+    }
+
+    pub(crate) fn put_catalog_meta(&mut self, key: &[u8], value: &[u8]) -> Result<(), DBError> {
+        let mut txn = self.begin_txn();
+        self.put(&mut txn, CATALOG_ID, key, value)?;
+        self.commit(txn)
     }
 
     pub(crate) fn verify_storage(

@@ -17,7 +17,9 @@ use crate::sql::pruner::{
     ExplainPlan, PartitionScanPlan, ScanAccess, eval_predicate, plan_select, route_value,
     validate_predicate,
 };
-use crate::sql::storage_backend::{SqlStorageBackend, SqlStorageStats, SqlStore, SqlTxn};
+use crate::sql::storage_backend::{
+    CATALOG_ID, SqlStorageBackend, SqlStorageStats, SqlStore, SqlTxn,
+};
 use crate::sql::types::{
     ColumnDef, KeyCodec, PartitionInfo, PartitionStrategy, RowCodec, SqlType, SqlValue,
     TableSchema, cmp_values, coerce_literal,
@@ -111,14 +113,14 @@ pub struct SqlCommitMetricsSnapshot {
 }
 
 #[derive(Default)]
-struct SqlCommitMetrics {
+pub(crate) struct SqlCommitMetrics {
     committed_batches: AtomicU64,
     committed_writes: AtomicU64,
     max_batch_size: AtomicUsize,
 }
 
 impl SqlCommitMetrics {
-    fn record_batch(&self, write_count: usize) {
+    pub(crate) fn record_batch(&self, write_count: usize) {
         self.committed_batches.fetch_add(1, AtomicOrdering::Relaxed);
         self.committed_writes
             .fetch_add(write_count as u64, AtomicOrdering::Relaxed);
@@ -136,7 +138,7 @@ impl SqlCommitMetrics {
         }
     }
 
-    fn snapshot(&self) -> SqlCommitMetricsSnapshot {
+    pub(crate) fn snapshot(&self) -> SqlCommitMetricsSnapshot {
         SqlCommitMetricsSnapshot {
             committed_batches: self.committed_batches.load(AtomicOrdering::Relaxed),
             committed_writes: self.committed_writes.load(AtomicOrdering::Relaxed),
@@ -205,7 +207,7 @@ impl SqlConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum QueryResult {
     DdlOk,
     AffectedRows(usize),
@@ -516,17 +518,44 @@ impl SqlDatabase {
         self.metrics.snapshot()
     }
 
+    pub fn execute_transaction(&self, statements: &[&str]) -> Result<Vec<QueryResult>, DBError> {
+        if statements.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut parsed = Vec::with_capacity(statements.len());
+        for sql in statements {
+            let stmt = parse_sql(sql)?;
+            if matches!(
+                stmt,
+                SqlStatement::Begin | SqlStatement::Commit | SqlStatement::Rollback
+            ) {
+                return Err(DBError::StorageError(
+                    "BEGIN/COMMIT/ROLLBACK are not allowed inside execute_transaction".to_string(),
+                ));
+            }
+            parsed.push(stmt);
+        }
+        let mut store = self.write_store()?;
+        execute_atomic_statements(&mut store, parsed, None)
+    }
+
     pub fn execute(&self, sql: &str) -> Result<QueryResult, DBError> {
         let statement = parse_sql(sql)?;
         match statement {
             SqlStatement::Select(stmt) => {
                 let store = self.read_store()?;
-                execute_select(&store, stmt)
+                execute_select(&store, None, stmt)
             }
             SqlStatement::Explain(stmt) => {
                 let store = self.read_store()?;
-                let validated = validate_and_plan_select(&store, &stmt)?;
+                let validated = validate_and_plan_select(&store, None, &stmt)?;
                 Ok(QueryResult::Explain(validated.plan))
+            }
+            SqlStatement::Begin | SqlStatement::Commit | SqlStatement::Rollback => {
+                Err(DBError::StorageError(
+                    "BEGIN/COMMIT/ROLLBACK require execute_transaction or a multi-client session"
+                        .to_string(),
+                ))
             }
             write_stmt => {
                 if let Some(queue) = &self.write_queue {
@@ -576,7 +605,7 @@ impl SqlDatabase {
                 let (tx, rx) = oneshot::channel();
                 self.spawner.spawn_blocking(Box::new(move || {
                     let result = match store_arc.read() {
-                        Ok(store) => execute_select(&store, stmt),
+                        Ok(store) => execute_select(&store, None, stmt),
                         Err(_) => Err(DBError::MutexPoisoned(
                             "SQL store read lock poisoned".to_string(),
                         )),
@@ -592,7 +621,7 @@ impl SqlDatabase {
                 let (tx, rx) = oneshot::channel();
                 self.spawner.spawn_blocking(Box::new(move || {
                     let result = match store_arc.read() {
-                        Ok(store) => validate_and_plan_select(&store, &stmt)
+                        Ok(store) => validate_and_plan_select(&store, None, &stmt)
                             .map(|validated| QueryResult::Explain(validated.plan)),
                         Err(_) => Err(DBError::MutexPoisoned(
                             "SQL store read lock poisoned".to_string(),
@@ -603,6 +632,12 @@ impl SqlDatabase {
                 rx.await.map_err(|_| {
                     DBError::StorageError("SQL explain task stopped before completion".to_string())
                 })?
+            }
+            SqlStatement::Begin | SqlStatement::Commit | SqlStatement::Rollback => {
+                Err(DBError::StorageError(
+                    "BEGIN/COMMIT/ROLLBACK require execute_transaction or a multi-client session"
+                        .to_string(),
+                ))
             }
             write_stmt => {
                 if let Some(queue) = &self.write_queue {
@@ -690,8 +725,9 @@ impl SqlDatabase {
     }
 }
 
-fn execute_create_table(
-    store: &mut SqlStore,
+fn stage_create_table(
+    store: &SqlStore,
+    txn: &mut SqlTxn,
     name: String,
     columns: Vec<ColumnDef>,
     primary_key: Vec<String>,
@@ -771,13 +807,12 @@ fn execute_create_table(
         }
     }
 
-    if Catalog::name_exists(store, None, &name)? {
+    if Catalog::name_exists(store, Some(txn), &name)? {
         return Err(DBError::StorageError(format!(
             "table or partition already exists: {name}"
         )));
     }
 
-    let mut txn = store.begin_txn();
     let schema = if partition_strategy.is_some() {
         TableSchema {
             name,
@@ -789,8 +824,8 @@ fn execute_create_table(
             partitions: Vec::new(),
         }
     } else {
-        let file_id = Catalog::allocate_file_id(store, &mut txn)?;
-        store.init_partition(&mut txn, file_id, 1)?;
+        let file_id = Catalog::allocate_file_id(store, txn)?;
+        store.init_partition(txn, file_id, 1)?;
         TableSchema {
             name,
             schema_version: 1,
@@ -801,40 +836,39 @@ fn execute_create_table(
             partitions: Vec::new(),
         }
     };
-    Catalog::put_table(store, &mut txn, &schema)?;
-    store.commit(txn)?;
+    Catalog::put_table(store, txn, &schema)?;
     Ok(QueryResult::DdlOk)
 }
 
-fn execute_create_partition(
-    store: &mut SqlStore,
+fn stage_create_partition(
+    store: &SqlStore,
+    txn: &mut SqlTxn,
     name: String,
     parent_name: String,
     raw_bound: RawPartitionBound,
 ) -> Result<QueryResult, DBError> {
     let (mut parent, bound) =
-        Catalog::validate_new_partition(store, None, &parent_name, &name, &raw_bound)?;
-    let mut txn = store.begin_txn();
-    let file_id = Catalog::allocate_file_id(store, &mut txn)?;
-    store.init_partition(&mut txn, file_id, parent.schema_version)?;
+        Catalog::validate_new_partition(store, Some(txn), &parent_name, &name, &raw_bound)?;
+    let file_id = Catalog::allocate_file_id(store, txn)?;
+    store.init_partition(txn, file_id, parent.schema_version)?;
     parent.partitions.push(PartitionInfo {
         name: name.clone(),
         file_id,
         bound,
     });
-    Catalog::put_table(store, &mut txn, &parent)?;
-    Catalog::put_child_mapping(store, &mut txn, &name, &parent.name)?;
-    store.commit(txn)?;
+    Catalog::put_table(store, txn, &parent)?;
+    Catalog::put_child_mapping(store, txn, &name, &parent.name)?;
     Ok(QueryResult::DdlOk)
 }
 
-fn execute_drop_table(
-    store: &mut SqlStore,
+fn stage_drop_table(
+    store: &SqlStore,
+    txn: &mut SqlTxn,
     name: String,
     cascade: bool,
     if_exists: bool,
 ) -> Result<QueryResult, DBError> {
-    let Some((mut schema, target_child)) = Catalog::load_target(store, None, &name)? else {
+    let Some((mut schema, target_child)) = Catalog::load_target(store, Some(txn), &name)? else {
         if if_exists {
             return Ok(QueryResult::DdlOk);
         }
@@ -843,7 +877,6 @@ fn execute_drop_table(
         )));
     };
 
-    let mut txn = store.begin_txn();
     if let Some(child_name) = target_child {
         let pos = schema
             .partitions
@@ -856,10 +889,9 @@ fn execute_drop_table(
                 ))
             })?;
         let removed = schema.partitions.remove(pos);
-        Catalog::delete_child_mapping(store, &mut txn, &child_name)?;
-        Catalog::put_table(store, &mut txn, &schema)?;
-        store.drop_partition(&mut txn, removed.file_id)?;
-        store.commit(txn)?;
+        Catalog::delete_child_mapping(store, txn, &child_name)?;
+        Catalog::put_table(store, txn, &schema)?;
+        store.drop_partition(txn, removed.file_id)?;
         return Ok(QueryResult::DdlOk);
     }
 
@@ -869,16 +901,19 @@ fn execute_drop_table(
             schema.name
         )));
     }
-    Catalog::delete_table(store, &mut txn, &schema.name)?;
+    Catalog::delete_table(store, txn, &schema.name)?;
     if let Some(file_id) = schema.unpartitioned_file_id {
-        store.drop_partition(&mut txn, file_id)?;
+        store.drop_partition(txn, file_id)?;
     }
     for part in schema.partitions {
-        Catalog::delete_child_mapping(store, &mut txn, &part.name)?;
-        store.drop_partition(&mut txn, part.file_id)?;
+        Catalog::delete_child_mapping(store, txn, &part.name)?;
+        store.drop_partition(txn, part.file_id)?;
     }
-    store.commit(txn)?;
     Ok(QueryResult::DdlOk)
+}
+
+pub(crate) fn is_ddl_statement(statement: &SqlStatement) -> bool {
+    is_ddl(statement)
 }
 
 fn is_ddl(statement: &SqlStatement) -> bool {
@@ -914,7 +949,11 @@ fn estimate_statement_bytes(statement: &SqlStatement) -> usize {
         SqlStatement::CreateTable { name, .. }
         | SqlStatement::CreatePartition { name, .. }
         | SqlStatement::DropTable { name, .. } => name.len().saturating_add(64),
-        SqlStatement::Select(_) | SqlStatement::Explain(_) => 64,
+        SqlStatement::Select(_)
+        | SqlStatement::Explain(_)
+        | SqlStatement::Begin
+        | SqlStatement::Commit
+        | SqlStatement::Rollback => 64,
     };
     raw.max(64)
 }
@@ -1047,35 +1086,151 @@ async fn run_async_commit_loop(
     }
 }
 
-fn execute_write_batch(
+pub(crate) fn execute_read_statement(
+    store: &SqlStore,
+    statement: SqlStatement,
+) -> Result<QueryResult, DBError> {
+    match statement {
+        SqlStatement::Select(stmt) => execute_select(store, None, stmt),
+        SqlStatement::Explain(stmt) => {
+            let validated = validate_and_plan_select(store, None, &stmt)?;
+            Ok(QueryResult::Explain(validated.plan))
+        }
+        _ => Err(DBError::StorageError(
+            "expected SELECT or EXPLAIN statement".to_string(),
+        )),
+    }
+}
+
+pub(crate) fn execute_atomic_statements(
     store: &mut SqlStore,
-    mut statements: Vec<SqlStatement>,
-    metrics: Option<&SqlCommitMetrics>,
-) -> Vec<Result<QueryResult, DBError>> {
-    if statements.len() == 1 && is_ddl(&statements[0]) {
-        let Some(stmt) = statements.pop() else {
-            return Vec::new();
-        };
+    statements: Vec<SqlStatement>,
+    extra_catalog_meta: Option<(&[u8], &[u8])>,
+) -> Result<Vec<QueryResult>, DBError> {
+    let mut txn = store.begin_txn();
+    let mut results = Vec::with_capacity(statements.len());
+
+    for stmt in statements {
         let result = match stmt {
             SqlStatement::CreateTable {
                 name,
                 columns,
                 primary_key,
                 partition_strategy,
-            } => execute_create_table(store, name, columns, primary_key, partition_strategy),
+            } => stage_create_table(store, &mut txn, name, columns, primary_key, partition_strategy),
             SqlStatement::CreatePartition {
                 name,
                 parent,
                 bound,
-            } => execute_create_partition(store, name, parent, bound),
+            } => stage_create_partition(store, &mut txn, name, parent, bound),
             SqlStatement::DropTable {
                 name,
                 cascade,
                 if_exists,
-            } => execute_drop_table(store, name, cascade, if_exists),
+            } => stage_drop_table(store, &mut txn, name, cascade, if_exists),
+            SqlStatement::Insert {
+                table,
+                columns,
+                rows,
+            } => match stage_insert(store, &mut txn, table, columns, rows) {
+                StageOutcome::Staged(affected) => Ok(QueryResult::AffectedRows(affected)),
+                StageOutcome::Rejected(err) | StageOutcome::Fatal(err) => Err(err),
+            },
+            SqlStatement::Update {
+                table,
+                assignments,
+                filter,
+            } => match stage_update(store, &mut txn, table, assignments, filter) {
+                StageOutcome::Staged(affected) => Ok(QueryResult::AffectedRows(affected)),
+                StageOutcome::Rejected(err) | StageOutcome::Fatal(err) => Err(err),
+            },
+            SqlStatement::Delete { table, filter } => {
+                match stage_delete(store, &mut txn, table, filter) {
+                    StageOutcome::Staged(affected) => Ok(QueryResult::AffectedRows(affected)),
+                    StageOutcome::Rejected(err) | StageOutcome::Fatal(err) => Err(err),
+                }
+            }
+            SqlStatement::Select(select) => execute_select(store, Some(&txn), select),
+            SqlStatement::Explain(select) => {
+                validate_and_plan_select(store, Some(&txn), &select)
+                    .map(|validated| QueryResult::Explain(validated.plan))
+            }
+            SqlStatement::Begin | SqlStatement::Commit | SqlStatement::Rollback => {
+                Err(DBError::StorageError(
+                    "nested BEGIN/COMMIT/ROLLBACK is not supported".to_string(),
+                ))
+            }
+        };
+        match result {
+            Ok(query_result) => results.push(query_result),
+            Err(err) => return Err(err),
+        }
+    }
+
+    if let Some((key, value)) = extra_catalog_meta {
+        store.put(&mut txn, CATALOG_ID, key, value)?;
+    }
+    if !txn.is_empty() {
+        store.commit(txn)?;
+    }
+    Ok(results)
+}
+
+fn execute_write_batch(
+    store: &mut SqlStore,
+    statements: Vec<SqlStatement>,
+    metrics: Option<&SqlCommitMetrics>,
+) -> Vec<Result<QueryResult, DBError>> {
+    execute_independent_batch(store, statements, None, metrics)
+}
+
+pub(crate) fn execute_independent_batch(
+    store: &mut SqlStore,
+    mut statements: Vec<SqlStatement>,
+    extra_catalog_meta: Option<(&[u8], &[u8])>,
+    metrics: Option<&SqlCommitMetrics>,
+) -> Vec<Result<QueryResult, DBError>> {
+    if statements.len() == 1 && is_ddl(&statements[0]) {
+        let Some(stmt) = statements.pop() else {
+            return Vec::new();
+        };
+        let mut txn = store.begin_txn();
+        let staged = match stmt {
+            SqlStatement::CreateTable {
+                name,
+                columns,
+                primary_key,
+                partition_strategy,
+            } => stage_create_table(store, &mut txn, name, columns, primary_key, partition_strategy),
+            SqlStatement::CreatePartition {
+                name,
+                parent,
+                bound,
+            } => stage_create_partition(store, &mut txn, name, parent, bound),
+            SqlStatement::DropTable {
+                name,
+                cascade,
+                if_exists,
+            } => stage_drop_table(store, &mut txn, name, cascade, if_exists),
             _ => Err(DBError::StorageError(
                 "unexpected non-DDL statement".to_string(),
             )),
+        };
+        let result = match staged {
+            Ok(qr) => {
+                if let Some((key, value)) = extra_catalog_meta
+                    && let Err(err) = store.put(&mut txn, CATALOG_ID, key, value)
+                {
+                    return vec![Err(err)];
+                }
+                if !txn.is_empty()
+                    && let Err(err) = store.commit(txn)
+                {
+                    return vec![Err(err)];
+                }
+                Ok(qr)
+            }
+            Err(err) => Err(err),
         };
         if result.is_ok()
             && let Some(m) = metrics
@@ -1123,6 +1278,17 @@ fn execute_write_batch(
     }
 
     if let Some(err) = fatal_error {
+        for slot in &mut results {
+            if slot.is_ok() {
+                *slot = Err(clone_db_error(&err));
+            }
+        }
+        return results;
+    }
+
+    if let Some((key, value)) = extra_catalog_meta
+        && let Err(err) = store.put(&mut batch_txn, CATALOG_ID, key, value)
+    {
         for slot in &mut results {
             if slot.is_ok() {
                 *slot = Err(clone_db_error(&err));
@@ -1364,13 +1530,17 @@ fn stage_delete(
     StageOutcome::Staged(affected)
 }
 
-fn execute_select(store: &SqlStore, stmt: SelectStmt) -> Result<QueryResult, DBError> {
-    let validated = validate_and_plan_select(store, &stmt)?;
+fn execute_select(
+    store: &SqlStore,
+    txn: Option<&SqlTxn>,
+    stmt: SelectStmt,
+) -> Result<QueryResult, DBError> {
+    let validated = validate_and_plan_select(store, txn, &stmt)?;
     let mut matched = Vec::new();
     for part_plan in &validated.plan.scanned_partitions {
         matched.extend(scan_partition(
             store,
-            None,
+            txn,
             &validated.schema,
             part_plan,
             stmt.filter.as_ref(),
@@ -1435,9 +1605,10 @@ fn require_writable_table(
 
 fn validate_and_plan_select(
     store: &SqlStore,
+    txn: Option<&SqlTxn>,
     stmt: &SelectStmt,
 ) -> Result<ValidatedSelect, DBError> {
-    let (schema, target_child) = Catalog::load_target(store, None, &stmt.table)?.ok_or_else(|| {
+    let (schema, target_child) = Catalog::load_target(store, txn, &stmt.table)?.ok_or_else(|| {
         DBError::StorageError(format!("table or partition does not exist: {}", stmt.table))
     })?;
     if let Some(filter) = &stmt.filter {
@@ -2212,5 +2383,160 @@ mod tests {
             reopened.verify_storage().unwrap(),
             SqlStorageStats::ColumnFamilyLsm(_)
         ));
+    }
+
+    #[test]
+    fn parse_sql_batch_and_bare_txn_control_rejected() {
+        let batch = crate::sql::parser::parse_sql_batch(
+            "BEGIN; CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1); COMMIT; ROLLBACK;",
+        )
+        .unwrap();
+        assert_eq!(batch.len(), 5);
+        assert_eq!(batch[0], SqlStatement::Begin);
+        assert_eq!(batch[3], SqlStatement::Commit);
+        assert_eq!(batch[4], SqlStatement::Rollback);
+
+        let (_dir, db) = enabled_db();
+        assert!(db.execute("BEGIN").is_err());
+        assert!(db.execute("COMMIT").is_err());
+        assert!(db.execute("ROLLBACK").is_err());
+    }
+
+    #[test]
+    fn execute_transaction_atomic_commit_and_rollback_both_backends() {
+        for config in [SqlConfig::paged_btree(), SqlConfig::column_family_lsm()] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = SqlDatabase::open(dir.path(), config).unwrap();
+
+            let results = db
+                .execute_transaction(&[
+                    "CREATE TABLE acct (id INT PRIMARY KEY, bal INT NOT NULL)",
+                    "INSERT INTO acct VALUES (1, 100), (2, 200)",
+                    "UPDATE acct SET bal = 150 WHERE id = 1",
+                    "SELECT id, bal FROM acct ORDER BY id ASC",
+                ])
+                .unwrap();
+            assert_eq!(results.len(), 4);
+            assert_eq!(
+                results[3],
+                QueryResult::Rows {
+                    columns: vec!["id".into(), "bal".into()],
+                    rows: vec![
+                        vec![SqlValue::Int(1), SqlValue::Int(150)],
+                        vec![SqlValue::Int(2), SqlValue::Int(200)],
+                    ],
+                }
+            );
+
+            let rollback_err = db.execute_transaction(&[
+                "CREATE TABLE ghost (id INT PRIMARY KEY, v INT NOT NULL)",
+                "INSERT INTO ghost VALUES (1, 10)",
+                "INSERT INTO acct VALUES (3, 300), (1, 999)",
+            ]);
+            assert!(rollback_err.is_err());
+            assert!(db.execute("SELECT * FROM ghost").is_err());
+            assert_eq!(
+                db.execute("SELECT id, bal FROM acct ORDER BY id ASC")
+                    .unwrap(),
+                QueryResult::Rows {
+                    columns: vec!["id".into(), "bal".into()],
+                    rows: vec![
+                        vec![SqlValue::Int(1), SqlValue::Int(150)],
+                        vec![SqlValue::Int(2), SqlValue::Int(200)],
+                    ],
+                }
+            );
+            let _ = db.verify_storage().unwrap();
+        }
+    }
+
+    #[test]
+    fn atomic_and_independent_batches_persist_extra_catalog_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SqlStore::open(
+            dir.path(),
+            SqlStorageBackend::ColumnFamilyLsm,
+            CfLsmConfig::default(),
+        )
+        .unwrap();
+
+        let ok_stmts = crate::sql::parser::parse_sql_batch(
+            "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL); INSERT INTO items VALUES (1, 'a');",
+        )
+        .unwrap();
+        let _ = execute_atomic_statements(&mut store, ok_stmts, Some((b"raft:state", b"v1")))
+            .unwrap();
+        assert_eq!(
+            store.get_catalog_meta(b"raft:state").unwrap(),
+            Some(b"v1".to_vec())
+        );
+
+        let fail_stmts = crate::sql::parser::parse_sql_batch(
+            "INSERT INTO items VALUES (2, 'b'); INSERT INTO items VALUES (1, 'dup');",
+        )
+        .unwrap();
+        assert!(
+            execute_atomic_statements(&mut store, fail_stmts, Some((b"raft:state", b"v2"))).is_err()
+        );
+        assert_eq!(
+            store.get_catalog_meta(b"raft:state").unwrap(),
+            Some(b"v1".to_vec())
+        );
+
+        let ind_stmts =
+            crate::sql::parser::parse_sql_batch("INSERT INTO items VALUES (3, 'c');").unwrap();
+        let ind_res = execute_independent_batch(
+            &mut store,
+            ind_stmts,
+            Some((b"raft:state", b"v3")),
+            None,
+        );
+        assert_eq!(ind_res.len(), 1);
+        assert!(ind_res[0].is_ok());
+        assert_eq!(
+            store.get_catalog_meta(b"raft:state").unwrap(),
+            Some(b"v3".to_vec())
+        );
+    }
+
+    #[test]
+    fn sql_wire_types_serde_json_roundtrip() {
+        let values = vec![
+            SqlValue::Null,
+            SqlValue::Int(-7),
+            SqlValue::BigInt(42),
+            SqlValue::Double(3.5),
+            SqlValue::Boolean(true),
+            SqlValue::Text("hello".to_string()),
+            SqlValue::Blob(vec![1, 2, 3]),
+            SqlValue::Timestamp(1_700_000_000_000_000),
+        ];
+        let val_json = serde_json::to_string(&values).unwrap();
+        let val_decoded: Vec<SqlValue> = serde_json::from_str(&val_json).unwrap();
+        assert_eq!(val_decoded, values);
+
+        let plan = ExplainPlan {
+            table: "events".to_string(),
+            scanned_partitions: vec![PartitionScanPlan {
+                partition_name: "events_p1".to_string(),
+                file_id: 2,
+                access: ScanAccess::RangeScan {
+                    start: Bound::Included(vec![1]),
+                    end: Bound::Excluded(vec![9]),
+                },
+            }],
+            pruned_partitions: vec!["events_p2".to_string()],
+        };
+        let plan_json = serde_json::to_string(&plan).unwrap();
+        let plan_decoded: ExplainPlan = serde_json::from_str(&plan_json).unwrap();
+        assert_eq!(plan_decoded, plan);
+
+        let result = QueryResult::Rows {
+            columns: vec!["id".to_string(), "name".to_string()],
+            rows: vec![vec![SqlValue::Int(1), SqlValue::Text("alice".to_string())]],
+        };
+        let res_json = serde_json::to_string(&result).unwrap();
+        let res_decoded: QueryResult = serde_json::from_str(&res_json).unwrap();
+        assert_eq!(res_decoded, result);
     }
 }

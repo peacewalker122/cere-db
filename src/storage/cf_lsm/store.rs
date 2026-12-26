@@ -21,8 +21,8 @@ use crate::storage::cf_lsm::sstable::{
 };
 use crate::storage::cf_lsm::wal::{self, ActiveWalFile, WalOp};
 use crate::storage::cf_lsm::{
-    BackgroundMaintenanceMetrics, CATALOG_CF_ID, CF_LSM_ROOT_MARKER, CfId, CfLsmConfig, CfLsmStats,
-    CfStats,
+    BackgroundMaintenanceMetrics, CATALOG_CF_ID, CF_LSM_ROOT_MARKER, CfId, CfLsmConfig,
+    CfLsmSnapshot, CfLsmStats, CfStats,
 };
 use crate::storage::record::{MemtableRecord, RecordType};
 
@@ -1578,6 +1578,17 @@ impl CfLsmStore {
         end: Bound<&[u8]>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, DBError> {
         let guard = self.read_state()?;
+        self.scan_range_locked(&guard, txn, cf_id, start, end)
+    }
+
+    fn scan_range_locked(
+        &self,
+        guard: &LsmState,
+        txn: Option<&CfLsmTxn>,
+        cf_id: CfId,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, DBError> {
         let mut created_in_txn = false;
         if let Some(t) = txn {
             if t.dropped_cfs.contains(&cf_id) {
@@ -1647,6 +1658,126 @@ impl CfLsmStore {
         }
 
         Ok(live.into_iter().collect())
+    }
+
+    pub fn export_full_snapshot(&self) -> Result<CfLsmSnapshot, DBError> {
+        self.wait_for_background_maintenance()?;
+        let guard = self.read_state()?;
+        let mut cfs = BTreeMap::new();
+        for &cf_id in guard.manifest.column_families.keys() {
+            let entries =
+                self.scan_range_locked(&guard, None, cf_id, Bound::Unbounded, Bound::Unbounded)?;
+            cfs.insert(cf_id, entries);
+        }
+        Ok(CfLsmSnapshot { cfs })
+    }
+
+    pub fn replace_all_from_snapshot(&mut self, snapshot: &CfLsmSnapshot) -> Result<(), DBError> {
+        if !snapshot.cfs.contains_key(&CATALOG_CF_ID) {
+            return Err(DBError::Corrupted(
+                "CF-LSM snapshot missing catalog column family".to_string(),
+            ));
+        }
+        self.wait_for_background_maintenance()?;
+        self.check_background_error()?;
+
+        if self.bg_control.is_some() {
+            let should_signal = {
+                let mut guard = self.write_state()?;
+                let cf_ids: Vec<CfId> = guard.memtables.keys().copied().collect();
+                let mut froze_any = false;
+                for cf_id in cf_ids {
+                    if freeze_memtable_locked(&mut guard, cf_id) {
+                        froze_any = true;
+                    }
+                }
+                froze_any || total_frozen_count(&guard) > 0
+            };
+            if should_signal {
+                self.signal_background_worker();
+            }
+            self.wait_for_background_maintenance()?;
+        }
+
+        {
+            let _io_guard = self.manifest_io_lock.lock().map_err(|_| {
+                DBError::MutexPoisoned("CF-LSM manifest I/O lock poisoned".to_string())
+            })?;
+            let dirty_cfs: Vec<CfId> = {
+                let guard = self.read_state()?;
+                guard
+                    .memtables
+                    .iter()
+                    .filter(|(_, mem)| !mem.entries.is_empty())
+                    .map(|(&cf_id, _)| cf_id)
+                    .collect()
+            };
+            for cf_id in dirty_cfs {
+                self.flush_cf_inline_locked(cf_id)?;
+            }
+            self.active_wal = None;
+            self.active_wal_offset = 0;
+            let floor = {
+                let mut guard = self.write_state()?;
+                let next_seg = guard
+                    .manifest
+                    .active_wal_segment
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        DBError::StorageError("WAL segment id overflow".to_string())
+                    })?;
+                guard.manifest.active_wal_segment = next_seg;
+                guard.manifest.replay_start_segment = next_seg;
+                guard.manifest.dropped_cfs.clear();
+                save_manifest_atomic(&self.root, &guard.manifest)?;
+                next_seg
+            };
+            cleanup_covered_wal_segments_at(&self.wal_dir, floor)?;
+        }
+
+        let txn = {
+            let guard = self.read_state()?;
+            let existing: BTreeSet<CfId> =
+                guard.manifest.column_families.keys().copied().collect();
+            let mut txn = CfLsmTxn::new();
+            for &cf_id in &existing {
+                if cf_id != CATALOG_CF_ID && !snapshot.cfs.contains_key(&cf_id) {
+                    txn.drop_cf(cf_id);
+                }
+            }
+            for (&cf_id, entries) in &snapshot.cfs {
+                let existed = existing.contains(&cf_id);
+                if cf_id != CATALOG_CF_ID && !existed {
+                    txn.create_cf(cf_id);
+                }
+                if existed {
+                    let incoming_keys: BTreeSet<&[u8]> =
+                        entries.iter().map(|(k, _)| k.as_slice()).collect();
+                    let current = self.scan_range_locked(
+                        &guard,
+                        None,
+                        cf_id,
+                        Bound::Unbounded,
+                        Bound::Unbounded,
+                    )?;
+                    for (old_key, _) in current {
+                        if !incoming_keys.contains(old_key.as_slice()) {
+                            txn.delete(cf_id, old_key);
+                        }
+                    }
+                }
+                for (key, value) in entries {
+                    txn.put(cf_id, key.clone(), value.clone());
+                }
+            }
+            txn
+        };
+
+        self.commit(txn)?;
+        if self.bg_control.is_some() {
+            self.wait_for_background_maintenance()?;
+        }
+        Ok(())
     }
 
     pub fn gc_unreferenced_cfs(&mut self, live_cf_ids: &BTreeSet<CfId>) -> Result<usize, DBError> {
@@ -2029,5 +2160,66 @@ mod tests {
         assert_eq!(recovered.txns.len(), 1);
         assert_eq!(recovered.txns[0].txn_id, 1);
         assert_eq!(recovered.highest_segment_valid_end, t1.len() as u64);
+    }
+
+    #[test]
+    fn snapshot_export_install_drops_and_reuses_cf_ids_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = tight_config();
+        let mut store = CfLsmStore::open(dir.path(), cfg.clone()).unwrap();
+
+        let mut txn = store.begin_txn();
+        txn.create_cf(1);
+        txn.create_cf(2);
+        txn.put(CATALOG_CF_ID, b"meta".to_vec(), b"v1".to_vec());
+        txn.put(1, b"k1".to_vec(), b"alpha".to_vec());
+        txn.put(2, b"k2".to_vec(), b"beta".to_vec());
+        store.commit(txn).unwrap();
+
+        let snap = store.export_full_snapshot().unwrap();
+        assert_eq!(snap.cfs.len(), 3);
+        assert_eq!(snap.cfs[&1], vec![(b"k1".to_vec(), b"alpha".to_vec())]);
+        assert_eq!(snap.cfs[&2], vec![(b"k2".to_vec(), b"beta".to_vec())]);
+
+        let mut mutate = store.begin_txn();
+        mutate.drop_cf(2);
+        mutate.create_cf(3);
+        mutate.put(CATALOG_CF_ID, b"meta".to_vec(), b"v2".to_vec());
+        mutate.put(CATALOG_CF_ID, b"extra".to_vec(), b"drop-me".to_vec());
+        mutate.put(1, b"k1".to_vec(), b"mutated".to_vec());
+        mutate.put(1, b"k3".to_vec(), b"extra".to_vec());
+        mutate.put(3, b"k9".to_vec(), b"temp".to_vec());
+        store.commit(mutate).unwrap();
+
+        store.replace_all_from_snapshot(&snap).unwrap();
+        assert_eq!(store.list_cf_ids(), vec![1, 2]);
+        assert_eq!(
+            store.get(None, CATALOG_CF_ID, b"meta").unwrap(),
+            Some(b"v1".to_vec())
+        );
+        assert_eq!(store.get(None, CATALOG_CF_ID, b"extra").unwrap(), None);
+        assert_eq!(store.get(None, 1, b"k1").unwrap(), Some(b"alpha".to_vec()));
+        assert_eq!(store.get(None, 1, b"k3").unwrap(), None);
+        assert_eq!(store.get(None, 2, b"k2").unwrap(), Some(b"beta".to_vec()));
+        let _ = store.verify_all().unwrap();
+        drop(store);
+
+        let reopened = CfLsmStore::open(dir.path(), cfg).unwrap();
+        assert_eq!(reopened.list_cf_ids(), vec![1, 2]);
+        assert_eq!(
+            reopened.get(None, CATALOG_CF_ID, b"meta").unwrap(),
+            Some(b"v1".to_vec())
+        );
+        assert_eq!(reopened.get(None, CATALOG_CF_ID, b"extra").unwrap(), None);
+        assert_eq!(
+            reopened.get(None, 1, b"k1").unwrap(),
+            Some(b"alpha".to_vec())
+        );
+        assert_eq!(reopened.get(None, 1, b"k3").unwrap(), None);
+        assert_eq!(
+            reopened.get(None, 2, b"k2").unwrap(),
+            Some(b"beta".to_vec())
+        );
+        let _ = reopened.verify_all().unwrap();
     }
 }

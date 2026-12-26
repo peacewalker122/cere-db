@@ -9,7 +9,7 @@ use crate::sql::types::{
     TableSchema, cmp_values, coerce_literal, eq_values,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ScanAccess {
     PointLookup(Vec<u8>),
     RangeScan {
@@ -19,14 +19,14 @@ pub enum ScanAccess {
     FullScan,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PartitionScanPlan {
     pub partition_name: String,
     pub file_id: u64,
     pub access: ScanAccess,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExplainPlan {
     pub table: String,
     pub scanned_partitions: Vec<PartitionScanPlan>,
