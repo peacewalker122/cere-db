@@ -5,15 +5,15 @@ use log::LevelFilter;
 
 use crate::server::ServerConfig;
 use crate::sql::{
-    CommitDelayConfig, GroupCommitConfig, RaftSqlConfig, ReadConsistency, SqlConfig,
-    SqlStorageBackend,
+    BinaryBatchConfig, CommitDelayConfig, GroupCommitConfig, RaftSqlConfig, ReadConsistency,
+    SecondaryIndexConfig, SingleWalApplyConfig, SqlConfig, SqlStorageBackend,
 };
 use crate::storage::cf_lsm::{
     BackgroundMaintenanceConfig, CfLsmConfig, WalPreallocateConfig,
 };
 use crate::storage::config::StorageConfig;
 use crate::storage::raft::RaftNodeConfig;
-use crate::storage::raft_wal::RaftWalConfig;
+use crate::storage::raft_wal::{DurabilityMode, RaftWalConfig};
 
 /// Configuration for the KV store
 #[derive(Parser, Debug, Clone)]
@@ -73,6 +73,12 @@ pub struct Config {
     pub raft_init: bool,
 
     #[arg(long, default_value = "false")]
+    pub raft_single_wal: bool,
+
+    #[arg(long, default_value = "fsync")]
+    pub raft_durability: String,
+
+    #[arg(long, default_value = "false")]
     pub sql_mode: bool,
 
     #[arg(long, default_value = "false")]
@@ -80,6 +86,12 @@ pub struct Config {
 
     #[arg(long, default_value = "cf-lsm")]
     pub sql_backend: String,
+
+    #[arg(long, default_value = "false")]
+    pub sql_secondary_indexes: bool,
+
+    #[arg(long, default_value = "false")]
+    pub sql_binary_batch: bool,
 
     #[arg(long, default_value = "false")]
     pub sql_group_commit: bool,
@@ -181,13 +193,34 @@ impl Config {
             GroupCommitConfig::default()
         };
         group_commit.validate().map_err(|err| err.to_string())?;
+        let secondary_indexes = if self.sql_secondary_indexes {
+            SecondaryIndexConfig::enabled()
+        } else {
+            SecondaryIndexConfig::default()
+        };
+        let binary_batch = if self.sql_binary_batch {
+            BinaryBatchConfig::enabled()
+        } else {
+            BinaryBatchConfig::default()
+        };
         Ok(SqlConfig {
             enabled: self.sql_mode,
             backend,
             lsm,
             group_commit,
-            ..SqlConfig::default()
+            secondary_indexes,
+            binary_batch,
         })
+    }
+
+    pub fn parse_raft_durability(&self) -> Result<DurabilityMode, String> {
+        match self.raft_durability.to_lowercase().as_str() {
+            "fsync" => Ok(DurabilityMode::Fsync),
+            "quorum-mem" => Ok(DurabilityMode::QuorumMemory),
+            other => Err(format!(
+                "invalid --raft-durability '{other}' (expected 'fsync' or 'quorum-mem')"
+            )),
+        }
     }
 
     pub fn to_server_config(&self) -> Result<ServerConfig, String> {
@@ -259,7 +292,10 @@ impl Config {
             },
             ..CfLsmConfig::default()
         };
-        let wal = RaftWalConfig::enabled().with_preallocate(self.sql_wal_prealloc);
+        let durability = self.parse_raft_durability()?;
+        let wal = RaftWalConfig::enabled()
+            .with_preallocate(self.sql_wal_prealloc)
+            .with_durability(durability);
         let group_commit = if self.sql_group_commit {
             let base = GroupCommitConfig::enabled();
             if self.sql_group_commit_delay_us > 0 {
@@ -269,6 +305,21 @@ impl Config {
             }
         } else {
             GroupCommitConfig::default()
+        };
+        let single_wal_apply = if self.raft_single_wal {
+            SingleWalApplyConfig::enabled()
+        } else {
+            SingleWalApplyConfig::default()
+        };
+        let secondary_indexes = if self.sql_secondary_indexes {
+            SecondaryIndexConfig::enabled()
+        } else {
+            SecondaryIndexConfig::default()
+        };
+        let binary_batch = if self.sql_binary_batch {
+            BinaryBatchConfig::enabled()
+        } else {
+            BinaryBatchConfig::default()
         };
         let default_read_consistency = if self.sql_read_local {
             ReadConsistency::LocalStale
@@ -283,6 +334,9 @@ impl Config {
             lsm,
             wal,
             group_commit,
+            single_wal_apply,
+            secondary_indexes,
+            binary_batch,
             default_read_consistency,
             ..RaftSqlConfig::default()
         };
@@ -349,9 +403,13 @@ mod tests {
             raft_peers: String::new(),
             raft_http_bind: "127.0.0.1:21001".to_string(),
             raft_init: false,
+            raft_single_wal: false,
+            raft_durability: "fsync".to_string(),
             sql_mode: false,
             sql_read_local: false,
             sql_backend: "cf-lsm".to_string(),
+            sql_secondary_indexes: false,
+            sql_binary_batch: false,
             sql_group_commit: false,
             sql_group_commit_delay_us: 0,
             sql_bg_maintenance: false,
@@ -609,5 +667,58 @@ mod tests {
             ..test_config()
         };
         assert!(bad_delay.to_raft_sql_config().is_err());
+    }
+
+    #[test]
+    fn test_index_binary_single_wal_and_durability_flags() {
+        let defaults = Config::try_parse_from(["ceredb"]).unwrap();
+        assert!(!defaults.sql_secondary_indexes);
+        assert!(!defaults.sql_binary_batch);
+        assert!(!defaults.raft_single_wal);
+        assert_eq!(defaults.raft_durability, "fsync");
+
+        let sql_defaults = defaults.to_sql_config().unwrap();
+        assert!(!sql_defaults.secondary_indexes.enabled);
+        assert!(!sql_defaults.binary_batch.enabled);
+
+        let raft_defaults = Config {
+            sql_mode: true,
+            raft_mode: true,
+            ..test_config()
+        }
+        .to_raft_sql_config()
+        .unwrap();
+        assert!(!raft_defaults.secondary_indexes.enabled);
+        assert!(!raft_defaults.binary_batch.enabled);
+        assert!(!raft_defaults.single_wal_apply.enabled);
+        assert_eq!(raft_defaults.wal.durability, DurabilityMode::Fsync);
+
+        let enabled = Config {
+            sql_mode: true,
+            raft_mode: true,
+            sql_secondary_indexes: true,
+            sql_binary_batch: true,
+            raft_single_wal: true,
+            raft_durability: "QUORUM-MEM".to_string(),
+            ..test_config()
+        };
+        let enabled_sql = enabled.to_sql_config().unwrap();
+        assert!(enabled_sql.secondary_indexes.enabled);
+        assert!(enabled_sql.binary_batch.enabled);
+
+        let enabled_raft = enabled.to_raft_sql_config().unwrap();
+        assert!(enabled_raft.secondary_indexes.enabled);
+        assert!(enabled_raft.binary_batch.enabled);
+        assert!(enabled_raft.single_wal_apply.enabled);
+        assert_eq!(enabled_raft.wal.durability, DurabilityMode::QuorumMemory);
+
+        let invalid = Config {
+            sql_mode: true,
+            raft_mode: true,
+            raft_durability: "async".to_string(),
+            ..test_config()
+        };
+        let err = invalid.to_raft_sql_config().unwrap_err();
+        assert!(err.contains("invalid --raft-durability 'async'"));
     }
 }
