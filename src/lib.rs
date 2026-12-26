@@ -23,15 +23,16 @@ pub use server::{
     SqlEntrypoint, TaskSpawner, TcpClient, TcpTransport, TokioSpawner,
 };
 pub use sql::{
-    CommitDelayConfig, ExplainPlan, GroupCommitConfig, QueryResult, RaftSqlConfig,
-    RaftSqlDatabase, ReadConsistency, SqlCommitMetricsSnapshot, SqlConfig, SqlDatabase,
-    SqlStorageBackend, SqlStorageStats, SqlType, SqlValue,
+    BinaryAppendBatch, BinaryBatchConfig, BinaryIndexFetch, BinaryRow, CommitDelayConfig,
+    ExplainPlan, GroupCommitConfig, IndexDef, QueryResult, RaftSqlConfig, RaftSqlDatabase,
+    ReadConsistency, SecondaryIndexConfig, SingleWalApplyConfig, SqlCommitMetricsSnapshot,
+    SqlConfig, SqlDatabase, SqlStorageBackend, SqlStorageStats, SqlType, SqlValue,
 };
 pub use storage::cf_lsm::{
     BackgroundMaintenanceConfig, BackgroundMaintenanceMetrics, CfLsmConfig, CfLsmStats,
-    WalPreallocateConfig,
+    ExternalWalConfig, WalPreallocateConfig,
 };
 pub use storage::config::StorageConfig;
 pub use storage::experimental::{CleanStats, ExperimentalEngine};
 pub use storage::kv2::KV2;
-pub use storage::raft_wal::{RaftWalConfig, SegmentedRaftLogStore};
+pub use storage::raft_wal::{DurabilityMode, RaftWalConfig, SegmentedRaftLogStore};
