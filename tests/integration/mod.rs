@@ -9,6 +9,7 @@ mod batches;
 mod cf_lsm_properties;
 mod multi_client_properties;
 mod properties;
+mod raft_sql_properties;
 mod scan;
 mod sql_properties;
 mod tombstones;
