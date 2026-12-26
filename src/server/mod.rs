@@ -10,7 +10,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::DBError;
 
-pub use entrypoints::{ClientContext, ClientEntrypoint, EntrypointReply, KvBackend, KvEntrypoint, SqlEntrypoint};
+pub use entrypoints::{
+    ClientContext, ClientEntrypoint, EntrypointReply, KvBackend, KvEntrypoint, RaftSqlEntrypoint,
+    SqlEntrypoint,
+};
 pub use spawner::{BoxFuture, DeterministicSpawner, StepOutcome, TaskSpawner, TokioSpawner};
 pub use transport::{
     ClientChannel, ClientId, ClientResponse, ClientTransport, InProcessClient, InProcessConnector,
@@ -280,6 +283,7 @@ where
                         }
                     }
                 }
+                entrypoint.on_disconnect(ctx);
             }));
         }
 

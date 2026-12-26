@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ceredb::repl::{run_repl_async, run_sql_repl};
+use ceredb::repl::{run_raft_sql_repl, run_repl_async, run_sql_repl};
 use ceredb::storage::experimental::{StorageKind, classify_storage_root};
 use ceredb::storage::kv2::RaftKV2;
 use ceredb::{
     ClientEntrypoint, Config, ExperimentalEngine, FtsIndex, KV2, KvBackend, KvEntrypoint,
-    MultiClientServer, ServerConfig, SqlDatabase, SqlEntrypoint, TcpTransport, TokioSpawner,
+    MultiClientServer, RaftSqlDatabase, RaftSqlEntrypoint, ServerConfig, SqlDatabase,
+    SqlEntrypoint, TcpTransport, TokioSpawner,
 };
 use clap::Parser;
 use log::info;
@@ -63,11 +65,6 @@ async fn main() {
     info!("SSTable block size: {} KB", config.block_size_kb);
     info!("Max Level-0 files: {}", config.max_level0_files);
 
-    if config.sql_mode && config.raft_mode {
-        eprintln!("Invalid configuration: --sql-mode cannot be combined with --raft-mode");
-        return;
-    }
-
     let server_config = match config.to_server_config() {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -75,6 +72,54 @@ async fn main() {
             return;
         }
     };
+
+    if config.sql_mode && config.raft_mode {
+        let raft_sql_config = match config.to_raft_sql_config() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!("Invalid configuration: {err}");
+                return;
+            }
+        };
+        let peers = match config.parse_raft_peers() {
+            Ok(peers) => peers,
+            Err(err) => {
+                eprintln!("Invalid configuration: {err}");
+                return;
+            }
+        };
+        let db = match RaftSqlDatabase::open(&config.data_dir, raft_sql_config).await {
+            Ok(db) => Arc::new(db),
+            Err(err) => {
+                eprintln!("Failed to initialize RaftSqlDatabase: {err}");
+                return;
+            }
+        };
+        if config.raft_init {
+            let mut members = BTreeMap::new();
+            members.insert(config.raft_node_id, db.http_addr().to_string());
+            for (id, addr) in peers {
+                members.insert(id, addr);
+            }
+            if let Err(err) = db.initialize_cluster(members).await {
+                eprintln!("Failed to initialize Raft SQL cluster: {err}");
+                let _ = db.shutdown().await;
+                return;
+            }
+        }
+        if server_config.enabled {
+            let entrypoint = Arc::new(RaftSqlEntrypoint::new(Arc::clone(&db)));
+            if let Err(err) = run_tcp_server(server_config, entrypoint).await {
+                eprintln!("Raft SQL server error: {err}");
+            }
+        } else if let Err(err) = run_raft_sql_repl(&db).await {
+            eprintln!("Raft SQL REPL error: {err}");
+        }
+        if let Err(err) = db.shutdown().await {
+            eprintln!("RaftSqlDatabase shutdown error: {err}");
+        }
+        return;
+    }
 
     if config.sql_mode {
         let sql_config = match config.to_sql_config() {
