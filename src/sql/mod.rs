@@ -1,5 +1,6 @@
 pub mod catalog;
 pub mod executor;
+pub mod multi_raft;
 pub mod parser;
 pub mod pruner;
 pub mod raft;
@@ -10,6 +11,7 @@ pub use executor::{
     BinaryBatchConfig, CommitDelayConfig, GroupCommitConfig, QueryResult, SecondaryIndexConfig,
     SqlCommitMetricsSnapshot, SqlConfig, SqlDatabase,
 };
+pub use multi_raft::{MultiRaftCluster, MultiRaftConfig, MultiRaftShardStatus};
 pub use pruner::{ExplainPlan, PartitionScanPlan, ScanAccess};
 pub use raft::{RaftSqlConfig, RaftSqlDatabase, ReadConsistency, SingleWalApplyConfig};
 pub use storage_backend::{SqlStorageBackend, SqlStorageStats};
