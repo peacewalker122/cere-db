@@ -1,14 +1,19 @@
+use std::net::SocketAddr;
+
 use clap::Parser;
 use log::LevelFilter;
 
 use crate::server::ServerConfig;
-use crate::sql::{CommitDelayConfig, GroupCommitConfig, SqlConfig, SqlStorageBackend};
+use crate::sql::{
+    CommitDelayConfig, GroupCommitConfig, RaftSqlConfig, ReadConsistency, SqlConfig,
+    SqlStorageBackend,
+};
 use crate::storage::cf_lsm::{
     BackgroundMaintenanceConfig, CfLsmConfig, WalPreallocateConfig,
 };
 use crate::storage::config::StorageConfig;
-
 use crate::storage::raft::RaftNodeConfig;
+use crate::storage::raft_wal::RaftWalConfig;
 
 /// Configuration for the KV store
 #[derive(Parser, Debug, Clone)]
@@ -65,7 +70,13 @@ pub struct Config {
     pub raft_http_bind: String,
 
     #[arg(long, default_value = "false")]
+    pub raft_init: bool,
+
+    #[arg(long, default_value = "false")]
     pub sql_mode: bool,
+
+    #[arg(long, default_value = "false")]
+    pub sql_read_local: bool,
 
     #[arg(long, default_value = "cf-lsm")]
     pub sql_backend: String,
@@ -191,6 +202,93 @@ impl Config {
         Ok(cfg)
     }
 
+    pub fn parse_raft_peers(&self) -> Result<Vec<(u64, String)>, String> {
+        let mut peers = Vec::new();
+        for raw in self.raft_peers.split(',') {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = trimmed.split(':').collect();
+            if parts.len() != 3 {
+                return Err(format!(
+                    "invalid --raft-peers entry '{trimmed}' (expected id:host:port)"
+                ));
+            }
+            let id = parts[0]
+                .parse::<u64>()
+                .map_err(|e| format!("invalid peer id in '{trimmed}': {e}"))?;
+            if id == 0 {
+                return Err(format!("peer id must be greater than zero in '{trimmed}'"));
+            }
+            let host = parts[1];
+            if host.is_empty() {
+                return Err(format!("peer host must be non-empty in '{trimmed}'"));
+            }
+            let port = parts[2]
+                .parse::<u16>()
+                .map_err(|e| format!("invalid peer port in '{trimmed}': {e}"))?;
+            peers.push((id, format!("{host}:{port}")));
+        }
+        Ok(peers)
+    }
+
+    pub fn to_raft_sql_config(&self) -> Result<RaftSqlConfig, String> {
+        if !(self.sql_mode && self.raft_mode) {
+            return Ok(RaftSqlConfig::default());
+        }
+        if self.sql_group_commit_delay_us > 0 && !self.sql_group_commit {
+            return Err("--sql-group-commit-delay-us requires --sql-group-commit".to_string());
+        }
+        let http_bind: SocketAddr = self
+            .raft_http_bind
+            .parse()
+            .map_err(|e| format!("invalid --raft-http-bind '{}': {e}", self.raft_http_bind))?;
+        let peers = self.parse_raft_peers()?;
+        let lsm = CfLsmConfig {
+            background_maintenance: if self.sql_bg_maintenance {
+                BackgroundMaintenanceConfig::enabled()
+            } else {
+                BackgroundMaintenanceConfig::default()
+            },
+            wal_preallocate: if self.sql_wal_prealloc {
+                WalPreallocateConfig::enabled()
+            } else {
+                WalPreallocateConfig::default()
+            },
+            ..CfLsmConfig::default()
+        };
+        let wal = RaftWalConfig::enabled().with_preallocate(self.sql_wal_prealloc);
+        let group_commit = if self.sql_group_commit {
+            let base = GroupCommitConfig::enabled();
+            if self.sql_group_commit_delay_us > 0 {
+                base.with_commit_delay(CommitDelayConfig::enabled(self.sql_group_commit_delay_us))
+            } else {
+                base
+            }
+        } else {
+            GroupCommitConfig::default()
+        };
+        let default_read_consistency = if self.sql_read_local {
+            ReadConsistency::LocalStale
+        } else {
+            ReadConsistency::Linearizable
+        };
+        let cfg = RaftSqlConfig {
+            enabled: true,
+            node_id: self.raft_node_id,
+            http_bind,
+            peers,
+            lsm,
+            wal,
+            group_commit,
+            default_read_consistency,
+            ..RaftSqlConfig::default()
+        };
+        cfg.validate().map_err(|err| err.to_string())?;
+        Ok(cfg)
+    }
+
     /// Build a RaftNodeConfig from CLI flags.
     ///
     /// Returns `None` if `--raft-mode` is not set.
@@ -249,7 +347,9 @@ mod tests {
             raft_node_id: 1,
             raft_peers: String::new(),
             raft_http_bind: "127.0.0.1:21001".to_string(),
+            raft_init: false,
             sql_mode: false,
+            sql_read_local: false,
             sql_backend: "cf-lsm".to_string(),
             sql_group_commit: false,
             sql_group_commit_delay_us: 0,
@@ -428,5 +528,85 @@ mod tests {
         assert!(tuned_sql.lsm.wal_preallocate.enabled);
         assert!(tuned_sql.group_commit.commit_delay.enabled);
         assert_eq!(tuned_sql.group_commit.commit_delay.delay_us, 500);
+    }
+
+    #[test]
+    fn test_raft_sql_config_fail_closed_and_validation() {
+        let disabled = test_config().to_raft_sql_config().unwrap();
+        assert!(!disabled.enabled);
+
+        let sql_only = Config {
+            sql_mode: true,
+            ..test_config()
+        };
+        assert!(!sql_only.to_raft_sql_config().unwrap().enabled);
+
+        let raft_only = Config {
+            raft_mode: true,
+            ..test_config()
+        };
+        assert!(!raft_only.to_raft_sql_config().unwrap().enabled);
+
+        let valid = Config {
+            sql_mode: true,
+            raft_mode: true,
+            raft_node_id: 1,
+            raft_peers: "2:127.0.0.1:21002,3:127.0.0.1:21003".to_string(),
+            raft_http_bind: "127.0.0.1:21001".to_string(),
+            sql_read_local: true,
+            sql_group_commit: true,
+            sql_group_commit_delay_us: 250,
+            sql_bg_maintenance: true,
+            sql_wal_prealloc: true,
+            ..test_config()
+        };
+        let cfg = valid.to_raft_sql_config().unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.node_id, 1);
+        assert_eq!(cfg.peers.len(), 2);
+        assert_eq!(cfg.default_read_consistency, ReadConsistency::LocalStale);
+        assert!(cfg.lsm.background_maintenance.enabled);
+        assert!(cfg.lsm.wal_preallocate.enabled);
+        assert!(cfg.wal.preallocate_enabled);
+        assert!(cfg.group_commit.enabled);
+        assert_eq!(cfg.group_commit.commit_delay.delay_us, 250);
+
+        let linearizable = Config {
+            sql_mode: true,
+            raft_mode: true,
+            sql_read_local: false,
+            ..test_config()
+        };
+        assert_eq!(
+            linearizable
+                .to_raft_sql_config()
+                .unwrap()
+                .default_read_consistency,
+            ReadConsistency::Linearizable
+        );
+
+        let bad_bind = Config {
+            sql_mode: true,
+            raft_mode: true,
+            raft_http_bind: "not-a-socket-addr".to_string(),
+            ..test_config()
+        };
+        assert!(bad_bind.to_raft_sql_config().is_err());
+
+        let bad_peer = Config {
+            sql_mode: true,
+            raft_mode: true,
+            raft_peers: "badpeer".to_string(),
+            ..test_config()
+        };
+        assert!(bad_peer.to_raft_sql_config().is_err());
+
+        let bad_delay = Config {
+            sql_mode: true,
+            raft_mode: true,
+            sql_group_commit_delay_us: 100,
+            ..test_config()
+        };
+        assert!(bad_delay.to_raft_sql_config().is_err());
     }
 }

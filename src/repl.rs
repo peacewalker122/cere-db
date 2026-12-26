@@ -4,7 +4,7 @@ use crate::{
         FtsCommandEngine, ParseError, Response, execute_command, execute_command_async,
         parse_command,
     },
-    sql::{QueryResult, SqlDatabase, SqlValue},
+    sql::{QueryResult, RaftSqlDatabase, SqlDatabase, SqlValue, parser::{SqlStatement, parse_sql_batch}},
 };
 use std::io::{self, BufRead, Write};
 
@@ -207,6 +207,14 @@ pub(crate) fn format_sql_result(result: QueryResult) -> String {
     }
 }
 
+pub(crate) fn format_sql_results(results: Vec<QueryResult>) -> String {
+    results
+        .into_iter()
+        .map(format_sql_result)
+        .collect::<Vec<_>>()
+        .join("\n---\n")
+}
+
 pub fn run_sql_repl(db: &SqlDatabase) -> io::Result<()> {
     let stdin = io::stdin();
     let mut stdin_lock = stdin.lock();
@@ -237,6 +245,99 @@ pub fn run_sql_repl(db: &SqlDatabase) -> io::Result<()> {
         match db.execute(trimmed) {
             Ok(result) => writeln!(stdout, "{}", format_sql_result(result))?,
             Err(err) => writeln!(stdout, "ERR {err}")?,
+        }
+    }
+
+    Ok(())
+}
+
+pub async fn run_raft_sql_repl(db: &RaftSqlDatabase) -> io::Result<()> {
+    let stdin = io::stdin();
+    let mut stdin_lock = stdin.lock();
+    let mut stdout = io::stdout();
+    let mut line = String::new();
+    let mut tx_buffer: Option<Vec<String>> = None;
+
+    writeln!(
+        stdout,
+        "ceredb Raft SQL REPL (BEGIN/COMMIT/ROLLBACK). Type EXIT to quit."
+    )?;
+
+    loop {
+        if tx_buffer.is_some() {
+            write!(stdout, "raft-sql*> ")?;
+        } else {
+            write!(stdout, "raft-sql> ")?;
+        }
+        stdout.flush()?;
+
+        line.clear();
+        let bytes_read = stdin_lock.read_line(&mut line)?;
+        if bytes_read == 0 {
+            break;
+        }
+
+        let trimmed = line.trim().trim_end_matches(';').trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("exit") || trimmed.eq_ignore_ascii_case("quit") {
+            writeln!(stdout, "bye")?;
+            break;
+        }
+
+        let control = match parse_sql_batch(trimmed) {
+            Ok(stmts) if stmts.len() == 1 => match stmts[0] {
+                SqlStatement::Begin => Some(SqlStatement::Begin),
+                SqlStatement::Commit => Some(SqlStatement::Commit),
+                SqlStatement::Rollback => Some(SqlStatement::Rollback),
+                _ => None,
+            },
+            _ => None,
+        };
+
+        match control {
+            Some(SqlStatement::Begin) => {
+                if tx_buffer.is_some() {
+                    writeln!(stdout, "ERR transaction already in progress")?;
+                } else {
+                    tx_buffer = Some(Vec::new());
+                    writeln!(stdout, "OK (BEGIN)")?;
+                }
+            }
+            Some(SqlStatement::Rollback) => {
+                if tx_buffer.take().is_some() {
+                    writeln!(stdout, "OK (ROLLBACK)")?;
+                } else {
+                    writeln!(stdout, "ERR no transaction in progress")?;
+                }
+            }
+            Some(SqlStatement::Commit) => {
+                let Some(stmts) = tx_buffer.take() else {
+                    writeln!(stdout, "ERR no transaction in progress")?;
+                    continue;
+                };
+                if stmts.is_empty() {
+                    writeln!(stdout, "OK (COMMIT)")?;
+                    continue;
+                }
+                let refs: Vec<&str> = stmts.iter().map(String::as_str).collect();
+                match db.execute_transaction_async(&refs).await {
+                    Ok(results) => writeln!(stdout, "{}", format_sql_results(results))?,
+                    Err(err) => writeln!(stdout, "ERR {err}")?,
+                }
+            }
+            _ => {
+                if let Some(buffer) = tx_buffer.as_mut() {
+                    buffer.push(trimmed.to_string());
+                    writeln!(stdout, "QUEUED")?;
+                } else {
+                    match db.execute_async(trimmed).await {
+                        Ok(result) => writeln!(stdout, "{}", format_sql_result(result))?,
+                        Err(err) => writeln!(stdout, "ERR {err}")?,
+                    }
+                }
+            }
         }
     }
 

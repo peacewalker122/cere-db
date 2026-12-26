@@ -19,8 +19,8 @@ pub use fts::{
 pub use server::{
     ClientEntrypoint, ClientResponse, ClientTransport, DeterministicSpawner, EntrypointReply,
     InProcessClient, InProcessConnector, InProcessTransport, KvBackend, KvEntrypoint,
-    MultiClientServer, ResponseStatus, ServerConfig, ServerMetricsSnapshot, SqlEntrypoint,
-    TaskSpawner, TcpClient, TcpTransport, TokioSpawner,
+    MultiClientServer, RaftSqlEntrypoint, ResponseStatus, ServerConfig, ServerMetricsSnapshot,
+    SqlEntrypoint, TaskSpawner, TcpClient, TcpTransport, TokioSpawner,
 };
 pub use sql::{
     CommitDelayConfig, ExplainPlan, GroupCommitConfig, QueryResult, RaftSqlConfig,
