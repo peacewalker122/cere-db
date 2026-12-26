@@ -135,6 +135,13 @@ pub(crate) fn ensure_not_sql_storage(path: &Path) -> Result<(), DBError> {
             crate::storage::btree::SQL_ROOT_MARKER
         )));
     }
+    if std::fs::symlink_metadata(path.join(crate::storage::cf_lsm::CF_LSM_ROOT_MARKER)).is_ok() {
+        return Err(DBError::StorageError(format!(
+            "{} is reserved by a SQL column-family LSM store ({})",
+            path.display(),
+            crate::storage::cf_lsm::CF_LSM_ROOT_MARKER
+        )));
+    }
     Ok(())
 }
 
@@ -973,6 +980,13 @@ fn classify_root(
             "{} is reserved by a SQL paged B-tree store ({})",
             root.display(),
             crate::storage::btree::SQL_ROOT_MARKER
+        )));
+    }
+    if entries.contains_key(OsStr::new(crate::storage::cf_lsm::CF_LSM_ROOT_MARKER)) {
+        return Err(DBError::StorageError(format!(
+            "{} is reserved by a SQL column-family LSM store ({})",
+            root.display(),
+            crate::storage::cf_lsm::CF_LSM_ROOT_MARKER
         )));
     }
     let has_kv2_artifact = [MANIFEST_FILE, "wal", "sstable"]

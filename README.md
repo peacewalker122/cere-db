@@ -1,6 +1,6 @@
 # CereDB
 
-CereDB is an experimental embedded key-value store written in Rust. Single-node mode persists data with a write-ahead log (WAL) and SSTables. Optional Raft mode adds multi-node replication. Optional SQL mode adds a PostgreSQL-dialect SQL engine backed by one paged B-tree file per partition. The project includes a command-line REPL for trying each mode.
+CereDB is an experimental embedded key-value store written in Rust. Single-node mode persists data with a write-ahead log (WAL) and SSTables. Optional Raft mode adds multi-node replication. Optional SQL mode adds a PostgreSQL-dialect SQL engine backed by either a Column Family LSM (default) or one paged B-tree file per partition. The project includes a command-line REPL for trying each mode.
 
 ## Install and run
 
@@ -135,20 +135,40 @@ cargo build --example experimental_compare
   --data-dir target/bench-data/pilot-$(date +%s)
 ```
 
-## SQL mode (partitioned paged B-trees)
+## SQL mode (Column Family LSM or paged B-trees)
 
 SQL mode is opt-in and runs in its own isolated storage format:
 
 ```bash
 cargo run -- --sql-mode --data-dir ./sql-data
+cargo run -- --sql-mode --sql-backend cf-lsm --data-dir ./sql-lsm-data
+cargo run -- --sql-mode --sql-backend btree --data-dir ./sql-btree-data
 ```
 
-`--sql-mode` cannot be combined with `--raft-mode`. The library API (`SqlDatabase::open(path, SqlConfig { enabled: true })`) fails closed when `SqlConfig::default()` (`enabled: false`) is passed, before touching disk.
+`--sql-mode` cannot be combined with `--raft-mode`. `--sql-backend` selects `cf-lsm` (default) or `btree`. The library API (`SqlDatabase::open(path, SqlConfig::column_family_lsm())` or `SqlConfig::paged_btree()`) fails closed when `SqlConfig::default()` (`enabled: false`) is passed, before touching disk.
 
-A SQL root uses the `CEREDB-SQL-V1` marker and an exclusive `LOCK` file, and is mutually exclusive with `KV2` and `ExperimentalEngine` roots:
+Each backend uses its own root marker and exclusive `LOCK` file, and all four roots (`KV2`, `ExperimentalEngine`, `CEREDB-CF-LSM-V1`, `CEREDB-SQL-V1`) are mutually exclusive:
+
+- **`cf-lsm` (`CEREDB-CF-LSM-V1`, default):** dedicated Column Family LSM reusing CereDB's `Block`/`BloomFilter`/`SparseIndex`/`SSTableFooter` codecs, with a shared WAL and `MANIFEST` and isolated `sstable/cf-<id>/level-<n>/sstable-<file_id>.dat` directories per partition (so `DROP PARTITION` removes its CF directory directly and cold CFs are flushed when reclaiming retained WAL segments).
+- **`btree` (`CEREDB-SQL-V1`):** `catalog.db` (`file_id = 0`) plus one 4 KiB slotted paged B-tree file per partition (`partitions/<file_id>.db`) with per-page CRC32 checksums, overflow page chains, an in-file freelist, and a shared Physical Full-Page-Image redo WAL (`wal/sql.wal`).
 
 ```text
-<data-dir>/
+<cf-lsm-dir>/
+  CEREDB-CF-LSM-V1
+  LOCK
+  MANIFEST
+  wal/
+    00000000000000000000.log
+  sstable/
+    cf-00000000000000000000/   # catalog CF
+      level-0/sstable-....dat
+    cf-00000000000000000001/   # partition or unpartitioned table CF
+      level-0/sstable-....dat
+      level-1/sstable-....dat
+```
+
+```text
+<btree-dir>/
   CEREDB-SQL-V1
   LOCK
   catalog.db                  # file_id = 0 (schemas, schema_version, partitions, next file_id)
@@ -159,7 +179,7 @@ A SQL root uses the `CEREDB-SQL-V1` marker and an exclusive `LOCK` file, and is 
     00000000000000000002.db
 ```
 
-Each `.db` file uses 4 KiB slotted pages with per-page CRC32 checksums, in-file overflow page chains for values larger than the inline leaf limit, and an in-file freelist for reusing freed pages. Every DDL and DML statement stages dirty pages in memory, appends them to `wal/sql.wal` with a single `fsync`, writes committed pages to the `.db` files, checkpoints/truncates the WAL, and unlinks dropped files after checkpoint. Uncommitted torn tails stop recovery cleanly; corrupt frames preceding a later valid commit fail closed.
+In both backends, every DDL and DML statement is committed atomically via the shared WAL; uncommitted torn tails stop recovery cleanly while corrupt frames preceding a later valid commit fail closed.
 
 SQL parsing uses `sqlparser` with `PostgreSqlDialect`:
 
@@ -179,6 +199,41 @@ Supported types are `INT`, `BIGINT`, `DOUBLE`, `BOOLEAN`, `TEXT`, `BLOB`/`BYTEA`
 
 Current limits: single-writer / concurrent-reader OS-locked access, native filesystem only (not yet ported to WASM), literal-only `UPDATE SET` assignments, no joins, subqueries, aggregates, secondary indexes, `ALTER TABLE`, or `VACUUM`. `src/main.rs` prints an error and returns exit code `0` on invalid flag combinations, matching existing CLI behavior.
 
+## Multi-client server & SQL group commit
+
+All flags below are opt-in (fail-closed `enabled: false` by default):
+
+```bash
+cargo run -- --sql-mode --sql-group-commit --sql-bg-maintenance --sql-wal-prealloc --sql-group-commit-delay-us 500 --server-mode --server-bind 127.0.0.1:6380 --data-dir ./sql-data
+cargo run -- --server-mode --server-bind 127.0.0.1:6380 --server-max-clients 128 --data-dir ./data
+cargo run -- --raft-mode --server-mode --server-bind 127.0.0.1:6380 --data-dir ./raft-data
+```
+
+`src/server/` provides plug-and-play abstractions shared across `SqlEntrypoint` and `KvEntrypoint` (`ExperimentalEngine+FTS`, `KV2+FTS`, `RaftKV2`):
+
+- `TaskSpawner` (`TokioSpawner` for production, `DeterministicSpawner` for single-threaded schedule-driven tests).
+- `ClientTransport` (`TcpTransport` bounded line-request / length-prefixed `<STATUS> <bytes>\n<payload>\n` response framing, and `InProcessTransport`).
+- `MultiClientServer` spawning one task per accepted client up to `max_clients`, with graceful shutdown and `ServerMetricsSnapshot`.
+- `GroupCommitConfig` (`--sql-group-commit`, optional `--sql-group-commit-delay-us` coalescing window): FIFO SQL write admission that coalesces concurrent DML into one shared WAL commit/sync (with DDL barriers and per-statement constraint isolation).
+- CF-LSM `BackgroundMaintenanceConfig` (`--sql-bg-maintenance`) and `WalPreallocateConfig` (`--sql-wal-prealloc`): opt-in frozen-memtable background flush/compaction worker and persistent zero-filled preallocated WAL segments using `sync_data()`. Default `CfLsmConfig` thresholds are 16 MiB memtable/SSTable/WAL segments (`max_level0_files: 4`, `level_base_bytes: 64 MiB`, `max_retained_wal_segments: 4`).
+
+## Outbox replay benchmark (NVMe `btrfs` vs PostgreSQL 17)
+
+```bash
+cargo build --release --example outbox_replay
+./target/release/examples/outbox_replay --backend cf-lsm --optimized --via-tcp --work-dir target/outbox-bench-tmp
+```
+
+On NVMe `btrfs` (`i5-1135G7`, exact PG17 scale — keep `--work-dir` off `tmpfs` `/tmp`):
+
+| Variant | `partitioned_cycle` (1c, 3k) | `partitioned_write` (8c, 16k, 12.8 KB) | `partitioned_write_small` (8c, 16k, `{}`) | `consumer_end_to_end` (5×500) |
+|---|---:|---:|---:|---:|
+| PostgreSQL 17 (Podman `btrfs`) | 137.24 TPS | 582.18 TPS | 543.53 TPS | 27,078 eps |
+| CF-LSM Direct (1 MiB) | 121.79 TPS | 115.71 TPS (p99 349.4 ms) | 158.69 TPS (p99 396.7 ms) | 31,496 eps |
+| CF-LSM +GC +TCP (1 MiB) | 135.26 TPS | 285.70 TPS (p99 279.5 ms) | 559.64 TPS (p99 19.5 ms) | 25,993 eps |
+| CF-LSM +`bg_maint` +`wal_prealloc` (`delay_us=0`) +TCP | 135.78 TPS | 532.96 TPS (p99 30.7 ms) | 562.61 TPS (p99 19.6 ms) | 28,698 eps |
+| CF-LSM +`--optimized` (`delay_us=500`) +TCP | 88.39 TPS | 794.43 TPS (p99 21.4 ms, avg_b 8.00) | 887.59 TPS (p99 12.4 ms, avg_b 8.00) | 21,164 eps |
+
 ## Benchmark
 
 Run the public storage-module and end-to-end benchmarks with:
@@ -197,11 +252,15 @@ Integration tests include property-based suites built with `hegeltest`:
 
 - `tests/integration/properties.rs`: differential model checks for `KV2`, `ExperimentalEngine`, `FtsIndex`, and the CLI command parser.
 - `tests/integration/sql_properties.rs`: paged B-tree + overflow + freelist invariants, FPI WAL crash/corruption recovery, partitioned SQL differential model, and partition-pruning soundness with `EXPLAIN` (plus deterministic tests for the fail-closed flag, symmetric root isolation, `DEFAULT` conflict rejection, and `DROP TABLE ... CASCADE`).
+- `tests/integration/cf_lsm_properties.rs`: Column Family LSM multi-CF flush/compaction/tombstone/reopen model, CF-LSM WAL crash/corruption atomicity, preallocated WAL zero-tail & corruption invariants, background maintenance concurrent read/drop model, partitioned SQL differential model on `cf-lsm`, partition-pruning soundness + `EXPLAIN`, 4-way symmetric root isolation, `DROP TABLE ... CASCADE` CF directory removal, and cold-CF WAL reclamation.
+- `tests/integration/multi_client_properties.rs`: fail-closed `ServerConfig`/`GroupCommitConfig`/`CommitDelayConfig` defaults, deterministic single-threaded group-commit coalescing + error isolation + torn-tail recovery, Hegel schedule-driven serializability across `cf-lsm`/`btree` and `max_clients` cap checks on `KvEntrypoint(Experimental)`, and concurrent TCP multi-client SQL/KV tests (including `commit_delay` coalescing).
 
 ```bash
 cargo test --test integration properties
 cargo test --test integration sql_properties
-HEGEL_TEST_CASES=200 cargo test --test integration sql_properties
+cargo test --test integration cf_lsm_properties
+cargo test --test integration multi_client_properties
+HEGEL_TEST_CASES=200 cargo test --test integration cf_lsm_properties
 ```
 
 ## Tombstone reclamation

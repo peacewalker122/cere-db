@@ -6,6 +6,8 @@ mod experimental;
 mod fts;
 // mod raft_cluster; // old rust-raft tests removed during openraft migration
 mod batches;
+mod cf_lsm_properties;
+mod multi_client_properties;
 mod properties;
 mod scan;
 mod sql_properties;

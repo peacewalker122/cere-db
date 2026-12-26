@@ -18,11 +18,14 @@ tokio = { version = "1.43", features = [
   "macros",          # Enables #[tokio::main]
   "io-util",         # Essential for AsyncRead/AsyncWrite helpers
   "fs",              # Asynchronous file operations for SSTables/WAL
+  "net",
+  "signal",
   "sync",            # MPSC channels for MemTable -> Flush communication
   "time",            # Needed for timeouts (e.g., during network calls)
 ] }
 tokio-util = "0.7.18"
 openraft = { version = "0.9.24", features = ["serde", "serde_json", "storage-v2"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.13.4", features = ["json"] }
 axum = "0.8.9"

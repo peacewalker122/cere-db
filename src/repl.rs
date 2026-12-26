@@ -89,44 +89,8 @@ pub async fn run_repl_async<E: FtsCommandEngine>(engine: &mut E) -> io::Result<(
 
         match parse_command(&line) {
             Ok(command) => match execute_command_async(engine, command).await {
-                Ok(Response::Value(value)) => writeln!(stdout, "{value}")?,
-                Ok(Response::Document(Some(document))) => writeln!(
-                    stdout,
-                    "{}",
-                    String::from_utf8_lossy(&document).escape_default()
-                )?,
-                Ok(Response::Document(None)) => writeln!(stdout, "(nil)")?,
-                Ok(Response::SearchResults(hits)) => {
-                    if hits.is_empty() {
-                        writeln!(stdout, "(no results)")?;
-                    } else {
-                        for hit in hits {
-                            writeln!(
-                                stdout,
-                                "{}\t{}",
-                                hit.id.as_str().escape_default(),
-                                String::from_utf8_lossy(&hit.document).escape_default()
-                            )?;
-                        }
-                    }
-                }
-                Ok(Response::RankedSearchResults(hits)) => {
-                    if hits.is_empty() {
-                        writeln!(stdout, "(no results)")?;
-                    } else {
-                        for hit in hits {
-                            writeln!(
-                                stdout,
-                                "{:.6}\t{}\t{}",
-                                hit.score,
-                                hit.id.as_str().escape_default(),
-                                String::from_utf8_lossy(&hit.document).escape_default()
-                            )?;
-                        }
-                    }
-                }
                 Ok(response) => {
-                    writeln!(stdout, "{}", format_response(&response))?;
+                    writeln!(stdout, "{}", format_command_response(&response))?;
                     if response == Response::Bye {
                         break;
                     }
@@ -169,6 +133,80 @@ fn format_sql_value(value: &SqlValue) -> String {
     }
 }
 
+pub(crate) fn format_command_response(response: &Response) -> String {
+    match response {
+        Response::Value(value) => value.clone(),
+        Response::Document(Some(document)) => {
+            String::from_utf8_lossy(document).escape_default().to_string()
+        }
+        Response::Document(None) => "(nil)".to_string(),
+        Response::SearchResults(hits) => {
+            if hits.is_empty() {
+                "(no results)".to_string()
+            } else {
+                hits.iter()
+                    .map(|hit| {
+                        format!(
+                            "{}\t{}",
+                            hit.id.as_str().escape_default(),
+                            String::from_utf8_lossy(&hit.document).escape_default()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        Response::RankedSearchResults(hits) => {
+            if hits.is_empty() {
+                "(no results)".to_string()
+            } else {
+                hits.iter()
+                    .map(|hit| {
+                        format!(
+                            "{:.6}\t{}\t{}",
+                            hit.score,
+                            hit.id.as_str().escape_default(),
+                            String::from_utf8_lossy(&hit.document).escape_default()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        other => format_response(other).to_string(),
+    }
+}
+
+pub(crate) fn format_sql_result(result: QueryResult) -> String {
+    match result {
+        QueryResult::DdlOk => "OK".to_string(),
+        QueryResult::AffectedRows(count) => format!("OK ({count} rows)"),
+        QueryResult::Rows { columns, rows } => {
+            let mut lines = Vec::with_capacity(1 + rows.len());
+            lines.push(columns.join("\t"));
+            for row in rows {
+                let rendered: Vec<String> = row.iter().map(format_sql_value).collect();
+                lines.push(rendered.join("\t"));
+            }
+            lines.join("\n")
+        }
+        QueryResult::Explain(plan) => {
+            let mut lines = Vec::with_capacity(2 + plan.scanned_partitions.len());
+            lines.push(format!("TABLE {}", plan.table));
+            for partition in plan.scanned_partitions {
+                lines.push(format!(
+                    "SCAN {} (file_id={}) {:?}",
+                    partition.partition_name, partition.file_id, partition.access
+                ));
+            }
+            if !plan.pruned_partitions.is_empty() {
+                lines.push(format!("PRUNED {}", plan.pruned_partitions.join(", ")));
+            }
+            lines.join("\n")
+        }
+    }
+}
+
 pub fn run_sql_repl(db: &SqlDatabase) -> io::Result<()> {
     let stdin = io::stdin();
     let mut stdin_lock = stdin.lock();
@@ -197,28 +235,7 @@ pub fn run_sql_repl(db: &SqlDatabase) -> io::Result<()> {
         }
 
         match db.execute(trimmed) {
-            Ok(QueryResult::DdlOk) => writeln!(stdout, "OK")?,
-            Ok(QueryResult::AffectedRows(count)) => writeln!(stdout, "OK ({count} rows)")?,
-            Ok(QueryResult::Rows { columns, rows }) => {
-                writeln!(stdout, "{}", columns.join("\t"))?;
-                for row in rows {
-                    let rendered: Vec<String> = row.iter().map(format_sql_value).collect();
-                    writeln!(stdout, "{}", rendered.join("\t"))?;
-                }
-            }
-            Ok(QueryResult::Explain(plan)) => {
-                writeln!(stdout, "TABLE {}", plan.table)?;
-                for partition in plan.scanned_partitions {
-                    writeln!(
-                        stdout,
-                        "SCAN {} (file_id={}) {:?}",
-                        partition.partition_name, partition.file_id, partition.access
-                    )?;
-                }
-                if !plan.pruned_partitions.is_empty() {
-                    writeln!(stdout, "PRUNED {}", plan.pruned_partitions.join(", "))?;
-                }
-            }
+            Ok(result) => writeln!(stdout, "{}", format_sql_result(result))?,
             Err(err) => writeln!(stdout, "ERR {err}")?,
         }
     }

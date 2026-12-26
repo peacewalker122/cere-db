@@ -1,10 +1,14 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ops::Bound;
 use std::path::Path;
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use tokio::sync::{Notify, oneshot};
 
 use crate::error::DBError;
+use crate::server::spawner::{TaskSpawner, TokioSpawner};
 use crate::sql::catalog::Catalog;
 use crate::sql::parser::{
     LiteralExpr, Predicate, ProjectionItem, RawPartitionBound, SelectStmt, SqlStatement, parse_sql,
@@ -13,20 +17,191 @@ use crate::sql::pruner::{
     ExplainPlan, PartitionScanPlan, ScanAccess, eval_predicate, plan_select, route_value,
     validate_predicate,
 };
+use crate::sql::storage_backend::{SqlStorageBackend, SqlStorageStats, SqlStore, SqlTxn};
 use crate::sql::types::{
     ColumnDef, KeyCodec, PartitionInfo, PartitionStrategy, RowCodec, SqlType, SqlValue,
     TableSchema, cmp_values, coerce_literal,
 };
-use crate::storage::btree::{BTreeStats, FileId, PageTxn, PagedBTree, PagerStore};
+use crate::storage::btree::{BTreeStats, FileId};
+use crate::storage::cf_lsm::CfLsmConfig;
+
+const DEFAULT_MAX_BATCH_REQUESTS: usize = 64;
+const DEFAULT_MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommitDelayConfig {
+    pub enabled: bool,
+    pub delay_us: u64,
+}
+
+impl CommitDelayConfig {
+    pub fn enabled(delay_us: u64) -> Self {
+        Self {
+            enabled: true,
+            delay_us,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), DBError> {
+        if self.enabled && self.delay_us == 0 {
+            return Err(DBError::StorageError(
+                "group_commit commit_delay delay_us must be at least 1 when enabled".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupCommitConfig {
+    pub enabled: bool,
+    pub max_batch_requests: usize,
+    pub max_batch_bytes: usize,
+    pub commit_delay: CommitDelayConfig,
+}
+
+impl Default for GroupCommitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_batch_requests: DEFAULT_MAX_BATCH_REQUESTS,
+            max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
+            commit_delay: CommitDelayConfig::default(),
+        }
+    }
+}
+
+impl GroupCommitConfig {
+    pub fn enabled() -> Self {
+        Self {
+            enabled: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_commit_delay(mut self, commit_delay: CommitDelayConfig) -> Self {
+        self.commit_delay = commit_delay;
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), DBError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.max_batch_requests == 0 {
+            return Err(DBError::StorageError(
+                "group_commit max_batch_requests must be at least 1".to_string(),
+            ));
+        }
+        if self.max_batch_bytes == 0 {
+            return Err(DBError::StorageError(
+                "group_commit max_batch_bytes must be at least 1".to_string(),
+            ));
+        }
+        self.commit_delay.validate()?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SqlCommitMetricsSnapshot {
+    pub committed_batches: u64,
+    pub committed_writes: u64,
+    pub max_batch_size: usize,
+}
+
+#[derive(Default)]
+struct SqlCommitMetrics {
+    committed_batches: AtomicU64,
+    committed_writes: AtomicU64,
+    max_batch_size: AtomicUsize,
+}
+
+impl SqlCommitMetrics {
+    fn record_batch(&self, write_count: usize) {
+        self.committed_batches.fetch_add(1, AtomicOrdering::Relaxed);
+        self.committed_writes
+            .fetch_add(write_count as u64, AtomicOrdering::Relaxed);
+        let mut current = self.max_batch_size.load(AtomicOrdering::Relaxed);
+        while write_count > current {
+            match self.max_batch_size.compare_exchange_weak(
+                current,
+                write_count,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn snapshot(&self) -> SqlCommitMetricsSnapshot {
+        SqlCommitMetricsSnapshot {
+            committed_batches: self.committed_batches.load(AtomicOrdering::Relaxed),
+            committed_writes: self.committed_writes.load(AtomicOrdering::Relaxed),
+            max_batch_size: self.max_batch_size.load(AtomicOrdering::Relaxed),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SqlConfig {
     pub enabled: bool,
+    pub backend: SqlStorageBackend,
+    pub lsm: CfLsmConfig,
+    pub group_commit: GroupCommitConfig,
 }
 
 impl Default for SqlConfig {
     fn default() -> Self {
-        Self { enabled: false }
+        Self {
+            enabled: false,
+            backend: SqlStorageBackend::ColumnFamilyLsm,
+            lsm: CfLsmConfig::default(),
+            group_commit: GroupCommitConfig::default(),
+        }
+    }
+}
+
+impl SqlConfig {
+    pub fn enabled() -> Self {
+        Self {
+            enabled: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn paged_btree() -> Self {
+        Self {
+            enabled: true,
+            backend: SqlStorageBackend::PagedBTree,
+            lsm: CfLsmConfig::default(),
+            group_commit: GroupCommitConfig::default(),
+        }
+    }
+
+    pub fn column_family_lsm() -> Self {
+        Self {
+            enabled: true,
+            backend: SqlStorageBackend::ColumnFamilyLsm,
+            lsm: CfLsmConfig::default(),
+            group_commit: GroupCommitConfig::default(),
+        }
+    }
+
+    pub fn column_family_lsm_with(lsm: CfLsmConfig) -> Self {
+        Self {
+            enabled: true,
+            backend: SqlStorageBackend::ColumnFamilyLsm,
+            lsm,
+            group_commit: GroupCommitConfig::default(),
+        }
+    }
+
+    pub fn with_group_commit(mut self, group_commit: GroupCommitConfig) -> Self {
+        self.group_commit = group_commit;
+        self
     }
 }
 
@@ -41,8 +216,256 @@ pub enum QueryResult {
     Explain(ExplainPlan),
 }
 
+enum WriteCompletion {
+    Async(oneshot::Sender<Result<QueryResult, DBError>>),
+    Sync(Arc<(Mutex<Option<Result<QueryResult, DBError>>>, Condvar)>),
+}
+
+impl WriteCompletion {
+    fn resolve(self, result: Result<QueryResult, DBError>) {
+        match self {
+            WriteCompletion::Async(sender) => {
+                let _ = sender.send(result);
+            }
+            WriteCompletion::Sync(pair) => {
+                let (lock, condvar) = &*pair;
+                if let Ok(mut slot) = lock.lock() {
+                    *slot = Some(result);
+                    condvar.notify_one();
+                }
+            }
+        }
+    }
+}
+
+struct QueuedWrite {
+    statement: SqlStatement,
+    bytes: usize,
+    completion: WriteCompletion,
+}
+
+struct QueueState {
+    requests: VecDeque<QueuedWrite>,
+    running: bool,
+}
+
+struct SqlWriteQueue {
+    config: GroupCommitConfig,
+    state: Mutex<QueueState>,
+    queue_notify: Condvar,
+    async_notify: Notify,
+}
+
+impl SqlWriteQueue {
+    fn new(config: GroupCommitConfig) -> Self {
+        Self {
+            config,
+            state: Mutex::new(QueueState {
+                requests: VecDeque::new(),
+                running: false,
+            }),
+            queue_notify: Condvar::new(),
+            async_notify: Notify::new(),
+        }
+    }
+
+    fn batch_ready_locked(&self, state: &QueueState) -> bool {
+        let Some(front) = state.requests.front() else {
+            return true;
+        };
+        if is_ddl(&front.statement) {
+            return true;
+        }
+        let mut count = 0usize;
+        let mut total_bytes = 0usize;
+        for item in &state.requests {
+            if is_ddl(&item.statement) {
+                return true;
+            }
+            if count > 0
+                && total_bytes.saturating_add(item.bytes) > self.config.max_batch_bytes
+            {
+                return true;
+            }
+            count += 1;
+            total_bytes = total_bytes.saturating_add(item.bytes);
+            if count >= self.config.max_batch_requests {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn enqueue(
+        &self,
+        statement: SqlStatement,
+        bytes: usize,
+        completion: WriteCompletion,
+    ) -> Result<bool, DBError> {
+        let (should_start_runner, should_notify) = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| DBError::MutexPoisoned("SQL write queue poisoned".to_string()))?;
+            state.requests.push_back(QueuedWrite {
+                statement,
+                bytes,
+                completion,
+            });
+            let should_start_runner = !state.running;
+            state.running = true;
+            let should_notify =
+                self.config.commit_delay.enabled && self.batch_ready_locked(&state);
+            (should_start_runner, should_notify)
+        };
+        if should_notify {
+            self.queue_notify.notify_all();
+            self.async_notify.notify_waiters();
+        }
+        Ok(should_start_runner)
+    }
+
+    fn wait_for_coalesce_sync(&self) {
+        if !self.config.commit_delay.enabled {
+            return;
+        }
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_micros(self.config.commit_delay.delay_us);
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        while !self.batch_ready_locked(&state) {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let Ok((next_state, timeout)) = self.queue_notify.wait_timeout(state, remaining) else {
+                return;
+            };
+            state = next_state;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+    }
+
+    async fn wait_for_coalesce_async(&self) {
+        if !self.config.commit_delay.enabled {
+            return;
+        }
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_micros(self.config.commit_delay.delay_us);
+        loop {
+            let notified = self.async_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let Ok(state) = self.state.lock() else {
+                    return;
+                };
+                if self.batch_ready_locked(&state) {
+                    return;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn drain_batch(&self) -> Result<Option<Vec<QueuedWrite>>, DBError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| DBError::MutexPoisoned("SQL write queue poisoned".to_string()))?;
+        let Some(front) = state.requests.front() else {
+            state.running = false;
+            return Ok(None);
+        };
+        if is_ddl(&front.statement) {
+            let Some(ddl) = state.requests.pop_front() else {
+                state.running = false;
+                return Ok(None);
+            };
+            return Ok(Some(vec![ddl]));
+        }
+        let mut batch = Vec::new();
+        let mut total_bytes = 0usize;
+        while batch.len() < self.config.max_batch_requests {
+            let Some(next) = state.requests.front() else {
+                break;
+            };
+            if is_ddl(&next.statement) {
+                break;
+            }
+            if !batch.is_empty()
+                && total_bytes.saturating_add(next.bytes) > self.config.max_batch_bytes
+            {
+                break;
+            }
+            let Some(item) = state.requests.pop_front() else {
+                break;
+            };
+            total_bytes = total_bytes.saturating_add(item.bytes);
+            batch.push(item);
+        }
+        Ok(Some(batch))
+    }
+}
+
+struct RunnerGuard {
+    queue: Arc<SqlWriteQueue>,
+    finished: bool,
+}
+
+impl RunnerGuard {
+    fn new(queue: Arc<SqlWriteQueue>) -> Self {
+        Self {
+            queue,
+            finished: false,
+        }
+    }
+
+    fn mark_finished(&mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for RunnerGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let stranded: Vec<QueuedWrite> = match self.queue.state.lock() {
+            Ok(mut state) => {
+                state.running = false;
+                state.requests.drain(..).collect()
+            }
+            Err(_) => Vec::new(),
+        };
+        for item in stranded {
+            item.completion.resolve(Err(DBError::StorageError(
+                "SQL commit runner stopped unexpectedly".to_string(),
+            )));
+        }
+    }
+}
+
+enum StageOutcome<T> {
+    Staged(T),
+    Rejected(DBError),
+    Fatal(DBError),
+}
+
 pub struct SqlDatabase {
-    store: RwLock<PagerStore>,
+    store: Arc<RwLock<SqlStore>>,
+    write_queue: Option<Arc<SqlWriteQueue>>,
+    spawner: Arc<dyn TaskSpawner>,
+    metrics: Arc<SqlCommitMetrics>,
 }
 
 struct PlannedUpdate {
@@ -62,15 +485,35 @@ struct ValidatedSelect {
 
 impl SqlDatabase {
     pub fn open(root: impl AsRef<Path>, config: SqlConfig) -> Result<Self, DBError> {
+        Self::open_with_spawner(root, config, Arc::new(TokioSpawner))
+    }
+
+    pub fn open_with_spawner(
+        root: impl AsRef<Path>,
+        config: SqlConfig,
+        spawner: Arc<dyn TaskSpawner>,
+    ) -> Result<Self, DBError> {
         if !config.enabled {
             return Err(DBError::StorageError("SQL engine is disabled".to_string()));
         }
-        let mut store = PagerStore::open(root)?;
+        config.group_commit.validate()?;
+        let mut store = SqlStore::open(root, config.backend, config.lsm)?;
         let live_ids = Catalog::all_live_file_ids(&store)?;
-        store.gc_unreferenced_partitions(&live_ids)?;
+        store.gc_unreferenced(&live_ids)?;
+        let write_queue = config
+            .group_commit
+            .enabled
+            .then(|| Arc::new(SqlWriteQueue::new(config.group_commit)));
         Ok(Self {
-            store: RwLock::new(store),
+            store: Arc::new(RwLock::new(store)),
+            write_queue,
+            spawner,
+            metrics: Arc::new(SqlCommitMetrics::default()),
         })
+    }
+
+    pub fn commit_metrics(&self) -> SqlCommitMetricsSnapshot {
+        self.metrics.snapshot()
     }
 
     pub fn execute(&self, sql: &str) -> Result<QueryResult, DBError> {
@@ -85,50 +528,129 @@ impl SqlDatabase {
                 let validated = validate_and_plan_select(&store, &stmt)?;
                 Ok(QueryResult::Explain(validated.plan))
             }
-            SqlStatement::CreateTable {
-                name,
-                columns,
-                primary_key,
-                partition_strategy,
-            } => {
+            write_stmt => {
+                if let Some(queue) = &self.write_queue {
+                    let pair = Arc::new((Mutex::new(None), Condvar::new()));
+                    let bytes = estimate_statement_bytes(&write_stmt);
+                    let should_start = queue.enqueue(
+                        write_stmt,
+                        bytes,
+                        WriteCompletion::Sync(Arc::clone(&pair)),
+                    )?;
+                    if should_start {
+                        run_sync_commit_loop(
+                            Arc::clone(&self.store),
+                            Arc::clone(queue),
+                            Arc::clone(&self.metrics),
+                        );
+                    }
+                    let (lock, condvar) = &*pair;
+                    let mut slot = lock.lock().map_err(|_| {
+                        DBError::MutexPoisoned("SQL write completion poisoned".to_string())
+                    })?;
+                    while slot.is_none() {
+                        slot = condvar.wait(slot).map_err(|_| {
+                            DBError::MutexPoisoned("SQL write completion poisoned".to_string())
+                        })?;
+                    }
+                    return slot.take().ok_or_else(|| {
+                        DBError::StorageError("SQL write completion missing result".to_string())
+                    })?;
+                }
                 let mut store = self.write_store()?;
-                execute_create_table(&mut store, name, columns, primary_key, partition_strategy)
+                let mut results = execute_write_batch(&mut store, vec![write_stmt], None);
+                results.pop().unwrap_or_else(|| {
+                    Err(DBError::StorageError(
+                        "SQL write execution returned no result".to_string(),
+                    ))
+                })
             }
-            SqlStatement::CreatePartition {
-                name,
-                parent,
-                bound,
-            } => {
-                let mut store = self.write_store()?;
-                execute_create_partition(&mut store, name, parent, bound)
+        }
+    }
+
+    pub async fn execute_async(&self, sql: &str) -> Result<QueryResult, DBError> {
+        let statement = parse_sql(sql)?;
+        match statement {
+            SqlStatement::Select(stmt) => {
+                let store_arc = Arc::clone(&self.store);
+                let (tx, rx) = oneshot::channel();
+                self.spawner.spawn_blocking(Box::new(move || {
+                    let result = match store_arc.read() {
+                        Ok(store) => execute_select(&store, stmt),
+                        Err(_) => Err(DBError::MutexPoisoned(
+                            "SQL store read lock poisoned".to_string(),
+                        )),
+                    };
+                    let _ = tx.send(result);
+                }));
+                rx.await.map_err(|_| {
+                    DBError::StorageError("SQL read task stopped before completion".to_string())
+                })?
             }
-            SqlStatement::DropTable {
-                name,
-                cascade,
-                if_exists,
-            } => {
-                let mut store = self.write_store()?;
-                execute_drop_table(&mut store, name, cascade, if_exists)
+            SqlStatement::Explain(stmt) => {
+                let store_arc = Arc::clone(&self.store);
+                let (tx, rx) = oneshot::channel();
+                self.spawner.spawn_blocking(Box::new(move || {
+                    let result = match store_arc.read() {
+                        Ok(store) => validate_and_plan_select(&store, &stmt)
+                            .map(|validated| QueryResult::Explain(validated.plan)),
+                        Err(_) => Err(DBError::MutexPoisoned(
+                            "SQL store read lock poisoned".to_string(),
+                        )),
+                    };
+                    let _ = tx.send(result);
+                }));
+                rx.await.map_err(|_| {
+                    DBError::StorageError("SQL explain task stopped before completion".to_string())
+                })?
             }
-            SqlStatement::Insert {
-                table,
-                columns,
-                rows,
-            } => {
-                let mut store = self.write_store()?;
-                execute_insert(&mut store, table, columns, rows)
-            }
-            SqlStatement::Update {
-                table,
-                assignments,
-                filter,
-            } => {
-                let mut store = self.write_store()?;
-                execute_update(&mut store, table, assignments, filter)
-            }
-            SqlStatement::Delete { table, filter } => {
-                let mut store = self.write_store()?;
-                execute_delete(&mut store, table, filter)
+            write_stmt => {
+                if let Some(queue) = &self.write_queue {
+                    let (tx, rx) = oneshot::channel();
+                    let bytes = estimate_statement_bytes(&write_stmt);
+                    let should_start = queue.enqueue(
+                        write_stmt,
+                        bytes,
+                        WriteCompletion::Async(tx),
+                    )?;
+                    if should_start {
+                        let store_arc = Arc::clone(&self.store);
+                        let queue_arc = Arc::clone(queue);
+                        let spawner_arc = Arc::clone(&self.spawner);
+                        let metrics_arc = Arc::clone(&self.metrics);
+                        self.spawner.spawn(Box::pin(async move {
+                            run_async_commit_loop(store_arc, queue_arc, spawner_arc, metrics_arc)
+                                .await;
+                        }));
+                    }
+                    return rx.await.map_err(|_| {
+                        DBError::StorageError(
+                            "SQL write task stopped before completion".to_string(),
+                        )
+                    })?;
+                }
+                let store_arc = Arc::clone(&self.store);
+                let (tx, rx) = oneshot::channel();
+                self.spawner.spawn_blocking(Box::new(move || {
+                    let result = match store_arc.write() {
+                        Ok(mut store) => {
+                            let mut results =
+                                execute_write_batch(&mut store, vec![write_stmt], None);
+                            results.pop().unwrap_or_else(|| {
+                                Err(DBError::StorageError(
+                                    "SQL write execution returned no result".to_string(),
+                                ))
+                            })
+                        }
+                        Err(_) => Err(DBError::MutexPoisoned(
+                            "SQL store write lock poisoned".to_string(),
+                        )),
+                    };
+                    let _ = tx.send(result);
+                }));
+                rx.await.map_err(|_| {
+                    DBError::StorageError("SQL write task stopped before completion".to_string())
+                })?
             }
         }
     }
@@ -136,11 +658,13 @@ impl SqlDatabase {
     pub fn verify_all_trees(&self) -> Result<BTreeMap<FileId, BTreeStats>, DBError> {
         let store = self.read_store()?;
         let live_ids = Catalog::all_live_file_ids(&store)?;
-        let mut stats = BTreeMap::new();
-        for file_id in live_ids {
-            stats.insert(file_id, PagedBTree::verify(&store, file_id)?);
-        }
-        Ok(stats)
+        store.verify_all_trees(&live_ids)
+    }
+
+    pub fn verify_storage(&self) -> Result<SqlStorageStats, DBError> {
+        let store = self.read_store()?;
+        let live_ids = Catalog::all_live_file_ids(&store)?;
+        store.verify_storage(&live_ids)
     }
 
     pub fn list_partition_files(&self) -> Result<Vec<FileId>, DBError> {
@@ -153,13 +677,13 @@ impl SqlDatabase {
         Catalog::all_live_file_ids(&store)
     }
 
-    fn read_store(&self) -> Result<RwLockReadGuard<'_, PagerStore>, DBError> {
+    fn read_store(&self) -> Result<RwLockReadGuard<'_, SqlStore>, DBError> {
         self.store
             .read()
             .map_err(|_| DBError::MutexPoisoned("SQL store read lock poisoned".to_string()))
     }
 
-    fn write_store(&self) -> Result<RwLockWriteGuard<'_, PagerStore>, DBError> {
+    fn write_store(&self) -> Result<RwLockWriteGuard<'_, SqlStore>, DBError> {
         self.store
             .write()
             .map_err(|_| DBError::MutexPoisoned("SQL store write lock poisoned".to_string()))
@@ -167,7 +691,7 @@ impl SqlDatabase {
 }
 
 fn execute_create_table(
-    store: &mut PagerStore,
+    store: &mut SqlStore,
     name: String,
     columns: Vec<ColumnDef>,
     primary_key: Vec<String>,
@@ -266,7 +790,7 @@ fn execute_create_table(
         }
     } else {
         let file_id = Catalog::allocate_file_id(store, &mut txn)?;
-        PagedBTree::init_file(&mut txn, file_id, 1)?;
+        store.init_partition(&mut txn, file_id, 1)?;
         TableSchema {
             name,
             schema_version: 1,
@@ -283,7 +807,7 @@ fn execute_create_table(
 }
 
 fn execute_create_partition(
-    store: &mut PagerStore,
+    store: &mut SqlStore,
     name: String,
     parent_name: String,
     raw_bound: RawPartitionBound,
@@ -292,7 +816,7 @@ fn execute_create_partition(
         Catalog::validate_new_partition(store, None, &parent_name, &name, &raw_bound)?;
     let mut txn = store.begin_txn();
     let file_id = Catalog::allocate_file_id(store, &mut txn)?;
-    PagedBTree::init_file(&mut txn, file_id, parent.schema_version)?;
+    store.init_partition(&mut txn, file_id, parent.schema_version)?;
     parent.partitions.push(PartitionInfo {
         name: name.clone(),
         file_id,
@@ -305,7 +829,7 @@ fn execute_create_partition(
 }
 
 fn execute_drop_table(
-    store: &mut PagerStore,
+    store: &mut SqlStore,
     name: String,
     cascade: bool,
     if_exists: bool,
@@ -334,7 +858,7 @@ fn execute_drop_table(
         let removed = schema.partitions.remove(pos);
         Catalog::delete_child_mapping(store, &mut txn, &child_name)?;
         Catalog::put_table(store, &mut txn, &schema)?;
-        txn.schedule_delete_file(removed.file_id);
+        store.drop_partition(&mut txn, removed.file_id)?;
         store.commit(txn)?;
         return Ok(QueryResult::DdlOk);
     }
@@ -347,30 +871,310 @@ fn execute_drop_table(
     }
     Catalog::delete_table(store, &mut txn, &schema.name)?;
     if let Some(file_id) = schema.unpartitioned_file_id {
-        txn.schedule_delete_file(file_id);
+        store.drop_partition(&mut txn, file_id)?;
     }
     for part in schema.partitions {
         Catalog::delete_child_mapping(store, &mut txn, &part.name)?;
-        txn.schedule_delete_file(part.file_id);
+        store.drop_partition(&mut txn, part.file_id)?;
     }
     store.commit(txn)?;
     Ok(QueryResult::DdlOk)
 }
 
-fn execute_insert(
-    store: &mut PagerStore,
+fn is_ddl(statement: &SqlStatement) -> bool {
+    matches!(
+        statement,
+        SqlStatement::CreateTable { .. }
+            | SqlStatement::CreatePartition { .. }
+            | SqlStatement::DropTable { .. }
+    )
+}
+
+fn estimate_literal_bytes(literal: &LiteralExpr) -> usize {
+    match literal {
+        LiteralExpr::Null | LiteralExpr::Boolean(_) => 8,
+        LiteralExpr::Int(_) | LiteralExpr::Float(_) => 16,
+        LiteralExpr::String(s) => s.len().saturating_add(8),
+        LiteralExpr::Blob(b) => b.len().saturating_add(8),
+    }
+}
+
+fn estimate_statement_bytes(statement: &SqlStatement) -> usize {
+    let raw = match statement {
+        SqlStatement::Insert { rows, .. } => rows
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(estimate_literal_bytes)
+            .sum::<usize>(),
+        SqlStatement::Update { assignments, .. } => assignments
+            .iter()
+            .map(|(col, lit)| col.len().saturating_add(estimate_literal_bytes(lit)))
+            .sum::<usize>(),
+        SqlStatement::Delete { table, .. } => table.len().saturating_add(64),
+        SqlStatement::CreateTable { name, .. }
+        | SqlStatement::CreatePartition { name, .. }
+        | SqlStatement::DropTable { name, .. } => name.len().saturating_add(64),
+        SqlStatement::Select(_) | SqlStatement::Explain(_) => 64,
+    };
+    raw.max(64)
+}
+
+fn clone_db_error(error: &DBError) -> DBError {
+    match error {
+        DBError::IO(err) => DBError::IO(match err.raw_os_error() {
+            Some(code) => std::io::Error::from_raw_os_error(code),
+            None => std::io::Error::new(err.kind(), err.to_string()),
+        }),
+        DBError::TryIntoError(err) => DBError::Corrupted(err.to_string()),
+        DBError::Corrupted(msg) => DBError::Corrupted(msg.clone()),
+        DBError::MutexPoisoned(msg) => DBError::MutexPoisoned(msg.clone()),
+        DBError::StorageError(msg) => DBError::StorageError(msg.clone()),
+        DBError::NotFound => DBError::NotFound,
+    }
+}
+
+fn run_sync_commit_loop(
+    store_arc: Arc<RwLock<SqlStore>>,
+    queue: Arc<SqlWriteQueue>,
+    metrics: Arc<SqlCommitMetrics>,
+) {
+    let mut guard = RunnerGuard::new(Arc::clone(&queue));
+    loop {
+        queue.wait_for_coalesce_sync();
+        let batch = match queue.drain_batch() {
+            Ok(Some(batch)) => batch,
+            Ok(None) => {
+                guard.mark_finished();
+                return;
+            }
+            Err(err) => {
+                let stranded: Vec<QueuedWrite> = match queue.state.lock() {
+                    Ok(mut state) => {
+                        state.running = false;
+                        state.requests.drain(..).collect()
+                    }
+                    Err(_) => Vec::new(),
+                };
+                for item in stranded {
+                    item.completion.resolve(Err(clone_db_error(&err)));
+                }
+                guard.mark_finished();
+                return;
+            }
+        };
+        let mut statements = Vec::with_capacity(batch.len());
+        let mut completions = Vec::with_capacity(batch.len());
+        for item in batch {
+            statements.push(item.statement);
+            completions.push(item.completion);
+        }
+        let results = match store_arc.write() {
+            Ok(mut store) => execute_write_batch(&mut store, statements, Some(&metrics)),
+            Err(_) => {
+                let err = DBError::MutexPoisoned("SQL store write lock poisoned".to_string());
+                completions
+                    .iter()
+                    .map(|_| Err(clone_db_error(&err)))
+                    .collect()
+            }
+        };
+        for (completion, result) in completions.into_iter().zip(results) {
+            completion.resolve(result);
+        }
+    }
+}
+
+async fn run_async_commit_loop(
+    store_arc: Arc<RwLock<SqlStore>>,
+    queue: Arc<SqlWriteQueue>,
+    spawner: Arc<dyn TaskSpawner>,
+    metrics: Arc<SqlCommitMetrics>,
+) {
+    let mut guard = RunnerGuard::new(Arc::clone(&queue));
+    loop {
+        queue.wait_for_coalesce_async().await;
+        let batch = match queue.drain_batch() {
+            Ok(Some(batch)) => batch,
+            Ok(None) => {
+                guard.mark_finished();
+                return;
+            }
+            Err(err) => {
+                let stranded: Vec<QueuedWrite> = match queue.state.lock() {
+                    Ok(mut state) => {
+                        state.running = false;
+                        state.requests.drain(..).collect()
+                    }
+                    Err(_) => Vec::new(),
+                };
+                for item in stranded {
+                    item.completion.resolve(Err(clone_db_error(&err)));
+                }
+                guard.mark_finished();
+                return;
+            }
+        };
+        let mut statements = Vec::with_capacity(batch.len());
+        let mut completions = Vec::with_capacity(batch.len());
+        for item in batch {
+            statements.push(item.statement);
+            completions.push(item.completion);
+        }
+        let count = completions.len();
+        let store_ref = Arc::clone(&store_arc);
+        let metrics_ref = Arc::clone(&metrics);
+        let (tx, rx) = oneshot::channel();
+        spawner.spawn_blocking(Box::new(move || {
+            let results = match store_ref.write() {
+                Ok(mut store) => execute_write_batch(&mut store, statements, Some(&metrics_ref)),
+                Err(_) => {
+                    let err = DBError::MutexPoisoned("SQL store write lock poisoned".to_string());
+                    (0..count).map(|_| Err(clone_db_error(&err))).collect()
+                }
+            };
+            let _ = tx.send(results);
+        }));
+        let results = match rx.await {
+            Ok(results) => results,
+            Err(_) => {
+                let err = DBError::StorageError("SQL commit task stopped unexpectedly".to_string());
+                (0..count).map(|_| Err(clone_db_error(&err))).collect()
+            }
+        };
+        for (completion, result) in completions.into_iter().zip(results) {
+            completion.resolve(result);
+        }
+    }
+}
+
+fn execute_write_batch(
+    store: &mut SqlStore,
+    mut statements: Vec<SqlStatement>,
+    metrics: Option<&SqlCommitMetrics>,
+) -> Vec<Result<QueryResult, DBError>> {
+    if statements.len() == 1 && is_ddl(&statements[0]) {
+        let Some(stmt) = statements.pop() else {
+            return Vec::new();
+        };
+        let result = match stmt {
+            SqlStatement::CreateTable {
+                name,
+                columns,
+                primary_key,
+                partition_strategy,
+            } => execute_create_table(store, name, columns, primary_key, partition_strategy),
+            SqlStatement::CreatePartition {
+                name,
+                parent,
+                bound,
+            } => execute_create_partition(store, name, parent, bound),
+            SqlStatement::DropTable {
+                name,
+                cascade,
+                if_exists,
+            } => execute_drop_table(store, name, cascade, if_exists),
+            _ => Err(DBError::StorageError(
+                "unexpected non-DDL statement".to_string(),
+            )),
+        };
+        if result.is_ok()
+            && let Some(m) = metrics
+        {
+            m.record_batch(1);
+        }
+        return vec![result];
+    }
+
+    let mut batch_txn = store.begin_txn();
+    let mut results: Vec<Result<QueryResult, DBError>> = Vec::with_capacity(statements.len());
+    let mut fatal_error: Option<DBError> = None;
+
+    for stmt in statements {
+        if let Some(err) = &fatal_error {
+            results.push(Err(clone_db_error(err)));
+            continue;
+        }
+        let outcome = match stmt {
+            SqlStatement::Insert {
+                table,
+                columns,
+                rows,
+            } => stage_insert(store, &mut batch_txn, table, columns, rows),
+            SqlStatement::Update {
+                table,
+                assignments,
+                filter,
+            } => stage_update(store, &mut batch_txn, table, assignments, filter),
+            SqlStatement::Delete { table, filter } => {
+                stage_delete(store, &mut batch_txn, table, filter)
+            }
+            _ => StageOutcome::Rejected(DBError::StorageError(
+                "unsupported statement in DML batch".to_string(),
+            )),
+        };
+        match outcome {
+            StageOutcome::Staged(affected) => results.push(Ok(QueryResult::AffectedRows(affected))),
+            StageOutcome::Rejected(err) => results.push(Err(err)),
+            StageOutcome::Fatal(err) => {
+                results.push(Err(clone_db_error(&err)));
+                fatal_error = Some(err);
+            }
+        }
+    }
+
+    if let Some(err) = fatal_error {
+        for slot in &mut results {
+            if slot.is_ok() {
+                *slot = Err(clone_db_error(&err));
+            }
+        }
+        return results;
+    }
+
+    let ok_count = results.iter().filter(|r| r.is_ok()).count();
+    if !batch_txn.is_empty() {
+        if let Err(err) = store.commit(batch_txn) {
+            for slot in &mut results {
+                if slot.is_ok() {
+                    *slot = Err(clone_db_error(&err));
+                }
+            }
+            return results;
+        }
+        if let Some(m) = metrics {
+            m.record_batch(ok_count.max(1));
+        }
+    } else if ok_count > 0
+        && let Some(m) = metrics
+    {
+        m.record_batch(ok_count);
+    }
+
+    results
+}
+
+fn stage_insert(
+    store: &SqlStore,
+    txn: &mut SqlTxn,
     table: String,
     columns: Option<Vec<String>>,
     rows: Vec<Vec<LiteralExpr>>,
-) -> Result<QueryResult, DBError> {
-    let schema = require_writable_table(store, &table)?;
-    let col_positions = resolve_insert_columns(&schema, columns.as_deref())?;
-    let mut txn = store.begin_txn();
-    let row_count = rows.len();
+) -> StageOutcome<usize> {
+    let schema = match require_writable_table(store, Some(txn), &table) {
+        Ok(schema) => schema,
+        Err(err) => return StageOutcome::Rejected(err),
+    };
+    let col_positions = match resolve_insert_columns(&schema, columns.as_deref()) {
+        Ok(positions) => positions,
+        Err(err) => return StageOutcome::Rejected(err),
+    };
+
+    let mut staged_writes = Vec::with_capacity(rows.len());
+    let mut seen_pks = HashSet::with_capacity(rows.len());
 
     for raw_row in &rows {
         if raw_row.len() != col_positions.len() {
-            return Err(DBError::StorageError(format!(
+            return StageOutcome::Rejected(DBError::StorageError(format!(
                 "INSERT row has {} values, expected {}",
                 raw_row.len(),
                 col_positions.len()
@@ -378,26 +1182,189 @@ fn execute_insert(
         }
         let mut values = vec![SqlValue::Null; schema.columns.len()];
         for (literal, &col_idx) in raw_row.iter().zip(&col_positions) {
-            values[col_idx] = coerce_literal(literal, schema.columns[col_idx].data_type)?;
+            match coerce_literal(literal, schema.columns[col_idx].data_type) {
+                Ok(val) => values[col_idx] = val,
+                Err(err) => return StageOutcome::Rejected(err),
+            }
         }
-        enforce_not_null(&schema, &values)?;
-        let file_id = resolve_row_file_id(&schema, &values)?;
-        let pk_bytes = encode_primary_key(&schema, &values)?;
-        if PagedBTree::get(store, Some(&txn), file_id, &pk_bytes)?.is_some() {
-            return Err(DBError::StorageError(format!(
+        if let Err(err) = enforce_not_null(&schema, &values) {
+            return StageOutcome::Rejected(err);
+        }
+        let file_id = match resolve_row_file_id(&schema, &values) {
+            Ok(file_id) => file_id,
+            Err(err) => return StageOutcome::Rejected(err),
+        };
+        let pk_bytes = match encode_primary_key(&schema, &values) {
+            Ok(pk) => pk,
+            Err(err) => return StageOutcome::Rejected(err),
+        };
+        if !seen_pks.insert((file_id, pk_bytes.clone())) {
+            return StageOutcome::Rejected(DBError::StorageError(format!(
                 "duplicate primary key in table {}",
                 schema.name
             )));
         }
-        let row_bytes = RowCodec::encode_row(schema.schema_version, &values)?;
-        PagedBTree::put(store, &mut txn, file_id, &pk_bytes, &row_bytes)?;
+        match store.get(Some(txn), file_id, &pk_bytes) {
+            Ok(Some(_)) => {
+                return StageOutcome::Rejected(DBError::StorageError(format!(
+                    "duplicate primary key in table {}",
+                    schema.name
+                )));
+            }
+            Ok(None) => {}
+            Err(err) => return StageOutcome::Rejected(err),
+        }
+        let row_bytes = match RowCodec::encode_row(schema.schema_version, &values) {
+            Ok(bytes) => bytes,
+            Err(err) => return StageOutcome::Rejected(err),
+        };
+        staged_writes.push((file_id, pk_bytes, row_bytes));
     }
 
-    store.commit(txn)?;
-    Ok(QueryResult::AffectedRows(row_count))
+    let row_count = staged_writes.len();
+    for (file_id, pk_bytes, row_bytes) in staged_writes {
+        if let Err(err) = store.put(txn, file_id, &pk_bytes, &row_bytes) {
+            return StageOutcome::Fatal(err);
+        }
+    }
+    StageOutcome::Staged(row_count)
 }
 
-fn execute_select(store: &PagerStore, stmt: SelectStmt) -> Result<QueryResult, DBError> {
+fn stage_update(
+    store: &SqlStore,
+    txn: &mut SqlTxn,
+    table: String,
+    assignments: Vec<(String, LiteralExpr)>,
+    filter: Option<Predicate>,
+) -> StageOutcome<usize> {
+    let schema = match require_writable_table(store, Some(txn), &table) {
+        Ok(schema) => schema,
+        Err(err) => return StageOutcome::Rejected(err),
+    };
+    let coerced_assignments = match validate_assignments(&schema, &assignments) {
+        Ok(assignments) => assignments,
+        Err(err) => return StageOutcome::Rejected(err),
+    };
+    let plan = match plan_select(&schema, None, filter.as_ref()) {
+        Ok(plan) => plan,
+        Err(err) => return StageOutcome::Rejected(err),
+    };
+
+    let mut planned = Vec::new();
+    for part_plan in &plan.scanned_partitions {
+        let rows = match scan_partition(store, Some(txn), &schema, part_plan, filter.as_ref()) {
+            Ok(rows) => rows,
+            Err(err) => return StageOutcome::Rejected(err),
+        };
+        for (old_pk, mut values) in rows {
+            for (col_idx, new_value) in &coerced_assignments {
+                values[*col_idx] = new_value.clone();
+            }
+            if let Err(err) = enforce_not_null(&schema, &values) {
+                return StageOutcome::Rejected(err);
+            }
+            let new_file_id = match resolve_row_file_id(&schema, &values) {
+                Ok(file_id) => file_id,
+                Err(err) => return StageOutcome::Rejected(err),
+            };
+            let new_pk = match encode_primary_key(&schema, &values) {
+                Ok(pk) => pk,
+                Err(err) => return StageOutcome::Rejected(err),
+            };
+            let new_row_bytes = match RowCodec::encode_row(schema.schema_version, &values) {
+                Ok(bytes) => bytes,
+                Err(err) => return StageOutcome::Rejected(err),
+            };
+            planned.push(PlannedUpdate {
+                old_file_id: part_plan.file_id,
+                old_pk,
+                new_file_id,
+                new_pk,
+                new_row_bytes,
+            });
+        }
+    }
+
+    if planned.is_empty() {
+        return StageOutcome::Staged(0);
+    }
+
+    let old_keys: HashSet<(FileId, Vec<u8>)> = planned
+        .iter()
+        .map(|u| (u.old_file_id, u.old_pk.clone()))
+        .collect();
+    let mut new_keys: HashSet<(FileId, Vec<u8>)> = HashSet::with_capacity(planned.len());
+    for update in &planned {
+        let key = (update.new_file_id, update.new_pk.clone());
+        if !new_keys.insert(key.clone()) {
+            return StageOutcome::Rejected(DBError::StorageError(format!(
+                "duplicate primary key in table {}",
+                schema.name
+            )));
+        }
+        if !old_keys.contains(&key) {
+            match store.get(Some(txn), update.new_file_id, &update.new_pk) {
+                Ok(Some(_)) => {
+                    return StageOutcome::Rejected(DBError::StorageError(format!(
+                        "duplicate primary key in table {}",
+                        schema.name
+                    )));
+                }
+                Ok(None) => {}
+                Err(err) => return StageOutcome::Rejected(err),
+            }
+        }
+    }
+
+    let affected = planned.len();
+    for update in &planned {
+        if let Err(err) = store.delete(txn, update.old_file_id, &update.old_pk) {
+            return StageOutcome::Fatal(err);
+        }
+    }
+    for update in &planned {
+        if let Err(err) = store.put(txn, update.new_file_id, &update.new_pk, &update.new_row_bytes)
+        {
+            return StageOutcome::Fatal(err);
+        }
+    }
+    StageOutcome::Staged(affected)
+}
+
+fn stage_delete(
+    store: &SqlStore,
+    txn: &mut SqlTxn,
+    table: String,
+    filter: Option<Predicate>,
+) -> StageOutcome<usize> {
+    let schema = match require_writable_table(store, Some(txn), &table) {
+        Ok(schema) => schema,
+        Err(err) => return StageOutcome::Rejected(err),
+    };
+    let plan = match plan_select(&schema, None, filter.as_ref()) {
+        Ok(plan) => plan,
+        Err(err) => return StageOutcome::Rejected(err),
+    };
+    let mut targets = Vec::new();
+    for part_plan in &plan.scanned_partitions {
+        let rows = match scan_partition(store, Some(txn), &schema, part_plan, filter.as_ref()) {
+            Ok(rows) => rows,
+            Err(err) => return StageOutcome::Rejected(err),
+        };
+        for (pk_bytes, _) in rows {
+            targets.push((part_plan.file_id, pk_bytes));
+        }
+    }
+    let affected = targets.len();
+    for (file_id, pk_bytes) in targets {
+        if let Err(err) = store.delete(txn, file_id, &pk_bytes) {
+            return StageOutcome::Fatal(err);
+        }
+    }
+    StageOutcome::Staged(affected)
+}
+
+fn execute_select(store: &SqlStore, stmt: SelectStmt) -> Result<QueryResult, DBError> {
     let validated = validate_and_plan_select(store, &stmt)?;
     let mut matched = Vec::new();
     for part_plan in &validated.plan.scanned_partitions {
@@ -450,93 +1417,12 @@ fn execute_select(store: &PagerStore, stmt: SelectStmt) -> Result<QueryResult, D
     Ok(QueryResult::Rows { columns, rows })
 }
 
-fn execute_update(
-    store: &mut PagerStore,
-    table: String,
-    assignments: Vec<(String, LiteralExpr)>,
-    filter: Option<Predicate>,
-) -> Result<QueryResult, DBError> {
-    let schema = require_writable_table(store, &table)?;
-    let coerced_assignments = validate_assignments(&schema, &assignments)?;
-    let plan = plan_select(&schema, None, filter.as_ref())?;
-
-    let mut planned = Vec::new();
-    for part_plan in &plan.scanned_partitions {
-        let rows = scan_partition(store, None, &schema, part_plan, filter.as_ref())?;
-        for (old_pk, mut values) in rows {
-            for (col_idx, new_value) in &coerced_assignments {
-                values[*col_idx] = new_value.clone();
-            }
-            enforce_not_null(&schema, &values)?;
-            let new_file_id = resolve_row_file_id(&schema, &values)?;
-            let new_pk = encode_primary_key(&schema, &values)?;
-            let new_row_bytes = RowCodec::encode_row(schema.schema_version, &values)?;
-            planned.push(PlannedUpdate {
-                old_file_id: part_plan.file_id,
-                old_pk,
-                new_file_id,
-                new_pk,
-                new_row_bytes,
-            });
-        }
-    }
-
-    if planned.is_empty() {
-        return Ok(QueryResult::AffectedRows(0));
-    }
-
-    let affected = planned.len();
-    let mut txn = store.begin_txn();
-    for update in &planned {
-        PagedBTree::delete(store, &mut txn, update.old_file_id, &update.old_pk)?;
-    }
-    for update in &planned {
-        if PagedBTree::get(store, Some(&txn), update.new_file_id, &update.new_pk)?.is_some() {
-            return Err(DBError::StorageError(format!(
-                "duplicate primary key in table {}",
-                schema.name
-            )));
-        }
-        PagedBTree::put(
-            store,
-            &mut txn,
-            update.new_file_id,
-            &update.new_pk,
-            &update.new_row_bytes,
-        )?;
-    }
-    store.commit(txn)?;
-    Ok(QueryResult::AffectedRows(affected))
-}
-
-fn execute_delete(
-    store: &mut PagerStore,
-    table: String,
-    filter: Option<Predicate>,
-) -> Result<QueryResult, DBError> {
-    let schema = require_writable_table(store, &table)?;
-    let plan = plan_select(&schema, None, filter.as_ref())?;
-    let mut targets = Vec::new();
-    for part_plan in &plan.scanned_partitions {
-        let rows = scan_partition(store, None, &schema, part_plan, filter.as_ref())?;
-        for (pk_bytes, _) in rows {
-            targets.push((part_plan.file_id, pk_bytes));
-        }
-    }
-    if targets.is_empty() {
-        return Ok(QueryResult::AffectedRows(0));
-    }
-    let affected = targets.len();
-    let mut txn = store.begin_txn();
-    for (file_id, pk_bytes) in targets {
-        PagedBTree::delete(store, &mut txn, file_id, &pk_bytes)?;
-    }
-    store.commit(txn)?;
-    Ok(QueryResult::AffectedRows(affected))
-}
-
-fn require_writable_table(store: &PagerStore, table: &str) -> Result<TableSchema, DBError> {
-    let (schema, target_child) = Catalog::load_target(store, None, table)?
+fn require_writable_table(
+    store: &SqlStore,
+    txn: Option<&SqlTxn>,
+    table: &str,
+) -> Result<TableSchema, DBError> {
+    let (schema, target_child) = Catalog::load_target(store, txn, table)?
         .ok_or_else(|| DBError::StorageError(format!("table does not exist: {table}")))?;
     if let Some(child_name) = target_child {
         return Err(DBError::StorageError(format!(
@@ -548,7 +1434,7 @@ fn require_writable_table(store: &PagerStore, table: &str) -> Result<TableSchema
 }
 
 fn validate_and_plan_select(
-    store: &PagerStore,
+    store: &SqlStore,
     stmt: &SelectStmt,
 ) -> Result<ValidatedSelect, DBError> {
     let (schema, target_child) = Catalog::load_target(store, None, &stmt.table)?.ok_or_else(|| {
@@ -693,31 +1579,26 @@ fn encode_primary_key(schema: &TableSchema, values: &[SqlValue]) -> Result<Vec<u
 }
 
 fn scan_partition(
-    store: &PagerStore,
-    txn: Option<&PageTxn>,
+    store: &SqlStore,
+    txn: Option<&SqlTxn>,
     schema: &TableSchema,
     part_plan: &PartitionScanPlan,
     filter: Option<&Predicate>,
 ) -> Result<Vec<(Vec<u8>, Vec<SqlValue>)>, DBError> {
     let raw_entries = match &part_plan.access {
-        ScanAccess::PointLookup(key) => match PagedBTree::get(store, txn, part_plan.file_id, key)? {
+        ScanAccess::PointLookup(key) => match store.get(txn, part_plan.file_id, key)? {
             Some(value) => vec![(key.clone(), value)],
             None => Vec::new(),
         },
-        ScanAccess::RangeScan { start, end } => PagedBTree::scan_range(
-            store,
+        ScanAccess::RangeScan { start, end } => store.scan_range(
             txn,
             part_plan.file_id,
             start.as_ref().map(Vec::as_slice),
             end.as_ref().map(Vec::as_slice),
         )?,
-        ScanAccess::FullScan => PagedBTree::scan_range(
-            store,
-            txn,
-            part_plan.file_id,
-            Bound::Unbounded,
-            Bound::Unbounded,
-        )?,
+        ScanAccess::FullScan => {
+            store.scan_range(txn, part_plan.file_id, Bound::Unbounded, Bound::Unbounded)?
+        }
     };
     let mut matched = Vec::with_capacity(raw_entries.len());
     for (pk_bytes, value_bytes) in raw_entries {
@@ -764,7 +1645,7 @@ mod tests {
 
     fn enabled_db() -> (tempfile::TempDir, SqlDatabase) {
         let dir = tempfile::tempdir().unwrap();
-        let db = SqlDatabase::open(dir.path(), SqlConfig { enabled: true }).unwrap();
+        let db = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
         (dir, db)
     }
 
@@ -1159,7 +2040,7 @@ mod tests {
     fn reopen_durability_and_verify_all_trees() {
         let dir = tempfile::tempdir().unwrap();
         {
-            let db = SqlDatabase::open(dir.path(), SqlConfig { enabled: true }).unwrap();
+            let db = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
             db.execute(
                 "CREATE TABLE kv (bucket INT NOT NULL, id INT NOT NULL, body TEXT, PRIMARY KEY (bucket, id)) PARTITION BY RANGE (bucket)",
             )
@@ -1173,7 +2054,7 @@ mod tests {
             assert_eq!(stats.len(), 2);
         }
 
-        let reopened = SqlDatabase::open(dir.path(), SqlConfig { enabled: true }).unwrap();
+        let reopened = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
         assert_eq!(
             reopened
                 .execute("SELECT id, body FROM kv ORDER BY id ASC")
@@ -1198,7 +2079,7 @@ mod tests {
         let big_blob = vec![0xABu8; 6100];
         let hex_blob = "AB".repeat(6100);
         {
-            let db = SqlDatabase::open(dir.path(), SqlConfig { enabled: true }).unwrap();
+            let db = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
             db.execute("CREATE TABLE blobs (id INT PRIMARY KEY, body TEXT NOT NULL, raw BLOB NOT NULL)")
                 .unwrap();
             let insert_sql = format!(
@@ -1215,7 +2096,7 @@ mod tests {
             assert!(stats[&table_file_id].overflow_pages > 0);
         }
 
-        let reopened = SqlDatabase::open(dir.path(), SqlConfig { enabled: true }).unwrap();
+        let reopened = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
         assert_eq!(
             reopened.execute("SELECT body, raw FROM blobs WHERE id = 1").unwrap(),
             QueryResult::Rows {
@@ -1260,5 +2141,76 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn column_family_lsm_backend_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let lsm = CfLsmConfig {
+            memtable_size_threshold: 64,
+            max_level0_files: 2,
+            target_sstable_bytes: 128,
+            level_base_bytes: 256,
+            level_size_multiplier: 2,
+            wal_segment_size: 256,
+            max_retained_wal_segments: 2,
+            bloom_false_positive_rate: 0.01,
+            ..CfLsmConfig::default()
+        };
+        {
+            let db =
+                SqlDatabase::open(dir.path(), SqlConfig::column_family_lsm_with(lsm.clone()))
+                    .unwrap();
+            assert!(db.verify_all_trees().is_err());
+            db.execute(
+                "CREATE TABLE orders (id BIGINT NOT NULL, region TEXT NOT NULL, note TEXT, PRIMARY KEY (id, region)) PARTITION BY RANGE (id)",
+            )
+            .unwrap();
+            db.execute("CREATE TABLE orders_low PARTITION OF orders FOR VALUES FROM (0) TO (100)")
+                .unwrap();
+            db.execute(
+                "CREATE TABLE orders_high PARTITION OF orders FOR VALUES FROM (100) TO (200)",
+            )
+            .unwrap();
+            db.execute("INSERT INTO orders VALUES (10, 'us', 'first'), (150, 'eu', 'second')")
+                .unwrap();
+            db.execute("UPDATE orders SET id = 120 WHERE id = 10")
+                .unwrap();
+            assert!(matches!(
+                db.verify_storage().unwrap(),
+                SqlStorageStats::ColumnFamilyLsm(_)
+            ));
+        }
+
+        let reopened =
+            SqlDatabase::open(dir.path(), SqlConfig::column_family_lsm_with(lsm)).unwrap();
+        assert_eq!(
+            reopened
+                .execute("SELECT id, region, note FROM orders ORDER BY id ASC")
+                .unwrap(),
+            QueryResult::Rows {
+                columns: vec!["id".into(), "region".into(), "note".into()],
+                rows: vec![
+                    vec![
+                        SqlValue::BigInt(120),
+                        SqlValue::Text("us".into()),
+                        SqlValue::Text("first".into()),
+                    ],
+                    vec![
+                        SqlValue::BigInt(150),
+                        SqlValue::Text("eu".into()),
+                        SqlValue::Text("second".into()),
+                    ],
+                ],
+            }
+        );
+        assert!(matches!(
+            reopened.execute("EXPLAIN SELECT id FROM orders WHERE id = 150").unwrap(),
+            QueryResult::Explain(plan) if plan.pruned_partitions == vec!["orders_low".to_string()]
+        ));
+        assert!(matches!(
+            reopened.verify_storage().unwrap(),
+            SqlStorageStats::ColumnFamilyLsm(_)
+        ));
     }
 }

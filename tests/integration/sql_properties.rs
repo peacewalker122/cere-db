@@ -624,7 +624,7 @@ fn sql_partitioned_tables_match_reference_model(tc: TestCase) {
     let offset = tc.draw(gs::integers::<usize>().max_value(4));
 
     let dir = tempfile::tempdir().unwrap();
-    let mut db = SqlDatabase::open(dir.path(), SqlConfig { enabled: true }).unwrap();
+    let mut db = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
     setup_model_tables(&db);
 
     let mut tables: BTreeMap<&'static str, Vec<ModelRow>> = BTreeMap::new();
@@ -777,7 +777,7 @@ fn sql_partitioned_tables_match_reference_model(tc: TestCase) {
             }
             SqlModelOp::Reopen => {
                 drop(db);
-                db = SqlDatabase::open(dir.path(), SqlConfig { enabled: true }).unwrap();
+                db = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
             }
         }
     }
@@ -800,7 +800,7 @@ fn sql_partitioned_tables_match_reference_model(tc: TestCase) {
     verify_table_file_invariants(&db);
 
     drop(db);
-    let reopened = SqlDatabase::open(dir.path(), SqlConfig { enabled: true }).unwrap();
+    let reopened = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
     verify_sql_table_query(
         &reopened,
         "range_t",
@@ -1149,7 +1149,7 @@ fn sql_partition_pruning_soundness_and_explain(tc: TestCase) {
         .collect();
 
     let dir = tempfile::tempdir().unwrap();
-    let db = SqlDatabase::open(dir.path(), SqlConfig { enabled: true }).unwrap();
+    let db = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
 
     db.execute(
         "CREATE TABLE range_p (k BIGINT NOT NULL, id INT NOT NULL, val BIGINT, note TEXT, PRIMARY KEY (k, id)) PARTITION BY RANGE (k)",
@@ -1361,7 +1361,7 @@ fn sql_config_default_fails_closed_without_creating_files() {
 async fn symmetric_root_isolation_sql_kv2_and_experimental() {
     let sql_dir = tempfile::tempdir().unwrap();
     {
-        let db = SqlDatabase::open(sql_dir.path(), SqlConfig { enabled: true }).unwrap();
+        let db = SqlDatabase::open(sql_dir.path(), SqlConfig::paged_btree()).unwrap();
         db.execute("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
     }
     assert!(KV2::open_with_defaults(sql_dir.path()).await.is_err());
@@ -1375,7 +1375,7 @@ async fn symmetric_root_isolation_sql_kv2_and_experimental() {
         kv2.put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
         kv2.shutdown().await.unwrap();
     }
-    assert!(SqlDatabase::open(kv2_dir.path(), SqlConfig { enabled: true }).is_err());
+    assert!(SqlDatabase::open(kv2_dir.path(), SqlConfig::paged_btree()).is_err());
 
     let exp_dir = tempfile::tempdir().unwrap();
     {
@@ -1384,13 +1384,13 @@ async fn symmetric_root_isolation_sql_kv2_and_experimental() {
         exp.put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
         exp.shutdown().await.unwrap();
     }
-    assert!(SqlDatabase::open(exp_dir.path(), SqlConfig { enabled: true }).is_err());
+    assert!(SqlDatabase::open(exp_dir.path(), SqlConfig::paged_btree()).is_err());
 }
 
 #[test]
 fn default_partition_conflict_rejects_new_overlapping_partition() {
     let dir = tempfile::tempdir().unwrap();
-    let db = SqlDatabase::open(dir.path(), SqlConfig { enabled: true }).unwrap();
+    let db = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
 
     db.execute(
         "CREATE TABLE r (k BIGINT NOT NULL, id INT NOT NULL, PRIMARY KEY (k, id)) PARTITION BY RANGE (k)",
@@ -1443,7 +1443,7 @@ fn default_partition_conflict_rejects_new_overlapping_partition() {
 #[test]
 fn drop_table_requires_cascade_and_removes_partition_files() {
     let dir = tempfile::tempdir().unwrap();
-    let db = SqlDatabase::open(dir.path(), SqlConfig { enabled: true }).unwrap();
+    let db = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
 
     db.execute(
         "CREATE TABLE orders (day INT NOT NULL, id INT NOT NULL, PRIMARY KEY (day, id)) PARTITION BY RANGE (day)",

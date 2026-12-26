@@ -16,7 +16,8 @@ const CATALOG_FILE: &str = "catalog.db";
 const LOCK_FILE: &str = "LOCK";
 const PARTITION_NAME_DIGITS: usize = 20;
 
-const FOREIGN_ARTIFACTS: [&str; 6] = [
+const FOREIGN_ARTIFACTS: [&str; 7] = [
+    "CEREDB-CF-LSM-V1",
     "MANIFEST",
     "sstable",
     "EXPERIMENTAL-WAL-VALUES",

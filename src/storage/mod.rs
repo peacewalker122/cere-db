@@ -1,6 +1,7 @@
 pub mod block;
 pub mod bloom;
 pub mod btree;
+pub mod cf_lsm;
 pub mod checksum;
 pub mod compactionmanager;
 pub mod config;

@@ -1,7 +1,11 @@
 use clap::Parser;
 use log::LevelFilter;
 
-use crate::sql::SqlConfig;
+use crate::server::ServerConfig;
+use crate::sql::{CommitDelayConfig, GroupCommitConfig, SqlConfig, SqlStorageBackend};
+use crate::storage::cf_lsm::{
+    BackgroundMaintenanceConfig, CfLsmConfig, WalPreallocateConfig,
+};
 use crate::storage::config::StorageConfig;
 
 use crate::storage::raft::RaftNodeConfig;
@@ -62,6 +66,30 @@ pub struct Config {
 
     #[arg(long, default_value = "false")]
     pub sql_mode: bool,
+
+    #[arg(long, default_value = "cf-lsm")]
+    pub sql_backend: String,
+
+    #[arg(long, default_value = "false")]
+    pub sql_group_commit: bool,
+
+    #[arg(long, default_value = "0")]
+    pub sql_group_commit_delay_us: u64,
+
+    #[arg(long, default_value = "false")]
+    pub sql_bg_maintenance: bool,
+
+    #[arg(long, default_value = "false")]
+    pub sql_wal_prealloc: bool,
+
+    #[arg(long, default_value = "false")]
+    pub server_mode: bool,
+
+    #[arg(long, default_value = "127.0.0.1:6380")]
+    pub server_bind: String,
+
+    #[arg(long, default_value = "128")]
+    pub server_max_clients: usize,
 }
 
 impl Config {
@@ -104,10 +132,63 @@ impl Config {
         Ok(config)
     }
 
-    pub fn to_sql_config(&self) -> SqlConfig {
-        SqlConfig {
-            enabled: self.sql_mode,
+    pub fn to_sql_config(&self) -> Result<SqlConfig, String> {
+        let backend = match self.sql_backend.to_lowercase().as_str() {
+            "cf-lsm" => SqlStorageBackend::ColumnFamilyLsm,
+            "btree" => SqlStorageBackend::PagedBTree,
+            other => {
+                return Err(format!(
+                    "invalid --sql-backend '{other}' (expected 'cf-lsm' or 'btree')"
+                ));
+            }
+        };
+        if self.sql_group_commit_delay_us > 0 && !self.sql_group_commit {
+            return Err("--sql-group-commit-delay-us requires --sql-group-commit".to_string());
         }
+        let lsm = CfLsmConfig {
+            background_maintenance: if self.sql_bg_maintenance {
+                BackgroundMaintenanceConfig::enabled()
+            } else {
+                BackgroundMaintenanceConfig::default()
+            },
+            wal_preallocate: if self.sql_wal_prealloc {
+                WalPreallocateConfig::enabled()
+            } else {
+                WalPreallocateConfig::default()
+            },
+            ..CfLsmConfig::default()
+        };
+        lsm.validate().map_err(|err| err.to_string())?;
+        let group_commit = if self.sql_group_commit {
+            let base = GroupCommitConfig::enabled();
+            if self.sql_group_commit_delay_us > 0 {
+                base.with_commit_delay(CommitDelayConfig::enabled(self.sql_group_commit_delay_us))
+            } else {
+                base
+            }
+        } else {
+            GroupCommitConfig::default()
+        };
+        group_commit.validate().map_err(|err| err.to_string())?;
+        Ok(SqlConfig {
+            enabled: self.sql_mode,
+            backend,
+            lsm,
+            group_commit,
+        })
+    }
+
+    pub fn to_server_config(&self) -> Result<ServerConfig, String> {
+        let cfg = ServerConfig {
+            enabled: self.server_mode,
+            listen_addr: self.server_bind.clone(),
+            max_clients: self.server_max_clients,
+            ..ServerConfig::default()
+        };
+        if cfg.enabled {
+            cfg.validate().map_err(|err| err.to_string())?;
+        }
+        Ok(cfg)
     }
 
     /// Build a RaftNodeConfig from CLI flags.
@@ -169,6 +250,14 @@ mod tests {
             raft_peers: String::new(),
             raft_http_bind: "127.0.0.1:21001".to_string(),
             sql_mode: false,
+            sql_backend: "cf-lsm".to_string(),
+            sql_group_commit: false,
+            sql_group_commit_delay_us: 0,
+            sql_bg_maintenance: false,
+            sql_wal_prealloc: false,
+            server_mode: false,
+            server_bind: "127.0.0.1:6380".to_string(),
+            server_max_clients: 128,
         }
     }
 
@@ -260,6 +349,84 @@ mod tests {
     fn test_sql_config_defaults_disabled() {
         let config = test_config();
         assert!(!config.sql_mode);
-        assert!(!config.to_sql_config().enabled);
+        let sql_config = config.to_sql_config().unwrap();
+        assert!(!sql_config.enabled);
+        assert_eq!(sql_config.backend, SqlStorageBackend::ColumnFamilyLsm);
+    }
+
+    #[test]
+    fn test_sql_backend_parsing() {
+        let btree = Config {
+            sql_mode: true,
+            sql_backend: "btree".to_string(),
+            ..test_config()
+        };
+        let btree_cfg = btree.to_sql_config().unwrap();
+        assert!(btree_cfg.enabled);
+        assert_eq!(btree_cfg.backend, SqlStorageBackend::PagedBTree);
+
+        let invalid = Config {
+            sql_backend: "unknown".to_string(),
+            ..test_config()
+        };
+        assert!(invalid.to_sql_config().is_err());
+    }
+
+    #[test]
+    fn test_server_and_group_commit_defaults_fail_closed() {
+        let config = test_config();
+        let sql_cfg = config.to_sql_config().unwrap();
+        assert!(!sql_cfg.group_commit.enabled);
+        let server_cfg = config.to_server_config().unwrap();
+        assert!(!server_cfg.enabled);
+
+        let enabled = Config {
+            sql_mode: true,
+            sql_group_commit: true,
+            server_mode: true,
+            server_bind: "127.0.0.1:0".to_string(),
+            server_max_clients: 16,
+            ..test_config()
+        };
+        let enabled_sql = enabled.to_sql_config().unwrap();
+        assert!(enabled_sql.group_commit.enabled);
+        let enabled_server = enabled.to_server_config().unwrap();
+        assert!(enabled_server.enabled);
+        assert_eq!(enabled_server.listen_addr, "127.0.0.1:0");
+        assert_eq!(enabled_server.max_clients, 16);
+
+        let zero_clients = Config {
+            server_mode: true,
+            server_max_clients: 0,
+            ..test_config()
+        };
+        assert!(zero_clients.to_server_config().is_err());
+
+        let base_sql = test_config().to_sql_config().unwrap();
+        assert!(!base_sql.lsm.background_maintenance.enabled);
+        assert!(!base_sql.lsm.wal_preallocate.enabled);
+        assert!(!base_sql.group_commit.commit_delay.enabled);
+        assert_eq!(base_sql.group_commit.commit_delay.delay_us, 0);
+
+        let delay_without_gc = Config {
+            sql_mode: true,
+            sql_group_commit_delay_us: 500,
+            ..test_config()
+        };
+        assert!(delay_without_gc.to_sql_config().is_err());
+
+        let tuned = Config {
+            sql_mode: true,
+            sql_group_commit: true,
+            sql_group_commit_delay_us: 500,
+            sql_bg_maintenance: true,
+            sql_wal_prealloc: true,
+            ..test_config()
+        };
+        let tuned_sql = tuned.to_sql_config().unwrap();
+        assert!(tuned_sql.lsm.background_maintenance.enabled);
+        assert!(tuned_sql.lsm.wal_preallocate.enabled);
+        assert!(tuned_sql.group_commit.commit_delay.enabled);
+        assert_eq!(tuned_sql.group_commit.commit_delay.delay_us, 500);
     }
 }

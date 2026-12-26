@@ -4,8 +4,9 @@ use std::ops::Bound;
 use crate::error::DBError;
 use crate::sql::pruner::{bind_partition_bound, bounds_overlap, value_matches_bound};
 use crate::sql::parser::RawPartitionBound;
+use crate::sql::storage_backend::{CATALOG_ID, SqlStore, SqlTxn};
 use crate::sql::types::{KeyCodec, PartitionBound, RowCodec, TableSchema};
-use crate::storage::btree::{CATALOG_FILE_ID, FileId, PageTxn, PagedBTree, PagerStore};
+use crate::storage::btree::FileId;
 
 const NEXT_FILE_ID_KEY: &[u8] = b"meta:next_file_id";
 const TABLE_PREFIX: &[u8] = b"table:";
@@ -14,13 +15,13 @@ const CHILD_PREFIX: &[u8] = b"child:";
 pub struct Catalog;
 
 impl Catalog {
-    pub fn load_table(
-        store: &PagerStore,
-        txn: Option<&PageTxn>,
+    pub(crate) fn load_table(
+        store: &SqlStore,
+        txn: Option<&SqlTxn>,
         name: &str,
     ) -> Result<Option<TableSchema>, DBError> {
         let key = prefixed_key(TABLE_PREFIX, name);
-        let Some(bytes) = PagedBTree::get(store, txn, CATALOG_FILE_ID, &key)? else {
+        let Some(bytes) = store.get(txn, CATALOG_ID, &key)? else {
             return Ok(None);
         };
         let schema = TableSchema::decode(&bytes)?;
@@ -33,16 +34,16 @@ impl Catalog {
         Ok(Some(schema))
     }
 
-    pub fn load_target(
-        store: &PagerStore,
-        txn: Option<&PageTxn>,
+    pub(crate) fn load_target(
+        store: &SqlStore,
+        txn: Option<&SqlTxn>,
         name: &str,
     ) -> Result<Option<(TableSchema, Option<String>)>, DBError> {
         if let Some(schema) = Self::load_table(store, txn, name)? {
             return Ok(Some((schema, None)));
         }
         let child_key = prefixed_key(CHILD_PREFIX, name);
-        let Some(parent_bytes) = PagedBTree::get(store, txn, CATALOG_FILE_ID, &child_key)? else {
+        let Some(parent_bytes) = store.get(txn, CATALOG_ID, &child_key)? else {
             return Ok(None);
         };
         let parent_name = String::from_utf8(parent_bytes).map_err(|err| {
@@ -63,21 +64,21 @@ impl Catalog {
         Ok(Some((parent, Some(name.to_string()))))
     }
 
-    pub fn name_exists(
-        store: &PagerStore,
-        txn: Option<&PageTxn>,
+    pub(crate) fn name_exists(
+        store: &SqlStore,
+        txn: Option<&SqlTxn>,
         name: &str,
     ) -> Result<bool, DBError> {
         let table_key = prefixed_key(TABLE_PREFIX, name);
-        if PagedBTree::get(store, txn, CATALOG_FILE_ID, &table_key)?.is_some() {
+        if store.get(txn, CATALOG_ID, &table_key)?.is_some() {
             return Ok(true);
         }
         let child_key = prefixed_key(CHILD_PREFIX, name);
-        Ok(PagedBTree::get(store, txn, CATALOG_FILE_ID, &child_key)?.is_some())
+        Ok(store.get(txn, CATALOG_ID, &child_key)?.is_some())
     }
 
-    pub fn allocate_file_id(store: &PagerStore, txn: &mut PageTxn) -> Result<FileId, DBError> {
-        let current = match PagedBTree::get(store, Some(txn), CATALOG_FILE_ID, NEXT_FILE_ID_KEY)? {
+    pub(crate) fn allocate_file_id(store: &SqlStore, txn: &mut SqlTxn) -> Result<FileId, DBError> {
+        let current = match store.get(Some(txn), CATALOG_ID, NEXT_FILE_ID_KEY)? {
             Some(bytes) => {
                 let raw: [u8; 8] = bytes.as_slice().try_into().map_err(|_| {
                     DBError::Corrupted(format!(
@@ -86,7 +87,7 @@ impl Catalog {
                     ))
                 })?;
                 let id = u64::from_be_bytes(raw);
-                if id == CATALOG_FILE_ID {
+                if id == CATALOG_ID {
                     return Err(DBError::Corrupted(
                         "meta:next_file_id cannot equal catalog file id".to_string(),
                     ));
@@ -98,32 +99,20 @@ impl Catalog {
         let next = current
             .checked_add(1)
             .ok_or_else(|| DBError::StorageError("file_id counter overflow".to_string()))?;
-        PagedBTree::put(
-            store,
-            txn,
-            CATALOG_FILE_ID,
-            NEXT_FILE_ID_KEY,
-            &next.to_be_bytes(),
-        )?;
+        store.put(txn, CATALOG_ID, NEXT_FILE_ID_KEY, &next.to_be_bytes())?;
         Ok(current)
     }
 
-    pub fn list_tables(
-        store: &PagerStore,
-        txn: Option<&PageTxn>,
+    pub(crate) fn list_tables(
+        store: &SqlStore,
+        txn: Option<&SqlTxn>,
     ) -> Result<Vec<TableSchema>, DBError> {
         let upper = KeyCodec::encode_prefix_upper_bound(TABLE_PREFIX);
         let end = match upper.as_deref() {
             Some(bytes) => Bound::Excluded(bytes),
             None => Bound::Unbounded,
         };
-        let entries = PagedBTree::scan_range(
-            store,
-            txn,
-            CATALOG_FILE_ID,
-            Bound::Included(TABLE_PREFIX),
-            end,
-        )?;
+        let entries = store.scan_range(txn, CATALOG_ID, Bound::Included(TABLE_PREFIX), end)?;
         let mut tables = Vec::with_capacity(entries.len());
         for (key, value) in entries {
             let suffix = key
@@ -144,9 +133,9 @@ impl Catalog {
         Ok(tables)
     }
 
-    pub fn all_live_file_ids(store: &PagerStore) -> Result<BTreeSet<FileId>, DBError> {
+    pub(crate) fn all_live_file_ids(store: &SqlStore) -> Result<BTreeSet<FileId>, DBError> {
         let mut ids = BTreeSet::new();
-        ids.insert(CATALOG_FILE_ID);
+        ids.insert(CATALOG_ID);
         for schema in Self::list_tables(store, None)? {
             if let Some(file_id) = schema.unpartitioned_file_id {
                 ids.insert(file_id);
@@ -158,51 +147,51 @@ impl Catalog {
         Ok(ids)
     }
 
-    pub fn put_table(
-        store: &PagerStore,
-        txn: &mut PageTxn,
+    pub(crate) fn put_table(
+        store: &SqlStore,
+        txn: &mut SqlTxn,
         schema: &TableSchema,
     ) -> Result<(), DBError> {
         let key = prefixed_key(TABLE_PREFIX, &schema.name);
         let encoded = schema.encode()?;
-        PagedBTree::put(store, txn, CATALOG_FILE_ID, &key, &encoded)?;
+        store.put(txn, CATALOG_ID, &key, &encoded)?;
         Ok(())
     }
 
-    pub fn delete_table(
-        store: &PagerStore,
-        txn: &mut PageTxn,
+    pub(crate) fn delete_table(
+        store: &SqlStore,
+        txn: &mut SqlTxn,
         name: &str,
     ) -> Result<(), DBError> {
         let key = prefixed_key(TABLE_PREFIX, name);
-        PagedBTree::delete(store, txn, CATALOG_FILE_ID, &key)?;
+        store.delete(txn, CATALOG_ID, &key)?;
         Ok(())
     }
 
-    pub fn put_child_mapping(
-        store: &PagerStore,
-        txn: &mut PageTxn,
+    pub(crate) fn put_child_mapping(
+        store: &SqlStore,
+        txn: &mut SqlTxn,
         child_name: &str,
         parent_name: &str,
     ) -> Result<(), DBError> {
         let key = prefixed_key(CHILD_PREFIX, child_name);
-        PagedBTree::put(store, txn, CATALOG_FILE_ID, &key, parent_name.as_bytes())?;
+        store.put(txn, CATALOG_ID, &key, parent_name.as_bytes())?;
         Ok(())
     }
 
-    pub fn delete_child_mapping(
-        store: &PagerStore,
-        txn: &mut PageTxn,
+    pub(crate) fn delete_child_mapping(
+        store: &SqlStore,
+        txn: &mut SqlTxn,
         child_name: &str,
     ) -> Result<(), DBError> {
         let key = prefixed_key(CHILD_PREFIX, child_name);
-        PagedBTree::delete(store, txn, CATALOG_FILE_ID, &key)?;
+        store.delete(txn, CATALOG_ID, &key)?;
         Ok(())
     }
 
-    pub fn validate_new_partition(
-        store: &PagerStore,
-        txn: Option<&PageTxn>,
+    pub(crate) fn validate_new_partition(
+        store: &SqlStore,
+        txn: Option<&SqlTxn>,
         parent_name: &str,
         child_name: &str,
         raw_bound: &RawPartitionBound,
@@ -242,8 +231,7 @@ impl Catalog {
                 .iter()
                 .find(|part| matches!(part.bound, PartitionBound::Default))
         {
-            let rows = PagedBTree::scan_range(
-                store,
+            let rows = store.scan_range(
                 txn,
                 default_part.file_id,
                 Bound::Unbounded,
