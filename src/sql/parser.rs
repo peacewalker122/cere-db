@@ -150,6 +150,20 @@ pub enum SqlStatement {
         filter: Option<Predicate>,
     },
     Explain(SelectStmt),
+    Begin,
+    Commit,
+    Rollback,
+}
+
+pub fn parse_sql_batch(sql: &str) -> Result<Vec<SqlStatement>, DBError> {
+    let dialect = PostgreSqlDialect {};
+    let statements = Parser::parse_sql(&dialect, sql)
+        .map_err(|err| DBError::StorageError(format!("SQL parse error: {err}")))?;
+    let mut parsed = Vec::with_capacity(statements.len());
+    for statement in statements {
+        parsed.push(convert_statement(statement)?);
+    }
+    Ok(parsed)
 }
 
 pub fn parse_sql(sql: &str) -> Result<SqlStatement, DBError> {
@@ -233,6 +247,25 @@ fn convert_statement(statement: Statement) -> Result<SqlStatement, DBError> {
                     "EXPLAIN supports only SELECT statements".to_string(),
                 )),
             }
+        }
+        Statement::StartTransaction { .. } => Ok(SqlStatement::Begin),
+        Statement::Commit { chain, .. } => {
+            if chain {
+                return Err(DBError::StorageError(
+                    "COMMIT AND CHAIN is not supported".to_string(),
+                ));
+            }
+            Ok(SqlStatement::Commit)
+        }
+        Statement::Rollback {
+            chain, savepoint, ..
+        } => {
+            if chain || savepoint.is_some() {
+                return Err(DBError::StorageError(
+                    "ROLLBACK modifiers and savepoints are not supported".to_string(),
+                ));
+            }
+            Ok(SqlStatement::Rollback)
         }
         other => Err(DBError::StorageError(format!(
             "unsupported SQL statement: {other}"

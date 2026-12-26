@@ -155,4 +155,9 @@ pub struct CfLsmStats {
     pub committed_sequence: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CfLsmSnapshot {
+    pub cfs: BTreeMap<CfId, Vec<(Vec<u8>, Vec<u8>)>>,
+}
+
 pub use store::{CfLsmStore, CfLsmTxn};
