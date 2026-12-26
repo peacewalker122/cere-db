@@ -247,8 +247,43 @@ Both `RaftWalConfig` (`src/storage/raft_wal/mod.rs`) and `RaftSqlConfig` (`src/s
 - `RaftSqlEntrypoint` and `SqlEntrypoint` buffer per-client `BEGIN`/`COMMIT`/`ROLLBACK` sessions in `MultiClientServer` and clear uncommitted buffers on `ROLLBACK`, `EXIT`/`QUIT`, or abrupt disconnect (`ClientEntrypoint::on_disconnect`).
 
 ```bash
-cargo run -- --sql-mode --raft-mode --raft-init --raft-node-id 1 --raft-http-bind 127.0.0.1:21001 --raft-peers "2:127.0.0.1:21002,3:127.0.0.1:21003" --sql-group-commit --sql-bg-maintenance --sql-wal-prealloc --sql-group-commit-delay-us 500 --server-mode --server-bind 127.0.0.1:6380 --data-dir ./raft-sql-1
+cargo run -- --sql-mode --raft-mode --raft-init --raft-node-id 1 --raft-http-bind 127.0.0.1:21001 --raft-peers "2:127.0.0.1:21002,3:127.0.0.1:21003" --sql-group-commit --sql-bg-maintenance --sql-wal-prealloc --sql-group-commit-delay-us 500 --sql-secondary-indexes --sql-binary-batch --raft-single-wal --raft-durability fsync --server-mode --server-bind 127.0.0.1:6380 --data-dir ./raft-sql-1
 ```
+
+Opt-in outbox/streaming flags (all default fail-closed: `false` / `fsync`):
+
+- `--sql-secondary-indexes` (`SecondaryIndexConfig`): `CREATE INDEX` / `DROP INDEX` with per-partition index files, `IndexScan` keyset cursor planning, and `O(log N + LIMIT)` bounded LSM range scans (`SstableRangeIter` + `scan_range_limit`).
+- `--sql-binary-batch` (`BinaryBatchConfig`): zero-SQL-parse `BinaryAppendBatch` / `BinaryIndexFetch` API with cross-partition k-way merge and Raft forwarding/coalescing.
+- `--raft-single-wal` (`SingleWalApplyConfig` / `ExternalWalConfig`): runs CF-LSM without a second local WAL; writes stay in memory until atomic multi-CF `checkpoint_all_cfs` (DDL, membership, memtable threshold, snapshot, or shutdown).
+- `--raft-durability fsync|quorum-mem` (`DurabilityMode`): strict per-batch `fdatasync` (`fsync`, default) or OS page-cache quorum replication (`quorum-mem`, matching Kafka `acks=all`; metadata/votes/segment creation remain `sync_all()`).
+- `MultiRaftCluster` / `MultiRaftConfig` (`src/sql/multi_raft/mod.rs`): runs `shard_count` independent OpenRaft groups across `replication_factor` logical nodes with staggered preferred leaders and per-node kill/restart failover.
+
+Run the 100k-row indexed polling and Multi-Raft benchmark:
+
+```bash
+cargo build --release --example kafka_outbox_bench
+./target/release/examples/kafka_outbox_bench --work-dir target/kafka-bench-tmp
+```
+
+On NVMe `btrfs` (`i5-1135G7`, all replicas on one drive, 100k rows / 50 polls × `LIMIT 100`):
+
+| Poll Mode | Avg | p99 | Events/sec |
+|---|---:|---:|---:|
+| `sql_full_scan` (no index) | 109.183 ms | 158.551 ms | 910 |
+| `sql_index_scan` (`(shard_key, txid, id)`) | 0.114 ms | 0.210 ms | 850,302 |
+| `binary_index_fetch` (no SQL parse) | 0.073 ms | 0.090 ms | 1,283,500 |
+
+Replicated 8-client writes on NVMe `btrfs` (vs single-node PG17 Podman `btrfs`: `543.53 TPS` small / `582.18 TPS` large):
+
+| Variant | Msgs/sec | MB/s | Avg | p99 |
+|---|---:|---:|---:|---:|
+| 1-raft single-wal `fsync` small `1r` | 813 | 0.00 | 9.84 ms | 24.45 ms |
+| 1-raft single-wal `fsync` 12.8 KB `1r` | 723 | 8.84 | 11.04 ms | 20.07 ms |
+| 1-raft single-wal `quorum-mem` small `1r` | 3,062 | 0.01 | 2.61 ms | 5.79 ms |
+| 4-raft single-wal `fsync` small `1r` | 643 | 0.00 | 12.43 ms | 18.61 ms |
+| 4-raft single-wal `quorum-mem` small `1r` | 3,786 | 0.01 | 2.10 ms | 4.40 ms |
+| 4-raft single-wal `quorum-mem` small `64r` | 154,582 | 0.29 | 3.24 ms | 5.72 ms |
+| 4-raft single-wal `quorum-mem` 12.8 KB `64r` | 6,720 | 82.11 | 71.43 ms | 784.01 ms |
 
 Run the live 3-node cluster walkthrough and durable 8-client NVMe `btrfs` benchmark:
 
@@ -286,6 +321,7 @@ Integration tests include property-based suites built with `hegeltest`:
 - `tests/integration/cf_lsm_properties.rs`: Column Family LSM multi-CF flush/compaction/tombstone/reopen model, CF-LSM WAL crash/corruption atomicity, preallocated WAL zero-tail & corruption invariants, background maintenance concurrent read/drop model, partitioned SQL differential model on `cf-lsm`, partition-pruning soundness + `EXPLAIN`, 4-way symmetric root isolation, `DROP TABLE ... CASCADE` CF directory removal, and cold-CF WAL reclamation.
 - `tests/integration/multi_client_properties.rs`: fail-closed `ServerConfig`/`GroupCommitConfig`/`CommitDelayConfig` defaults, deterministic single-threaded group-commit coalescing + error isolation + torn-tail recovery, Hegel schedule-driven serializability across `cf-lsm`/`btree` and `max_clients` cap checks on `KvEntrypoint(Experimental)`, and concurrent TCP multi-client SQL/KV tests (including `commit_delay` coalescing).
 - `tests/integration/raft_sql_properties.rs`: fail-closed `RaftSqlConfig`/`RaftWalConfig` defaults, Hegel differential `SegmentedRaftLogStore` model (inclusive `truncate`/`purge`, prealloc zero-tail, torn-tail, non-final corruption), 3-node atomic commit/rollback/forwarding/linearizable + `LocalStale` reads, follower snapshot catch-up + leader failover, Hegel 3-node replica convergence model, and end-to-end TCP `RaftSqlEntrypoint` `BEGIN`/`COMMIT`/`ROLLBACK` + disconnect cleanup.
+- `tests/integration/secondary_index_properties.rs`: fail-closed index/binary/single-WAL/durability flags, Hegel composite secondary index differential model across `INSERT`/`UPDATE`/cross-partition move/`DELETE`/partition churn/`Reopen`, Hegel `BinaryAppendBatch` + `BinaryIndexFetch` cross-partition pagination model, and 3-node single-WAL `Fsync`/`QuorumMemory` tests.
 
 ```bash
 cargo test --test integration properties
@@ -293,8 +329,10 @@ cargo test --test integration sql_properties
 cargo test --test integration cf_lsm_properties
 cargo test --test integration multi_client_properties
 cargo test --test integration raft_sql_properties
+cargo test --test integration secondary_index_properties
 HEGEL_TEST_CASES=200 cargo test --test integration cf_lsm_properties
 HEGEL_TEST_CASES=20 cargo test --test integration raft_sql_properties
+HEGEL_TEST_CASES=20 cargo test --test integration secondary_index_properties
 ```
 
 ## Tombstone reclamation
