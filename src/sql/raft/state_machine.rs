@@ -13,8 +13,8 @@ use tokio::sync::Mutex;
 
 use crate::error::DBError;
 use crate::sql::executor::{
-    QueryResult, SqlCommitMetrics, execute_atomic_statements, execute_independent_batch,
-    is_ddl_statement,
+    QueryResult, SqlCommitMetrics, execute_atomic_statements_with_options, execute_binary_append,
+    execute_independent_batch_with_options, is_ddl_statement,
 };
 use crate::sql::parser::{SqlStatement, parse_sql};
 use crate::sql::raft::types::{
@@ -58,12 +58,16 @@ pub(crate) struct SqlRaftStateMachine {
     snapshot_dir: PathBuf,
     inner: Arc<Mutex<SmState>>,
     commit_metrics: Arc<SqlCommitMetrics>,
+    single_wal_apply: bool,
+    checkpoint_threshold_bytes: usize,
+    secondary_indexes_enabled: bool,
 }
 
 pub(crate) struct SqlRaftSnapshotBuilder {
     store: Arc<RwLock<SqlStore>>,
     snapshot_dir: PathBuf,
     inner: Arc<Mutex<SmState>>,
+    single_wal_apply: bool,
 }
 
 impl SqlRaftStateMachine {
@@ -71,6 +75,9 @@ impl SqlRaftStateMachine {
         store: Arc<RwLock<SqlStore>>,
         snapshot_dir: PathBuf,
         commit_metrics: Arc<SqlCommitMetrics>,
+        single_wal_apply: bool,
+        checkpoint_threshold_bytes: usize,
+        secondary_indexes_enabled: bool,
     ) -> Result<Self, DBError> {
         fs::create_dir_all(&snapshot_dir)?;
         let persisted = {
@@ -106,7 +113,27 @@ impl SqlRaftStateMachine {
                 current_snapshot,
             })),
             commit_metrics,
+            single_wal_apply,
+            checkpoint_threshold_bytes,
+            secondary_indexes_enabled,
         })
+    }
+
+    pub(crate) async fn checkpoint_now(&self) -> Result<(), DBError> {
+        let store_arc = Arc::clone(&self.store);
+        let (last_applied, last_membership) = {
+            let guard = self.inner.lock().await;
+            (guard.last_applied, guard.last_membership.clone())
+        };
+        tokio::task::spawn_blocking(move || -> Result<(), DBError> {
+            let mut store = store_arc.write().map_err(|_| {
+                DBError::MutexPoisoned("SQL store write lock poisoned".to_string())
+            })?;
+            let meta_bytes = encode_raft_meta(last_applied, &last_membership)?;
+            store.checkpoint_all(Some((RAFT_STATE_META_KEY, &meta_bytes)))
+        })
+        .await
+        .map_err(|e| DBError::StorageError(format!("checkpoint task join failed: {e}")))?
     }
 }
 
@@ -115,6 +142,7 @@ impl RaftSnapshotBuilder<SqlRaftTypeConfig> for SqlRaftSnapshotBuilder {
         let store_arc = Arc::clone(&self.store);
         let snapshot_dir = self.snapshot_dir.clone();
         let inner_arc = Arc::clone(&self.inner);
+        let single_wal_apply = self.single_wal_apply;
 
         let (last_applied, last_membership, seq) = {
             let mut guard = inner_arc.lock().await;
@@ -127,7 +155,14 @@ impl RaftSnapshotBuilder<SqlRaftTypeConfig> for SqlRaftSnapshotBuilder {
         };
 
         let stored = tokio::task::spawn_blocking(move || -> Result<StoredSnapshot, DBError> {
-            let data = {
+            let data = if single_wal_apply {
+                let mut guard = store_arc.write().map_err(|_| {
+                    DBError::MutexPoisoned("SQL store write lock poisoned".to_string())
+                })?;
+                let meta_bytes = encode_raft_meta(last_applied, &last_membership)?;
+                guard.checkpoint_all(Some((RAFT_STATE_META_KEY, &meta_bytes)))?;
+                guard.export_snapshot()?
+            } else {
                 let guard = store_arc.read().map_err(|_| {
                     DBError::MutexPoisoned("SQL store read lock poisoned".to_string())
                 })?;
@@ -185,6 +220,9 @@ impl RaftStateMachine<SqlRaftTypeConfig> for SqlRaftStateMachine {
         let batch: Vec<Entry<SqlRaftTypeConfig>> = entries.into_iter().collect();
         let store_arc = Arc::clone(&self.store);
         let commit_metrics = Arc::clone(&self.commit_metrics);
+        let single_wal_apply = self.single_wal_apply;
+        let checkpoint_threshold_bytes = self.checkpoint_threshold_bytes;
+        let secondary_indexes_enabled = self.secondary_indexes_enabled;
         let (mut last_applied, mut last_membership) = {
             let guard = self.inner.lock().await;
             (guard.last_applied, guard.last_membership.clone())
@@ -200,33 +238,55 @@ impl RaftStateMachine<SqlRaftTypeConfig> for SqlRaftStateMachine {
                         DBError::MutexPoisoned("SQL store write lock poisoned".to_string())
                     })?;
                     let mut responses = Vec::with_capacity(batch.len());
+                    let mut force_checkpoint = false;
 
                     for entry in batch {
                         last_applied = Some(entry.log_id);
                         match entry.payload {
                             EntryPayload::Blank => {
-                                let meta_bytes = encode_raft_meta(last_applied, &last_membership)?;
-                                store.put_catalog_meta(RAFT_STATE_META_KEY, &meta_bytes)?;
+                                if !single_wal_apply {
+                                    let meta_bytes =
+                                        encode_raft_meta(last_applied, &last_membership)?;
+                                    store.put_catalog_meta(RAFT_STATE_META_KEY, &meta_bytes)?;
+                                }
                                 responses.push(RaftSqlResponse::Noop);
                             }
                             EntryPayload::Membership(membership) => {
                                 last_membership =
                                     StoredMembership::new(Some(entry.log_id), membership);
-                                let meta_bytes = encode_raft_meta(last_applied, &last_membership)?;
-                                store.put_catalog_meta(RAFT_STATE_META_KEY, &meta_bytes)?;
+                                if single_wal_apply {
+                                    force_checkpoint = true;
+                                } else {
+                                    let meta_bytes =
+                                        encode_raft_meta(last_applied, &last_membership)?;
+                                    store.put_catalog_meta(RAFT_STATE_META_KEY, &meta_bytes)?;
+                                }
                                 responses.push(RaftSqlResponse::Noop);
                             }
                             EntryPayload::Normal(req) => {
                                 let meta_bytes = encode_raft_meta(last_applied, &last_membership)?;
-                                let resp = apply_normal_request(
+                                let (resp, contains_ddl) = apply_normal_request(
                                     &mut store,
                                     req,
                                     &meta_bytes,
                                     &commit_metrics,
+                                    single_wal_apply,
+                                    secondary_indexes_enabled,
                                 )?;
+                                if contains_ddl {
+                                    force_checkpoint = true;
+                                }
                                 responses.push(resp);
                             }
                         }
+                    }
+
+                    if single_wal_apply
+                        && (force_checkpoint
+                            || store.dirty_memtable_bytes()? >= checkpoint_threshold_bytes)
+                    {
+                        let meta_bytes = encode_raft_meta(last_applied, &last_membership)?;
+                        store.checkpoint_all(Some((RAFT_STATE_META_KEY, &meta_bytes)))?;
                     }
 
                     Ok((responses, last_applied, last_membership))
@@ -247,6 +307,7 @@ impl RaftStateMachine<SqlRaftTypeConfig> for SqlRaftStateMachine {
             store: Arc::clone(&self.store),
             snapshot_dir: self.snapshot_dir.clone(),
             inner: Arc::clone(&self.inner),
+            single_wal_apply: self.single_wal_apply,
         }
     }
 
@@ -319,7 +380,10 @@ fn apply_normal_request(
     req: RaftSqlRequest,
     meta_bytes: &[u8],
     commit_metrics: &SqlCommitMetrics,
-) -> Result<RaftSqlResponse, DBError> {
+    single_wal_apply: bool,
+    secondary_indexes_enabled: bool,
+) -> Result<(RaftSqlResponse, bool), DBError> {
+    let meta_opt = (!single_wal_apply).then_some((RAFT_STATE_META_KEY, meta_bytes));
     match req {
         RaftSqlRequest::AtomicTxn { statements } => {
             let mut parsed = Vec::with_capacity(statements.len());
@@ -330,33 +394,49 @@ fn apply_normal_request(
                             stmt,
                             SqlStatement::Begin | SqlStatement::Commit | SqlStatement::Rollback
                         ) {
-                            store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
-                            return Ok(RaftSqlResponse::TxnErr(
-                                "BEGIN/COMMIT/ROLLBACK are not allowed inside AtomicTxn"
-                                    .to_string(),
+                            if !single_wal_apply {
+                                store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
+                            }
+                            return Ok((
+                                RaftSqlResponse::TxnErr(
+                                    "BEGIN/COMMIT/ROLLBACK are not allowed inside AtomicTxn"
+                                        .to_string(),
+                                ),
+                                false,
                             ));
                         }
                         parsed.push(stmt);
                     }
                     Err(err) => {
-                        store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
-                        return Ok(RaftSqlResponse::TxnErr(err.to_string()));
+                        if !single_wal_apply {
+                            store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
+                        }
+                        return Ok((RaftSqlResponse::TxnErr(err.to_string()), false));
                     }
                 }
             }
             if parsed.is_empty() {
-                store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
-                return Ok(RaftSqlResponse::TxnOk(Vec::new()));
+                if !single_wal_apply {
+                    store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
+                }
+                return Ok((RaftSqlResponse::TxnOk(Vec::new()), false));
             }
-            match execute_atomic_statements(store, parsed, Some((RAFT_STATE_META_KEY, meta_bytes)))
-            {
+            let contains_ddl = parsed.iter().any(is_ddl_statement);
+            match execute_atomic_statements_with_options(
+                store,
+                parsed,
+                meta_opt,
+                secondary_indexes_enabled,
+            ) {
                 Ok(results) => {
                     commit_metrics.record_batch(results.len().max(1));
-                    Ok(RaftSqlResponse::TxnOk(results))
+                    Ok((RaftSqlResponse::TxnOk(results), contains_ddl))
                 }
                 Err(err) => {
-                    store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
-                    Ok(RaftSqlResponse::TxnErr(err.to_string()))
+                    if !single_wal_apply {
+                        store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
+                    }
+                    Ok((RaftSqlResponse::TxnErr(err.to_string()), false))
                 }
             }
         }
@@ -379,19 +459,23 @@ fn apply_normal_request(
             }
 
             if valid_stmts.is_empty() {
-                store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
-                return Ok(RaftSqlResponse::Batch(slots));
+                if !single_wal_apply {
+                    store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
+                }
+                return Ok((RaftSqlResponse::Batch(slots), false));
             }
 
             let is_single_ddl = valid_stmts.len() == 1 && is_ddl_statement(&valid_stmts[0]);
-            let batch_results = execute_independent_batch(
+            let batch_results = execute_independent_batch_with_options(
                 store,
                 valid_stmts,
-                Some((RAFT_STATE_META_KEY, meta_bytes)),
+                meta_opt,
                 Some(commit_metrics),
+                secondary_indexes_enabled,
             );
-            let mut needs_meta_fallback = is_single_ddl
-                && batch_results.first().is_some_and(Result::is_err);
+            let ddl_committed = is_single_ddl && batch_results.first().is_some_and(Result::is_ok);
+            let mut needs_meta_fallback =
+                is_single_ddl && batch_results.first().is_some_and(Result::is_err);
             let any_ok = batch_results.iter().any(Result::is_ok);
             if !is_single_ddl && !any_ok {
                 needs_meta_fallback = true;
@@ -401,12 +485,25 @@ fn apply_normal_request(
                 slots[idx] = res.map_err(|e| e.to_string());
             }
 
-            if needs_meta_fallback {
+            if !single_wal_apply && needs_meta_fallback {
                 store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
             }
 
-            Ok(RaftSqlResponse::Batch(slots))
+            Ok((RaftSqlResponse::Batch(slots), ddl_committed))
         }
+        RaftSqlRequest::BinaryAppend(batch) => match execute_binary_append(store, &batch, meta_opt)
+        {
+            Ok(count) => {
+                commit_metrics.record_batch(count.max(1));
+                Ok((RaftSqlResponse::BinaryAppendOk(count), false))
+            }
+            Err(err) => {
+                if !single_wal_apply {
+                    store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
+                }
+                Ok((RaftSqlResponse::TxnErr(err.to_string()), false))
+            }
+        },
     }
 }
 

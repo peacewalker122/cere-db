@@ -7,10 +7,12 @@ pub mod storage_backend;
 pub mod types;
 
 pub use executor::{
-    CommitDelayConfig, GroupCommitConfig, QueryResult, SqlCommitMetricsSnapshot, SqlConfig,
-    SqlDatabase,
+    BinaryBatchConfig, CommitDelayConfig, GroupCommitConfig, QueryResult, SecondaryIndexConfig,
+    SqlCommitMetricsSnapshot, SqlConfig, SqlDatabase,
 };
 pub use pruner::{ExplainPlan, PartitionScanPlan, ScanAccess};
-pub use raft::{RaftSqlConfig, RaftSqlDatabase, ReadConsistency};
+pub use raft::{RaftSqlConfig, RaftSqlDatabase, ReadConsistency, SingleWalApplyConfig};
 pub use storage_backend::{SqlStorageBackend, SqlStorageStats};
-pub use types::{SqlType, SqlValue};
+pub use types::{
+    BinaryAppendBatch, BinaryIndexFetch, BinaryRow, IndexDef, SqlType, SqlValue,
+};
