@@ -1,0 +1,1315 @@
+pub mod network;
+pub mod server;
+pub mod state_machine;
+pub mod types;
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use openraft::error::{ClientWriteError, RaftError};
+use openraft::{BasicNode, Raft, RaftMetrics, SnapshotPolicy};
+use tokio::sync::{Notify, oneshot};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::DBError;
+use crate::sql::catalog::Catalog;
+use crate::sql::executor::{
+    GroupCommitConfig, QueryResult, SqlCommitMetrics, SqlCommitMetricsSnapshot,
+    execute_read_statement, is_ddl_statement,
+};
+use crate::sql::parser::{SqlStatement, parse_sql, parse_sql_batch};
+use crate::sql::raft::network::SqlRaftNetwork;
+use crate::sql::raft::server::{ForwardHandler, start_sql_raft_http_server};
+use crate::sql::raft::state_machine::SqlRaftStateMachine;
+pub use crate::sql::raft::types::ReadConsistency;
+use crate::sql::raft::types::{
+    ForwardPayload, ForwardRequest, ForwardResponse, RaftSqlRequest, RaftSqlResponse,
+    SqlRaftTypeConfig,
+};
+use crate::sql::storage_backend::{SqlStorageBackend, SqlStorageStats, SqlStore};
+use crate::storage::cf_lsm::CfLsmConfig;
+use crate::storage::raft_wal::{RaftWalConfig, SegmentedRaftLogStore};
+
+const RAFT_SQL_ROOT_MARKER: &str = "CEREDB-RAFT-SQL-V1";
+const RAFT_SQL_MARKER_CONTENT: &[u8] = b"ceredb-raft-sql-v1\n";
+
+#[derive(Debug, Clone)]
+pub struct RaftSqlConfig {
+    pub enabled: bool,
+    pub node_id: u64,
+    pub http_bind: SocketAddr,
+    pub peers: Vec<(u64, String)>,
+    pub lsm: CfLsmConfig,
+    pub wal: RaftWalConfig,
+    pub group_commit: GroupCommitConfig,
+    pub default_read_consistency: ReadConsistency,
+    pub snapshot_logs_since_last: u64,
+    pub max_forward_hops: u8,
+    pub election_timeout_min_ms: u64,
+    pub election_timeout_max_ms: u64,
+    pub heartbeat_interval_ms: u64,
+}
+
+impl Default for RaftSqlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            node_id: 1,
+            http_bind: SocketAddr::from(([127, 0, 0, 1], 21001)),
+            peers: Vec::new(),
+            lsm: CfLsmConfig::default(),
+            wal: RaftWalConfig::enabled(),
+            group_commit: GroupCommitConfig::default(),
+            default_read_consistency: ReadConsistency::Linearizable,
+            snapshot_logs_since_last: 1000,
+            max_forward_hops: 3,
+            election_timeout_min_ms: 150,
+            election_timeout_max_ms: 300,
+            heartbeat_interval_ms: 50,
+        }
+    }
+}
+
+impl RaftSqlConfig {
+    pub fn enabled(node_id: u64, http_bind: SocketAddr, peers: Vec<(u64, String)>) -> Self {
+        Self {
+            enabled: true,
+            node_id,
+            http_bind,
+            peers,
+            ..Self::default()
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), DBError> {
+        if self.node_id == 0 {
+            return Err(DBError::StorageError(
+                "raft SQL node_id must be greater than zero".to_string(),
+            ));
+        }
+        if !self.wal.enabled {
+            return Err(DBError::StorageError(
+                "raft WAL must be enabled when raft SQL is enabled".to_string(),
+            ));
+        }
+        self.wal.validate()?;
+        self.lsm.validate()?;
+        self.group_commit.validate()?;
+        if self.heartbeat_interval_ms == 0 {
+            return Err(DBError::StorageError(
+                "heartbeat_interval_ms must be greater than zero".to_string(),
+            ));
+        }
+        if self.election_timeout_min_ms <= self.heartbeat_interval_ms {
+            return Err(DBError::StorageError(
+                "election_timeout_min_ms must exceed heartbeat_interval_ms".to_string(),
+            ));
+        }
+        if self.election_timeout_max_ms <= self.election_timeout_min_ms {
+            return Err(DBError::StorageError(
+                "election_timeout_max_ms must exceed election_timeout_min_ms".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct QueuedRaftWrite {
+    sql: String,
+    bytes: usize,
+    completion: oneshot::Sender<Result<QueryResult, DBError>>,
+}
+
+struct QueueState {
+    requests: VecDeque<QueuedRaftWrite>,
+    running: bool,
+}
+
+struct RaftSqlWriteQueue {
+    config: GroupCommitConfig,
+    state: Mutex<QueueState>,
+    async_notify: Notify,
+}
+
+impl RaftSqlWriteQueue {
+    fn new(config: GroupCommitConfig) -> Self {
+        Self {
+            config,
+            state: Mutex::new(QueueState {
+                requests: VecDeque::new(),
+                running: false,
+            }),
+            async_notify: Notify::new(),
+        }
+    }
+
+    fn batch_ready_locked(&self, state: &QueueState) -> bool {
+        let mut count = 0usize;
+        let mut total_bytes = 0usize;
+        for item in &state.requests {
+            if count > 0 && total_bytes.saturating_add(item.bytes) > self.config.max_batch_bytes {
+                return true;
+            }
+            count += 1;
+            total_bytes = total_bytes.saturating_add(item.bytes);
+            if count >= self.config.max_batch_requests {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn enqueue(
+        &self,
+        sql: String,
+        completion: oneshot::Sender<Result<QueryResult, DBError>>,
+    ) -> Result<bool, DBError> {
+        let bytes = sql.len().max(64);
+        let (should_start, should_notify) = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| DBError::MutexPoisoned("raft write queue poisoned".to_string()))?;
+            state.requests.push_back(QueuedRaftWrite {
+                sql,
+                bytes,
+                completion,
+            });
+            let should_start = !state.running;
+            state.running = true;
+            let should_notify =
+                self.config.commit_delay.enabled && self.batch_ready_locked(&state);
+            (should_start, should_notify)
+        };
+        if should_notify {
+            self.async_notify.notify_waiters();
+        }
+        Ok(should_start)
+    }
+
+    async fn wait_for_coalesce(&self) {
+        if !self.config.commit_delay.enabled {
+            return;
+        }
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_micros(self.config.commit_delay.delay_us);
+        loop {
+            let notified = self.async_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let Ok(state) = self.state.lock() else {
+                    return;
+                };
+                if self.batch_ready_locked(&state) {
+                    return;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn drain_batch(&self) -> Result<Option<Vec<QueuedRaftWrite>>, DBError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| DBError::MutexPoisoned("raft write queue poisoned".to_string()))?;
+        if state.requests.is_empty() {
+            state.running = false;
+            return Ok(None);
+        }
+        let mut batch = Vec::new();
+        let mut total_bytes = 0usize;
+        while batch.len() < self.config.max_batch_requests {
+            let Some(next) = state.requests.front() else {
+                break;
+            };
+            if !batch.is_empty()
+                && total_bytes.saturating_add(next.bytes) > self.config.max_batch_bytes
+            {
+                break;
+            }
+            let Some(item) = state.requests.pop_front() else {
+                break;
+            };
+            total_bytes = total_bytes.saturating_add(item.bytes);
+            batch.push(item);
+        }
+        Ok(Some(batch))
+    }
+}
+
+struct RaftQueueRunnerGuard {
+    queue: Arc<RaftSqlWriteQueue>,
+    finished: bool,
+}
+
+impl RaftQueueRunnerGuard {
+    fn new(queue: Arc<RaftSqlWriteQueue>) -> Self {
+        Self {
+            queue,
+            finished: false,
+        }
+    }
+
+    fn mark_finished(&mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for RaftQueueRunnerGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let stranded: Vec<QueuedRaftWrite> = match self.queue.state.lock() {
+            Ok(mut state) => {
+                state.running = false;
+                state.requests.drain(..).collect()
+            }
+            Err(_) => Vec::new(),
+        };
+        for item in stranded {
+            let _ = item.completion.send(Err(DBError::StorageError(
+                "raft SQL commit runner stopped unexpectedly".to_string(),
+            )));
+        }
+    }
+}
+
+struct ForwardContext {
+    raft: Raft<SqlRaftTypeConfig>,
+    store: Arc<RwLock<SqlStore>>,
+    network: SqlRaftNetwork,
+    write_queue: Option<Arc<RaftSqlWriteQueue>>,
+    max_forward_hops: u8,
+}
+
+pub struct RaftSqlDatabase {
+    node_id: u64,
+    http_addr: SocketAddr,
+    raft: Raft<SqlRaftTypeConfig>,
+    store: Arc<RwLock<SqlStore>>,
+    log_store: SegmentedRaftLogStore<SqlRaftTypeConfig>,
+    network: SqlRaftNetwork,
+    peer_addrs: Arc<RwLock<BTreeMap<u64, String>>>,
+    write_queue: Option<Arc<RaftSqlWriteQueue>>,
+    commit_metrics: Arc<SqlCommitMetrics>,
+    default_read_consistency: ReadConsistency,
+    max_forward_hops: u8,
+    server_cancel: Mutex<Option<CancellationToken>>,
+    server_handle: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+}
+
+impl RaftSqlDatabase {
+    pub async fn open(root: impl AsRef<Path>, config: RaftSqlConfig) -> Result<Self, DBError> {
+        if !config.enabled {
+            return Err(DBError::StorageError(
+                "raft SQL consensus layer is disabled".to_string(),
+            ));
+        }
+        config.validate()?;
+
+        let root = root.as_ref();
+        fs::create_dir_all(root)?;
+        ensure_root_marker(root)?;
+
+        let wal_dir = root.join("raft-wal");
+        let state_dir = root.join("state");
+        let snapshot_dir = root.join("raft-snapshots");
+
+        let log_store =
+            SegmentedRaftLogStore::<SqlRaftTypeConfig>::open(&wal_dir, config.wal)?;
+        let store = Arc::new(RwLock::new(SqlStore::open(
+            &state_dir,
+            SqlStorageBackend::ColumnFamilyLsm,
+            config.lsm.clone(),
+        )?));
+        let commit_metrics = Arc::new(SqlCommitMetrics::default());
+        let state_machine =
+            SqlRaftStateMachine::open(Arc::clone(&store), snapshot_dir, Arc::clone(&commit_metrics))?;
+
+        let peer_map: BTreeMap<u64, String> = config.peers.iter().cloned().collect();
+        let peer_addrs = Arc::new(RwLock::new(peer_map));
+        let network = SqlRaftNetwork::new(Arc::clone(&peer_addrs))?;
+
+        let raft_config = Arc::new(
+            openraft::Config {
+                cluster_name: "ceredb-sql".to_string(),
+                heartbeat_interval: config.heartbeat_interval_ms,
+                election_timeout_min: config.election_timeout_min_ms,
+                election_timeout_max: config.election_timeout_max_ms,
+                snapshot_policy: SnapshotPolicy::LogsSinceLast(config.snapshot_logs_since_last),
+                ..Default::default()
+            }
+            .validate()
+            .map_err(|e| DBError::StorageError(format!("invalid openraft config: {e}")))?,
+        );
+
+        let raft = Raft::new(
+            config.node_id,
+            raft_config,
+            network.clone(),
+            log_store.clone(),
+            state_machine,
+        )
+        .await
+        .map_err(|e| DBError::StorageError(format!("failed to start raft node: {e}")))?;
+
+        let write_queue = config
+            .group_commit
+            .enabled
+            .then(|| Arc::new(RaftSqlWriteQueue::new(config.group_commit)));
+
+        let forward_ctx = Arc::new(ForwardContext {
+            raft: raft.clone(),
+            store: Arc::clone(&store),
+            network: network.clone(),
+            write_queue: write_queue.clone(),
+            max_forward_hops: config.max_forward_hops,
+        });
+        let forward_handler: ForwardHandler = Arc::new(move |req| {
+            let ctx = Arc::clone(&forward_ctx);
+            Box::pin(async move { handle_forwarded_request(ctx, req).await })
+        });
+
+        let (http_addr, cancel, server_handle) =
+            match start_sql_raft_http_server(raft.clone(), forward_handler, config.http_bind).await
+            {
+                Ok(started) => started,
+                Err(err) => {
+                    let _ = raft.shutdown().await;
+                    return Err(err);
+                }
+            };
+
+        if let Ok(mut guard) = peer_addrs.write() {
+            guard.entry(config.node_id).or_insert_with(|| http_addr.to_string());
+        }
+
+        Ok(Self {
+            node_id: config.node_id,
+            http_addr,
+            raft,
+            store,
+            log_store,
+            network,
+            peer_addrs,
+            write_queue,
+            commit_metrics,
+            default_read_consistency: config.default_read_consistency,
+            max_forward_hops: config.max_forward_hops,
+            server_cancel: Mutex::new(Some(cancel)),
+            server_handle: tokio::sync::Mutex::new(Some(server_handle)),
+        })
+    }
+
+    pub async fn initialize_cluster(
+        &self,
+        members: BTreeMap<u64, String>,
+    ) -> Result<(), DBError> {
+        {
+            let mut guard = self
+                .peer_addrs
+                .write()
+                .map_err(|_| DBError::MutexPoisoned("peer_addrs lock poisoned".to_string()))?;
+            for (id, addr) in &members {
+                guard.insert(*id, addr.clone());
+            }
+        }
+        let nodes: BTreeMap<u64, BasicNode> = members
+            .into_iter()
+            .map(|(id, addr)| (id, BasicNode::new(addr)))
+            .collect();
+        self.raft
+            .initialize(nodes)
+            .await
+            .map_err(|e| DBError::StorageError(format!("raft initialize failed: {e}")))
+    }
+
+    pub async fn execute_async(&self, sql: &str) -> Result<QueryResult, DBError> {
+        self.execute_with_consistency(sql, self.default_read_consistency)
+            .await
+    }
+
+    pub async fn execute_with_consistency(
+        &self,
+        sql: &str,
+        consistency: ReadConsistency,
+    ) -> Result<QueryResult, DBError> {
+        let statements = parse_sql_batch(sql)?;
+        if statements.is_empty() {
+            return Err(DBError::StorageError("empty SQL statement".to_string()));
+        }
+
+        if statements.len() == 1 {
+            let stmt = statements.into_iter().next().ok_or_else(|| {
+                DBError::StorageError("missing parsed SQL statement".to_string())
+            })?;
+            return match stmt {
+                SqlStatement::Select(_) | SqlStatement::Explain(_) => {
+                    self.execute_read_with_consistency(sql, consistency).await
+                }
+                SqlStatement::Begin | SqlStatement::Commit | SqlStatement::Rollback => {
+                    Err(DBError::StorageError(
+                        "BEGIN/COMMIT/ROLLBACK require a multi-statement batch or execute_transaction_async"
+                            .to_string(),
+                    ))
+                }
+                ref other if is_ddl_statement(other) => {
+                    let req = RaftSqlRequest::IndependentBatch {
+                        statements: vec![sql.to_string()],
+                    };
+                    match self.submit_write(req).await? {
+                        RaftSqlResponse::Batch(mut results) => results
+                            .pop()
+                            .unwrap_or_else(|| {
+                                Err("DDL execution returned no result".to_string())
+                            })
+                            .map_err(DBError::StorageError),
+                        other => Err(DBError::StorageError(format!(
+                            "unexpected raft response for DDL: {other:?}"
+                        ))),
+                    }
+                }
+                _ => {
+                    if let Some(queue) = &self.write_queue
+                        && self.is_leader().await
+                    {
+                        return enqueue_raft_dml(
+                            Arc::clone(queue),
+                            self.raft.clone(),
+                            self.network.clone(),
+                            self.max_forward_hops,
+                            sql.to_string(),
+                        )
+                        .await;
+                    }
+                    let req = RaftSqlRequest::IndependentBatch {
+                        statements: vec![sql.to_string()],
+                    };
+                    match self.submit_write(req).await? {
+                        RaftSqlResponse::Batch(mut results) => results
+                            .pop()
+                            .unwrap_or_else(|| {
+                                Err("DML execution returned no result".to_string())
+                            })
+                            .map_err(DBError::StorageError),
+                        other => Err(DBError::StorageError(format!(
+                            "unexpected raft response for DML: {other:?}"
+                        ))),
+                    }
+                }
+            };
+        }
+
+        let inner_stmts = split_explicit_transaction_batch(sql, &statements)?;
+        let borrowed: Vec<&str> = inner_stmts.iter().map(String::as_str).collect();
+        let results = self.execute_transaction_async(&borrowed).await?;
+        Ok(results.into_iter().last().unwrap_or(QueryResult::DdlOk))
+    }
+
+    pub async fn execute_transaction_async(
+        &self,
+        statements: &[&str],
+    ) -> Result<Vec<QueryResult>, DBError> {
+        if statements.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut owned = Vec::with_capacity(statements.len());
+        for sql in statements {
+            let parsed = parse_sql(sql)?;
+            if matches!(
+                parsed,
+                SqlStatement::Begin | SqlStatement::Commit | SqlStatement::Rollback
+            ) {
+                return Err(DBError::StorageError(
+                    "BEGIN/COMMIT/ROLLBACK are not allowed inside execute_transaction_async"
+                        .to_string(),
+                ));
+            }
+            owned.push((*sql).to_string());
+        }
+
+        let req = RaftSqlRequest::AtomicTxn { statements: owned };
+        match self.submit_write(req).await? {
+            RaftSqlResponse::TxnOk(results) => Ok(results),
+            RaftSqlResponse::TxnErr(msg) => Err(DBError::StorageError(msg)),
+            other => Err(DBError::StorageError(format!(
+                "unexpected raft response for AtomicTxn: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn trigger_snapshot(&self) -> Result<(), DBError> {
+        self.raft
+            .trigger()
+            .snapshot()
+            .await
+            .map_err(|e| DBError::StorageError(format!("trigger snapshot failed: {e}")))
+    }
+
+    pub async fn wait_for_leader(&self, timeout: Duration) -> Result<u64, DBError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(leader_id) = self.current_leader().await {
+                return Ok(leader_id);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(DBError::StorageError(
+                    "timed out waiting for raft leader election".to_string(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub async fn is_leader(&self) -> bool {
+        self.current_leader().await == Some(self.node_id)
+    }
+
+    pub async fn current_leader(&self) -> Option<u64> {
+        self.raft.current_leader().await
+    }
+
+    pub fn node_id(&self) -> u64 {
+        self.node_id
+    }
+
+    pub fn http_addr(&self) -> SocketAddr {
+        self.http_addr
+    }
+
+    pub fn metrics(&self) -> RaftMetrics<u64, BasicNode> {
+        self.raft.metrics().borrow().clone()
+    }
+
+    pub fn commit_metrics(&self) -> SqlCommitMetricsSnapshot {
+        self.commit_metrics.snapshot()
+    }
+
+    pub fn verify_local_storage(&self) -> Result<SqlStorageStats, DBError> {
+        self.log_store.verify_wal()?;
+        let guard = self
+            .store
+            .read()
+            .map_err(|_| DBError::MutexPoisoned("SQL store read lock poisoned".to_string()))?;
+        let live_ids = Catalog::all_live_file_ids(&guard)?;
+        guard.verify_storage(&live_ids)
+    }
+
+    pub async fn shutdown(&self) -> Result<(), DBError> {
+        let cancel = self
+            .server_cancel
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(token) = cancel {
+            token.cancel();
+        }
+        let handle = self.server_handle.lock().await.take();
+        if let Some(jh) = handle {
+            let _ = jh.await;
+        }
+        self.raft
+            .shutdown()
+            .await
+            .map_err(|e| DBError::StorageError(format!("raft shutdown failed: {e}")))
+    }
+
+    async fn execute_read_with_consistency(
+        &self,
+        sql: &str,
+        consistency: ReadConsistency,
+    ) -> Result<QueryResult, DBError> {
+        if consistency == ReadConsistency::LocalStale {
+            return execute_local_read(Arc::clone(&self.store), sql.to_string()).await;
+        }
+
+        match self.raft.ensure_linearizable().await {
+            Ok(_) => execute_local_read(Arc::clone(&self.store), sql.to_string()).await,
+            Err(RaftError::APIError(check_err)) => {
+                let fwd_addr = extract_leader_addr_from_check(check_err, &self.network)
+                    .ok_or_else(|| {
+                        DBError::StorageError("linearizable read has no known leader".to_string())
+                    })?;
+                let req = ForwardRequest {
+                    hops: 1,
+                    payload: ForwardPayload::LinearizableRead {
+                        sql: sql.to_string(),
+                    },
+                };
+                match self.network.forward_to_leader(&fwd_addr, &req).await? {
+                    ForwardResponse::ReadOk(qr) => Ok(qr),
+                    ForwardResponse::Err(msg) => Err(DBError::StorageError(msg)),
+                    ForwardResponse::NotLeader { leader_id, .. } => Err(DBError::StorageError(
+                        format!("forwarded read reached non-leader; leader={leader_id:?}"),
+                    )),
+                    ForwardResponse::WriteOk(_) => Err(DBError::StorageError(
+                        "unexpected write response for forwarded read".to_string(),
+                    )),
+                }
+            }
+            Err(err) => Err(DBError::StorageError(format!(
+                "linearizable read failed: {err}"
+            ))),
+        }
+    }
+
+    async fn submit_write(&self, req: RaftSqlRequest) -> Result<RaftSqlResponse, DBError> {
+        match self.raft.client_write(req.clone()).await {
+            Ok(resp) => Ok(resp.data),
+            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) => {
+                let addr = fwd
+                    .leader_node
+                    .as_ref()
+                    .map(|n| n.addr.clone())
+                    .filter(|a| !a.is_empty())
+                    .or_else(|| fwd.leader_id.and_then(|id| self.network.lookup_peer_addr(id)))
+                    .ok_or_else(|| {
+                        DBError::StorageError("write has no known leader to forward to".to_string())
+                    })?;
+                let fwd_req = ForwardRequest {
+                    hops: 1,
+                    payload: ForwardPayload::Write(req),
+                };
+                match self.network.forward_to_leader(&addr, &fwd_req).await? {
+                    ForwardResponse::WriteOk(resp) => Ok(resp),
+                    ForwardResponse::Err(msg) => Err(DBError::StorageError(msg)),
+                    ForwardResponse::NotLeader { leader_id, .. } => Err(DBError::StorageError(
+                        format!("forwarded write reached non-leader; leader={leader_id:?}"),
+                    )),
+                    ForwardResponse::ReadOk(_) => Err(DBError::StorageError(
+                        "unexpected read response for forwarded write".to_string(),
+                    )),
+                }
+            }
+            Err(err) => Err(DBError::StorageError(format!("raft write failed: {err}"))),
+        }
+    }
+}
+
+fn ensure_root_marker(root: &Path) -> Result<(), DBError> {
+    let marker_path = root.join(RAFT_SQL_ROOT_MARKER);
+    if marker_path.exists() {
+        let existing = fs::read(&marker_path)?;
+        if existing != RAFT_SQL_MARKER_CONTENT {
+            return Err(DBError::Corrupted(
+                "unexpected CEREDB-RAFT-SQL-V1 marker content".to_string(),
+            ));
+        }
+        return Ok(());
+    }
+    fs::write(&marker_path, RAFT_SQL_MARKER_CONTENT)?;
+    Ok(())
+}
+
+fn split_explicit_transaction_batch(
+    sql: &str,
+    statements: &[SqlStatement],
+) -> Result<Vec<String>, DBError> {
+    let first_is_begin = matches!(statements.first(), Some(SqlStatement::Begin));
+    let last_is_commit = matches!(statements.last(), Some(SqlStatement::Commit));
+    let has_tx_control = statements.iter().any(|s| {
+        matches!(
+            s,
+            SqlStatement::Begin | SqlStatement::Commit | SqlStatement::Rollback
+        )
+    });
+    if has_tx_control && !(first_is_begin && last_is_commit) {
+        return Err(DBError::StorageError(
+            "multi-statement transaction control must start with BEGIN and end with COMMIT"
+                .to_string(),
+        ));
+    }
+
+    let parts: Vec<String> = sql
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if parts.len() != statements.len() {
+        return Err(DBError::StorageError(
+            "multi-statement SQL batch must use simple semicolon delimiters".to_string(),
+        ));
+    }
+
+    if first_is_begin && last_is_commit {
+        let inner = &parts[1..parts.len() - 1];
+        for (part, stmt) in inner.iter().zip(&statements[1..statements.len() - 1]) {
+            if matches!(
+                stmt,
+                SqlStatement::Begin | SqlStatement::Commit | SqlStatement::Rollback
+            ) {
+                return Err(DBError::StorageError(format!(
+                    "nested transaction control statement is not allowed: {part}"
+                )));
+            }
+        }
+        return Ok(inner.to_vec());
+    }
+
+    Ok(parts)
+}
+
+async fn execute_local_read(
+    store_arc: Arc<RwLock<SqlStore>>,
+    sql: String,
+) -> Result<QueryResult, DBError> {
+    let stmt = parse_sql(&sql)?;
+    tokio::task::spawn_blocking(move || {
+        let guard = store_arc
+            .read()
+            .map_err(|_| DBError::MutexPoisoned("SQL store read lock poisoned".to_string()))?;
+        execute_read_statement(&guard, stmt)
+    })
+    .await
+    .map_err(|e| DBError::StorageError(format!("read task join failed: {e}")))?
+}
+
+fn extract_leader_addr_from_check(
+    err: openraft::error::CheckIsLeaderError<u64, BasicNode>,
+    network: &SqlRaftNetwork,
+) -> Option<String> {
+    match err {
+        openraft::error::CheckIsLeaderError::ForwardToLeader(fwd) => fwd
+            .leader_node
+            .map(|n| n.addr)
+            .filter(|a| !a.is_empty())
+            .or_else(|| fwd.leader_id.and_then(|id| network.lookup_peer_addr(id))),
+        openraft::error::CheckIsLeaderError::QuorumNotEnough(_) => None,
+    }
+}
+
+async fn enqueue_raft_dml(
+    queue: Arc<RaftSqlWriteQueue>,
+    raft: Raft<SqlRaftTypeConfig>,
+    network: SqlRaftNetwork,
+    max_forward_hops: u8,
+    sql: String,
+) -> Result<QueryResult, DBError> {
+    let (tx, rx) = oneshot::channel();
+    let should_start = queue.enqueue(sql, tx)?;
+    if should_start {
+        tokio::spawn(async move {
+            run_raft_group_commit_loop(queue, raft, network, max_forward_hops).await;
+        });
+    }
+    rx.await
+        .map_err(|_| DBError::StorageError("raft DML write task stopped unexpectedly".to_string()))?
+}
+
+async fn run_raft_group_commit_loop(
+    queue: Arc<RaftSqlWriteQueue>,
+    raft: Raft<SqlRaftTypeConfig>,
+    network: SqlRaftNetwork,
+    max_forward_hops: u8,
+) {
+    let mut guard = RaftQueueRunnerGuard::new(Arc::clone(&queue));
+    loop {
+        queue.wait_for_coalesce().await;
+        let batch = match queue.drain_batch() {
+            Ok(Some(batch)) => batch,
+            Ok(None) => {
+                guard.mark_finished();
+                return;
+            }
+            Err(err) => {
+                let stranded: Vec<QueuedRaftWrite> = match queue.state.lock() {
+                    Ok(mut state) => {
+                        state.running = false;
+                        state.requests.drain(..).collect()
+                    }
+                    Err(_) => Vec::new(),
+                };
+                let msg = err.to_string();
+                for item in stranded {
+                    let _ = item.completion.send(Err(DBError::StorageError(msg.clone())));
+                }
+                guard.mark_finished();
+                return;
+            }
+        };
+
+        let mut statements = Vec::with_capacity(batch.len());
+        let mut completions = Vec::with_capacity(batch.len());
+        for item in batch {
+            statements.push(item.sql);
+            completions.push(item.completion);
+        }
+
+        let req = RaftSqlRequest::IndependentBatch { statements };
+        let resp = submit_write_with_forwarding(&raft, &network, req, 0, max_forward_hops).await;
+        match resp {
+            ForwardResponse::WriteOk(RaftSqlResponse::Batch(results)) => {
+                for (completion, result) in completions.into_iter().zip(results) {
+                    let _ = completion.send(result.map_err(DBError::StorageError));
+                }
+            }
+            ForwardResponse::WriteOk(other) => {
+                let msg = format!("unexpected raft batch response: {other:?}");
+                for completion in completions {
+                    let _ = completion.send(Err(DBError::StorageError(msg.clone())));
+                }
+            }
+            ForwardResponse::Err(msg) => {
+                for completion in completions {
+                    let _ = completion.send(Err(DBError::StorageError(msg.clone())));
+                }
+            }
+            ForwardResponse::NotLeader { leader_id, .. } => {
+                let msg = format!("batch reached non-leader; leader={leader_id:?}");
+                for completion in completions {
+                    let _ = completion.send(Err(DBError::StorageError(msg.clone())));
+                }
+            }
+            ForwardResponse::ReadOk(_) => {
+                for completion in completions {
+                    let _ = completion.send(Err(DBError::StorageError(
+                        "unexpected read response for DML batch".to_string(),
+                    )));
+                }
+            }
+        }
+    }
+}
+
+async fn handle_forwarded_request(
+    ctx: Arc<ForwardContext>,
+    req: ForwardRequest,
+) -> ForwardResponse {
+    if req.hops > ctx.max_forward_hops {
+        return ForwardResponse::Err(format!(
+            "exceeded max raft forward hops ({})",
+            ctx.max_forward_hops
+        ));
+    }
+
+    match req.payload {
+        ForwardPayload::Write(raft_req) => {
+            if let Some(queue) = &ctx.write_queue
+                && let RaftSqlRequest::IndependentBatch { ref statements } = raft_req
+                && statements.len() == 1
+                && let Ok(parsed) = parse_sql(&statements[0])
+                && !is_ddl_statement(&parsed)
+                && ctx.raft.current_leader().await == Some(ctx.raft.metrics().borrow().id)
+            {
+                let res = enqueue_raft_dml(
+                    Arc::clone(queue),
+                    ctx.raft.clone(),
+                    ctx.network.clone(),
+                    ctx.max_forward_hops,
+                    statements[0].clone(),
+                )
+                .await;
+                return match res {
+                    Ok(qr) => ForwardResponse::WriteOk(RaftSqlResponse::Batch(vec![Ok(qr)])),
+                    Err(err) => ForwardResponse::Err(err.to_string()),
+                };
+            }
+            submit_write_with_forwarding(
+                &ctx.raft,
+                &ctx.network,
+                raft_req,
+                req.hops,
+                ctx.max_forward_hops,
+            )
+            .await
+        }
+        ForwardPayload::LinearizableRead { sql } => match ctx.raft.ensure_linearizable().await {
+            Ok(_) => match execute_local_read(Arc::clone(&ctx.store), sql).await {
+                Ok(qr) => ForwardResponse::ReadOk(qr),
+                Err(err) => ForwardResponse::Err(err.to_string()),
+            },
+            Err(RaftError::APIError(check_err)) => {
+                let (leader_id, leader_addr) = match check_err {
+                    openraft::error::CheckIsLeaderError::ForwardToLeader(fwd) => {
+                        let addr = fwd
+                            .leader_node
+                            .map(|n| n.addr)
+                            .filter(|a| !a.is_empty())
+                            .or_else(|| fwd.leader_id.and_then(|id| ctx.network.lookup_peer_addr(id)));
+                        (fwd.leader_id, addr)
+                    }
+                    openraft::error::CheckIsLeaderError::QuorumNotEnough(_) => (None, None),
+                };
+                if req.hops < ctx.max_forward_hops
+                    && let Some(ref addr) = leader_addr
+                {
+                    let next = ForwardRequest {
+                        hops: req.hops.saturating_add(1),
+                        payload: ForwardPayload::LinearizableRead { sql },
+                    };
+                    match ctx.network.forward_to_leader(addr, &next).await {
+                        Ok(resp) => resp,
+                        Err(err) => ForwardResponse::Err(err.to_string()),
+                    }
+                } else {
+                    ForwardResponse::NotLeader {
+                        leader_id,
+                        leader_addr,
+                    }
+                }
+            }
+            Err(err) => ForwardResponse::Err(err.to_string()),
+        },
+    }
+}
+
+async fn submit_write_with_forwarding(
+    raft: &Raft<SqlRaftTypeConfig>,
+    network: &SqlRaftNetwork,
+    req: RaftSqlRequest,
+    hops: u8,
+    max_forward_hops: u8,
+) -> ForwardResponse {
+    match raft.client_write(req.clone()).await {
+        Ok(resp) => ForwardResponse::WriteOk(resp.data),
+        Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) => {
+            let leader_addr = fwd
+                .leader_node
+                .map(|n| n.addr)
+                .filter(|a| !a.is_empty())
+                .or_else(|| fwd.leader_id.and_then(|id| network.lookup_peer_addr(id)));
+            if hops < max_forward_hops
+                && let Some(ref addr) = leader_addr
+            {
+                let next = ForwardRequest {
+                    hops: hops.saturating_add(1),
+                    payload: ForwardPayload::Write(req),
+                };
+                match network.forward_to_leader(addr, &next).await {
+                    Ok(resp) => resp,
+                    Err(err) => ForwardResponse::Err(err.to_string()),
+                }
+            } else {
+                ForwardResponse::NotLeader {
+                    leader_id: fwd.leader_id,
+                    leader_addr,
+                }
+            }
+        }
+        Err(err) => ForwardResponse::Err(err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql::types::SqlValue;
+    use tempfile::TempDir;
+
+    fn make_node_config(
+        node_id: u64,
+        http_bind: SocketAddr,
+        peers: Vec<(u64, String)>,
+        snapshot_logs_since_last: u64,
+    ) -> RaftSqlConfig {
+        let mut cfg = RaftSqlConfig::enabled(node_id, http_bind, peers);
+        cfg.snapshot_logs_since_last = snapshot_logs_since_last;
+        cfg.election_timeout_min_ms = 120;
+        cfg.election_timeout_max_ms = 240;
+        cfg.heartbeat_interval_ms = 40;
+        cfg
+    }
+
+    async fn open_three_node_cluster(
+        snapshot_logs_since_last: u64,
+    ) -> (Vec<TempDir>, Vec<RaftSqlDatabase>, BTreeMap<u64, String>) {
+        let mut dirs = Vec::new();
+        let mut nodes = Vec::new();
+        let mut members = BTreeMap::new();
+
+        for node_id in 1u64..=3 {
+            let dir = TempDir::new().expect("tempdir");
+            let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+            let cfg = make_node_config(node_id, bind, Vec::new(), snapshot_logs_since_last);
+            let db = RaftSqlDatabase::open(dir.path(), cfg)
+                .await
+                .expect("open raft node");
+            members.insert(node_id, db.http_addr().to_string());
+            dirs.push(dir);
+            nodes.push(db);
+        }
+
+        for node in &nodes {
+            let mut guard = node.peer_addrs.write().expect("peer_addrs lock");
+            for (id, addr) in &members {
+                guard.insert(*id, addr.clone());
+            }
+        }
+
+        nodes[0]
+            .initialize_cluster(members.clone())
+            .await
+            .expect("initialize cluster");
+
+        for node in &nodes {
+            node.wait_for_leader(Duration::from_secs(5))
+                .await
+                .expect("wait for leader");
+        }
+
+        (dirs, nodes, members)
+    }
+
+    async fn wait_for_applied_at_least(node: &RaftSqlDatabase, min_index: u64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let applied = node.metrics().last_applied.map(|id| id.index).unwrap_or(0);
+            if applied >= min_index {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "node {} stuck at applied={}, expected >= {}",
+                node.node_id(),
+                applied,
+                min_index
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn raft_sql_config_default_fails_closed() {
+        let parent = TempDir::new().expect("tempdir");
+        let target = parent.path().join("should-not-exist");
+        let cfg = RaftSqlConfig::default();
+        assert!(!cfg.enabled);
+        let err = RaftSqlDatabase::open(&target, cfg)
+            .await
+            .err()
+            .expect("default config must fail closed");
+        assert!(matches!(err, DBError::StorageError(_)));
+        assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn three_node_election_atomic_commit_rollback_and_forwarding() {
+        let (_dirs, nodes, _members) = open_three_node_cluster(1000).await;
+
+        let leader_id = nodes[0]
+            .wait_for_leader(Duration::from_secs(5))
+            .await
+            .expect("leader");
+        let follower_idx = nodes
+            .iter()
+            .position(|n| n.node_id() != leader_id)
+            .expect("follower");
+        let follower = &nodes[follower_idx];
+
+        follower
+            .execute_async(
+                "CREATE TABLE accounts (id BIGINT NOT NULL, balance BIGINT NOT NULL, PRIMARY KEY (id))",
+            )
+            .await
+            .expect("follower forwarded DDL");
+
+        let commit_results = follower
+            .execute_transaction_async(&[
+                "INSERT INTO accounts (id, balance) VALUES (1, 100)",
+                "INSERT INTO accounts (id, balance) VALUES (2, 200)",
+            ])
+            .await
+            .expect("atomic txn commit");
+        assert_eq!(commit_results.len(), 2);
+
+        let rollback_err = follower
+            .execute_transaction_async(&[
+                "INSERT INTO accounts (id, balance) VALUES (3, 300)",
+                "INSERT INTO accounts (id, balance) VALUES (1, 999)",
+            ])
+            .await
+            .expect_err("duplicate PK must abort atomic txn");
+        assert!(matches!(rollback_err, DBError::StorageError(_)));
+
+        let leader_idx = nodes
+            .iter()
+            .position(|n| n.node_id() == leader_id)
+            .expect("leader idx");
+        let target_applied = nodes[leader_idx]
+            .metrics()
+            .last_applied
+            .map(|id| id.index)
+            .expect("leader applied index");
+
+        for node in &nodes {
+            wait_for_applied_at_least(node, target_applied).await;
+            let res = node
+                .execute_with_consistency(
+                    "SELECT id, balance FROM accounts ORDER BY id",
+                    ReadConsistency::Linearizable,
+                )
+                .await
+                .expect("linearizable select");
+            assert_eq!(
+                res,
+                QueryResult::Rows {
+                    columns: vec!["id".to_string(), "balance".to_string()],
+                    rows: vec![
+                        vec![SqlValue::BigInt(1), SqlValue::BigInt(100)],
+                        vec![SqlValue::BigInt(2), SqlValue::BigInt(200)],
+                    ],
+                }
+            );
+        }
+
+        for node in nodes {
+            node.shutdown().await.expect("shutdown node");
+        }
+    }
+
+    #[tokio::test]
+    async fn three_node_snapshot_catchup_and_leader_failover() {
+        let (dirs, mut nodes, members) = open_three_node_cluster(5).await;
+
+        let leader_id = nodes[0]
+            .wait_for_leader(Duration::from_secs(5))
+            .await
+            .expect("leader");
+        let follower_idx = nodes
+            .iter()
+            .position(|n| n.node_id() != leader_id)
+            .expect("follower");
+        let follower_id = nodes[follower_idx].node_id();
+        let follower_addr: SocketAddr = members[&follower_id].parse().expect("follower addr");
+
+        let stopped_follower = nodes.remove(follower_idx);
+        stopped_follower.shutdown().await.expect("stop follower");
+        drop(stopped_follower);
+
+        let leader_ref = nodes
+            .iter()
+            .find(|n| n.node_id() == leader_id)
+            .expect("leader ref");
+
+        leader_ref
+            .execute_async("CREATE TABLE kv (id BIGINT NOT NULL, val TEXT NOT NULL, PRIMARY KEY (id))")
+            .await
+            .expect("create table");
+        for i in 1..=12i64 {
+            leader_ref
+                .execute_async(&format!("INSERT INTO kv (id, val) VALUES ({i}, 'v{i}')"))
+                .await
+                .expect("insert row");
+        }
+        leader_ref
+            .trigger_snapshot()
+            .await
+            .expect("trigger snapshot");
+        for i in 13..=16i64 {
+            leader_ref
+                .execute_async(&format!("INSERT INTO kv (id, val) VALUES ({i}, 'v{i}')"))
+                .await
+                .expect("insert post-snapshot row");
+        }
+        let target_applied = leader_ref
+            .metrics()
+            .last_applied
+            .map(|id| id.index)
+            .expect("leader last_applied");
+
+        let follower_dir = dirs[(follower_id - 1) as usize].path().to_path_buf();
+        let peers_vec: Vec<(u64, String)> = members
+            .iter()
+            .map(|(id, addr)| (*id, addr.clone()))
+            .collect();
+        let restarted_cfg = make_node_config(follower_id, follower_addr, peers_vec, 5);
+        let restarted_follower = RaftSqlDatabase::open(&follower_dir, restarted_cfg)
+            .await
+            .expect("restart follower");
+
+        wait_for_applied_at_least(&restarted_follower, target_applied).await;
+        let caught_up = restarted_follower
+            .execute_with_consistency(
+                "SELECT id, val FROM kv ORDER BY id",
+                ReadConsistency::Linearizable,
+            )
+            .await
+            .expect("read caught-up follower");
+        if let QueryResult::Rows { rows, .. } = caught_up {
+            assert_eq!(rows.len(), 16);
+        } else {
+            panic!("expected rows from SELECT");
+        }
+
+        let old_leader_idx = nodes
+            .iter()
+            .position(|n| n.node_id() == leader_id)
+            .expect("old leader idx");
+        let old_leader = nodes.remove(old_leader_idx);
+        old_leader.shutdown().await.expect("shutdown old leader");
+        drop(old_leader);
+
+        let mut survivors = nodes;
+        survivors.push(restarted_follower);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let new_leader_id = loop {
+            if let Some(id) = survivors[0].current_leader().await
+                && id != leader_id
+            {
+                break id;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for new leader != {leader_id}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_ne!(new_leader_id, leader_id);
+
+        survivors[0]
+            .execute_transaction_async(&[
+                "INSERT INTO kv (id, val) VALUES (17, 'post-failover-17')",
+                "INSERT INTO kv (id, val) VALUES (18, 'post-failover-18')",
+            ])
+            .await
+            .expect("post-failover atomic txn");
+
+        let final_leader = survivors
+            .iter()
+            .find(|n| n.node_id() == new_leader_id)
+            .expect("new leader");
+        let final_applied = final_leader
+            .metrics()
+            .last_applied
+            .map(|id| id.index)
+            .expect("new leader applied");
+
+        for survivor in &survivors {
+            wait_for_applied_at_least(survivor, final_applied).await;
+            let res = survivor
+                .execute_with_consistency(
+                    "SELECT id FROM kv ORDER BY id",
+                    ReadConsistency::Linearizable,
+                )
+                .await
+                .expect("post-failover select");
+            if let QueryResult::Rows { rows, .. } = res {
+                assert_eq!(rows.len(), 18);
+            } else {
+                panic!("expected rows from post-failover SELECT");
+            }
+            survivor
+                .verify_local_storage()
+                .expect("verify surviving node storage");
+        }
+
+        for survivor in survivors {
+            survivor.shutdown().await.expect("shutdown survivor");
+        }
+    }
+}
