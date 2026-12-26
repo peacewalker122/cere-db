@@ -215,11 +215,32 @@ impl SqlStore {
         end: Bound<&[u8]>,
         limit: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, DBError> {
-        let mut entries = self.scan_range(txn, partition_id, start, end)?;
-        if let Some(max_rows) = limit {
-            entries.truncate(max_rows);
+        match (self, txn) {
+            (Self::PagedBTree(store), None) => {
+                let mut entries = PagedBTree::scan_range(store, None, partition_id, start, end)?;
+                if let Some(max_rows) = limit {
+                    entries.truncate(max_rows);
+                }
+                Ok(entries)
+            }
+            (Self::PagedBTree(store), Some(SqlTxn::PagedBTree(txn))) => {
+                let mut entries =
+                    PagedBTree::scan_range(store, Some(txn), partition_id, start, end)?;
+                if let Some(max_rows) = limit {
+                    entries.truncate(max_rows);
+                }
+                Ok(entries)
+            }
+            (Self::ColumnFamilyLsm(store), None) => {
+                store.scan_range_limit(None, partition_id, start, end, limit)
+            }
+            (Self::ColumnFamilyLsm(store), Some(SqlTxn::ColumnFamilyLsm(txn))) => {
+                store.scan_range_limit(Some(txn), partition_id, start, end, limit)
+            }
+            _ => Err(DBError::StorageError(
+                "mismatched SQL storage transaction backend".to_string(),
+            )),
         }
-        Ok(entries)
     }
 
     pub(crate) fn gc_unreferenced(&mut self, live_ids: &BTreeSet<u64>) -> Result<usize, DBError> {
@@ -257,6 +278,26 @@ impl SqlStore {
 
     pub(crate) fn is_column_family_lsm(&self) -> bool {
         matches!(self, Self::ColumnFamilyLsm(_))
+    }
+
+    pub(crate) fn dirty_memtable_bytes(&self) -> Result<usize, DBError> {
+        match self {
+            Self::PagedBTree(_) => Ok(0),
+            Self::ColumnFamilyLsm(store) => store.dirty_memtable_bytes(),
+        }
+    }
+
+    pub(crate) fn checkpoint_all(
+        &mut self,
+        catalog_meta: Option<(&[u8], &[u8])>,
+    ) -> Result<(), DBError> {
+        match self {
+            Self::PagedBTree(_) => match catalog_meta {
+                Some((key, value)) => self.put_catalog_meta(key, value),
+                None => Ok(()),
+            },
+            Self::ColumnFamilyLsm(store) => store.checkpoint_all_cfs(catalog_meta),
+        }
     }
 
     pub(crate) fn export_snapshot(&self) -> Result<CfLsmSnapshot, DBError> {

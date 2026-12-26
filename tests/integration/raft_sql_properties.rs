@@ -277,6 +277,7 @@ fn segmented_raft_wal_differential_and_crash_properties(tc: TestCase) {
                 enabled: true,
                 segment_size: 256,
                 preallocate_enabled,
+                ..RaftWalConfig::default()
             };
             let mut store =
                 SegmentedRaftLogStore::<TypeConfig>::open(temp.path(), cfg).expect("open WAL");
