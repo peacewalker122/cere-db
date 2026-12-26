@@ -2362,28 +2362,40 @@ pub(crate) fn execute_binary_index_fetch(
         }
     };
 
-    let mut rows = Vec::with_capacity(req.limit);
+    let mut part_iters: Vec<(u64, Vec<(Vec<u8>, Vec<u8>)>, usize)> =
+        Vec::with_capacity(index.partition_files.len());
+    let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(Vec<u8>, usize)>> =
+        std::collections::BinaryHeap::new();
     for (&data_file_id, &index_file_id) in &index.partition_files {
-        if rows.len() >= req.limit {
-            break;
-        }
-        let remaining = req.limit - rows.len();
         let entries = store.scan_range_limit(
             None,
             index_file_id,
             start.as_ref().map(Vec::as_slice),
             end.as_ref().map(Vec::as_slice),
-            Some(remaining),
+            Some(req.limit),
         )?;
-        for (_, pk_bytes) in entries {
-            let Some(row_bytes) = store.get(None, data_file_id, &pk_bytes)? else {
-                continue;
-            };
-            let values = RowCodec::decode_row(&schema, &row_bytes)?;
-            rows.push(BinaryRow { values });
-            if rows.len() >= req.limit {
-                break;
-            }
+        if let Some((first_key, _)) = entries.first() {
+            let idx = part_iters.len();
+            heap.push(std::cmp::Reverse((first_key.clone(), idx)));
+            part_iters.push((data_file_id, entries, 0));
+        }
+    }
+
+    let mut rows = Vec::with_capacity(req.limit);
+    while let Some(std::cmp::Reverse((_, idx))) = heap.pop() {
+        let (data_file_id, entries, pos) = &mut part_iters[idx];
+        let pk_bytes = entries[*pos].1.clone();
+        *pos += 1;
+        if let Some((next_key, _)) = entries.get(*pos) {
+            heap.push(std::cmp::Reverse((next_key.clone(), idx)));
+        }
+        let Some(row_bytes) = store.get(None, *data_file_id, &pk_bytes)? else {
+            continue;
+        };
+        let values = RowCodec::decode_row(&schema, &row_bytes)?;
+        rows.push(BinaryRow { values });
+        if rows.len() >= req.limit {
+            break;
         }
     }
     Ok(rows)
