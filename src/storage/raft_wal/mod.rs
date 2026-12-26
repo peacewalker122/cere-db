@@ -32,11 +32,19 @@ const KIND_ENTRY: u8 = 1;
 const KIND_TRUNCATE: u8 = 2;
 const TRUNCATE_PAYLOAD_LEN: usize = 8;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DurabilityMode {
+    #[default]
+    Fsync,
+    QuorumMemory,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RaftWalConfig {
     pub enabled: bool,
     pub segment_size: u64,
     pub preallocate_enabled: bool,
+    pub durability: DurabilityMode,
 }
 
 impl Default for RaftWalConfig {
@@ -45,6 +53,7 @@ impl Default for RaftWalConfig {
             enabled: false,
             segment_size: DEFAULT_SEGMENT_SIZE,
             preallocate_enabled: false,
+            durability: DurabilityMode::Fsync,
         }
     }
 }
@@ -55,11 +64,17 @@ impl RaftWalConfig {
             enabled: true,
             segment_size: DEFAULT_SEGMENT_SIZE,
             preallocate_enabled: false,
+            durability: DurabilityMode::Fsync,
         }
     }
 
     pub fn with_preallocate(mut self, enabled: bool) -> Self {
         self.preallocate_enabled = enabled;
+        self
+    }
+
+    pub fn with_durability(mut self, durability: DurabilityMode) -> Self {
+        self.durability = durability;
         self
     }
 
@@ -119,6 +134,7 @@ struct ActiveWalFile {
     write_offset: u64,
     allocated_len: u64,
     preallocate_enabled: bool,
+    durability: DurabilityMode,
 }
 
 impl ActiveWalFile {
@@ -128,6 +144,7 @@ impl ActiveWalFile {
         write_offset: u64,
         segment_size: u64,
         preallocate_enabled: bool,
+        durability: DurabilityMode,
     ) -> Result<Self, DBError> {
         let path = segment_path(dir, segment_id);
         let existed = path.exists();
@@ -154,6 +171,7 @@ impl ActiveWalFile {
             write_offset,
             allocated_len,
             preallocate_enabled,
+            durability,
         })
     }
 
@@ -167,10 +185,12 @@ impl ActiveWalFile {
         let write_result = (|| -> std::io::Result<()> {
             self.file.seek(SeekFrom::Start(prev_offset))?;
             self.file.write_all(bytes)?;
-            if self.preallocate_enabled && !extends_file {
-                self.file.sync_data()?;
-            } else {
-                self.file.sync_all()?;
+            if self.durability == DurabilityMode::Fsync {
+                if self.preallocate_enabled && !extends_file {
+                    self.file.sync_data()?;
+                } else {
+                    self.file.sync_all()?;
+                }
             }
             Ok(())
         })();
@@ -234,6 +254,7 @@ where
                 0,
                 self.config.segment_size,
                 self.config.preallocate_enabled,
+                self.config.durability,
             )?;
             let mut next_meta = self.meta.clone();
             next_meta.active_segment = next_seg;
@@ -447,6 +468,7 @@ where
             active_valid_end,
             config.segment_size,
             config.preallocate_enabled,
+            config.durability,
         )?;
 
         if meta.active_segment != active_segment {
@@ -481,6 +503,13 @@ where
         let _guard = lock_state(&self.state)?;
         let meta = read_meta(&self.dir)?;
         let _: RecoveredWal<C::Entry> = recover_segments(&self.dir, meta.min_segment)?;
+        Ok(())
+    }
+
+    pub fn flush_durable(&self) -> Result<(), DBError> {
+        let guard = lock_state(&self.state)?;
+        guard.active_file.file.sync_all()?;
+        sync_dir(&guard.dir)?;
         Ok(())
     }
 }
@@ -1046,6 +1075,7 @@ mod tests {
             enabled: true,
             segment_size: 0,
             preallocate_enabled: false,
+            durability: DurabilityMode::Fsync,
         };
         assert!(bad_cfg.validate().is_err());
     }
@@ -1110,6 +1140,7 @@ mod tests {
             enabled: true,
             segment_size: 256,
             preallocate_enabled: true,
+            durability: DurabilityMode::Fsync,
         };
         let mut store = SegmentedRaftLogStore::<TypeConfig>::open(temp.path(), cfg).unwrap();
         for i in 1..=8 {
@@ -1157,6 +1188,7 @@ mod tests {
                 enabled: true,
                 segment_size: 220,
                 preallocate_enabled: prealloc,
+                durability: DurabilityMode::Fsync,
             };
             let mut store = SegmentedRaftLogStore::<TypeConfig>::open(temp.path(), cfg).unwrap();
             let mut model_entries: BTreeMap<u64, Entry<TypeConfig>> = BTreeMap::new();
@@ -1285,5 +1317,39 @@ mod tests {
             .unwrap();
         log_store.verify_wal().unwrap();
         raft.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn durability_mode_defaults_to_fsync() {
+        assert_eq!(DurabilityMode::default(), DurabilityMode::Fsync);
+        assert_eq!(RaftWalConfig::default().durability, DurabilityMode::Fsync);
+        assert_eq!(RaftWalConfig::enabled().durability, DurabilityMode::Fsync);
+        assert_eq!(
+            RaftWalConfig::enabled()
+                .with_durability(DurabilityMode::QuorumMemory)
+                .durability,
+            DurabilityMode::QuorumMemory
+        );
+    }
+
+    #[tokio::test]
+    async fn quorum_memory_write_flush_durable_and_vote_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = RaftWalConfig::enabled().with_durability(DurabilityMode::QuorumMemory);
+        let mut store = SegmentedRaftLogStore::<TypeConfig>::open(temp.path(), cfg).unwrap();
+
+        let vote = Vote::new(5, 2);
+        store.save_vote(&vote).await.unwrap();
+        let entries: Vec<_> = (1..=10)
+            .map(|i| make_entry(2, i, format!("qm-{i}").into_bytes()))
+            .collect();
+        append_batch(&mut store, entries.clone()).await;
+        store.flush_durable().unwrap();
+        drop(store);
+
+        let mut reopened = SegmentedRaftLogStore::<TypeConfig>::open(temp.path(), cfg).unwrap();
+        reopened.verify_wal().unwrap();
+        assert_eq!(reopened.read_vote().await.unwrap(), Some(vote));
+        assert_eq!(reopened.try_get_log_entries(1..=10).await.unwrap(), entries);
     }
 }
