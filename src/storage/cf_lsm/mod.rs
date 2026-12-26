@@ -58,6 +58,17 @@ impl WalPreallocateConfig {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExternalWalConfig {
+    pub enabled: bool,
+}
+
+impl ExternalWalConfig {
+    pub fn enabled() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BackgroundMaintenanceMetrics {
     pub worker_active: bool,
     pub flushes: u64,
@@ -77,6 +88,7 @@ pub struct CfLsmConfig {
     pub bloom_false_positive_rate: f64,
     pub background_maintenance: BackgroundMaintenanceConfig,
     pub wal_preallocate: WalPreallocateConfig,
+    pub external_wal: ExternalWalConfig,
 }
 
 impl Default for CfLsmConfig {
@@ -92,6 +104,7 @@ impl Default for CfLsmConfig {
             bloom_false_positive_rate: 0.01,
             background_maintenance: BackgroundMaintenanceConfig::default(),
             wal_preallocate: WalPreallocateConfig::default(),
+            external_wal: ExternalWalConfig::default(),
         }
     }
 }

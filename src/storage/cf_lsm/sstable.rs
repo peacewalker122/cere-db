@@ -250,6 +250,118 @@ pub fn get_from_sstable(
     Ok(best)
 }
 
+pub struct SstableRangeIter {
+    file: Option<File>,
+    data_block_end: u64,
+    index: Vec<SparseIndexEntry>,
+    next_block: usize,
+    start: Bound<Vec<u8>>,
+    end: Bound<Vec<u8>>,
+    current_records: std::vec::IntoIter<MemtableRecord>,
+    done: bool,
+    path_display: String,
+}
+
+impl SstableRangeIter {
+    pub fn open(
+        path: &Path,
+        meta: &CfSSTableMeta,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> Result<Self, DBError> {
+        let owned_start = start.map(|b| b.to_vec());
+        let owned_end = end.map(|b| b.to_vec());
+        let path_display = path.display().to_string();
+        if !ranges_overlap(start, end, &meta.smallest_key, &meta.largest_key) {
+            return Ok(Self {
+                file: None,
+                data_block_end: 0,
+                index: Vec::new(),
+                next_block: 0,
+                start: owned_start,
+                end: owned_end,
+                current_records: Vec::new().into_iter(),
+                done: true,
+                path_display,
+            });
+        }
+        let (footer, index, _) = read_sections(path)?;
+        let start_block = match start {
+            Bound::Unbounded => 0,
+            Bound::Included(s) => index.partition_point(|e| e.last_key.as_slice() < s),
+            Bound::Excluded(s) => index.partition_point(|e| e.last_key.as_slice() <= s),
+        };
+        let done = start_block >= index.len();
+        let file = if done { None } else { Some(File::open(path)?) };
+        Ok(Self {
+            file,
+            data_block_end: footer.data_block_end,
+            index,
+            next_block: start_block,
+            start: owned_start,
+            end: owned_end,
+            current_records: Vec::new().into_iter(),
+            done,
+            path_display,
+        })
+    }
+
+    pub fn next_entry(&mut self) -> Result<Option<(Vec<u8>, MemtableRecord)>, DBError> {
+        let start_ref = self.start.as_ref().map(|v| v.as_slice());
+        let end_ref = self.end.as_ref().map(|v| v.as_slice());
+        loop {
+            while let Some(record) = self.current_records.next() {
+                match end_ref {
+                    Bound::Included(e) if record.key.as_slice() > e => {
+                        self.done = true;
+                        return Ok(None);
+                    }
+                    Bound::Excluded(e) if record.key.as_slice() >= e => {
+                        self.done = true;
+                        return Ok(None);
+                    }
+                    _ => {}
+                }
+                if key_in_bounds(&record.key, start_ref, end_ref) {
+                    let key = record.key.clone();
+                    return Ok(Some((key, record)));
+                }
+            }
+            if self.done || self.next_block >= self.index.len() {
+                self.done = true;
+                return Ok(None);
+            }
+            let entry = &self.index[self.next_block];
+            match end_ref {
+                Bound::Included(e) if entry.first_key.as_slice() > e => {
+                    self.done = true;
+                    return Ok(None);
+                }
+                Bound::Excluded(e) if entry.first_key.as_slice() >= e => {
+                    self.done = true;
+                    return Ok(None);
+                }
+                _ => {}
+            }
+            if entry.block_offset >= self.data_block_end {
+                return Err(DBError::Corrupted(format!(
+                    "SSTable block offset out of range: {}",
+                    self.path_display
+                )));
+            }
+            let Some(file) = self.file.as_mut() else {
+                self.done = true;
+                return Ok(None);
+            };
+            let block = Block::decode(file, entry.block_offset)?;
+            self.next_block += 1;
+            if let Some(records) = block.data {
+                self.current_records = records.into_iter();
+            }
+        }
+    }
+}
+
 pub fn scan_sstable(
     path: &Path,
     meta: &CfSSTableMeta,

@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::ops::Bound;
@@ -17,7 +18,7 @@ use crate::storage::cf_lsm::manifest::{
     CfManifest, ManifestData, load_manifest, manifest_temp_path, save_manifest_atomic,
 };
 use crate::storage::cf_lsm::sstable::{
-    get_from_sstable, scan_sstable, verify_sstable, write_sstable,
+    SstableRangeIter, get_from_sstable, scan_sstable, verify_sstable, write_sstable,
 };
 use crate::storage::cf_lsm::wal::{self, ActiveWalFile, WalOp};
 use crate::storage::cf_lsm::{
@@ -124,6 +125,7 @@ struct LsmState {
     memtables: BTreeMap<CfId, CfMemtable>,
     frozen_memtables: BTreeMap<CfId, VecDeque<Arc<FrozenMemtable>>>,
     next_frozen_id: u64,
+    pending_dropped_cfs: BTreeSet<CfId>,
 }
 
 struct WorkerControl {
@@ -875,11 +877,13 @@ impl CfLsmStore {
             memtables,
             frozen_memtables: BTreeMap::new(),
             next_frozen_id: 1,
+            pending_dropped_cfs: BTreeSet::new(),
         }));
         let manifest_io_lock = Arc::new(Mutex::new(()));
         let bg_metrics = Arc::new(BackgroundMetricsAtomic::default());
 
-        let (bg_control, bg_worker) = if config.background_maintenance.enabled {
+        let (bg_control, bg_worker) =
+            if config.background_maintenance.enabled && !config.external_wal.enabled {
             let control = Arc::new((Mutex::new(WorkerControl::default()), Condvar::new()));
             let ctx = BackgroundContext {
                 root: root.clone(),
@@ -1110,6 +1114,59 @@ impl CfLsmStore {
             ops.push(WalOp::DropCf { cf_id });
         }
 
+        if self.config.external_wal.enabled {
+            let mut guard = self.write_state()?;
+            guard.manifest.committed_sequence = guard.manifest.committed_sequence.max(next_seq);
+            for &cf_id in &txn.created_cfs {
+                guard
+                    .manifest
+                    .column_families
+                    .entry(cf_id)
+                    .or_insert_with(|| CfManifest {
+                        cf_id,
+                        flushed_seq: 0,
+                        levels: BTreeMap::new(),
+                    });
+                guard.memtables.entry(cf_id).or_default();
+            }
+            for (cf_id, seq, key, value) in assigned_writes {
+                let record = match value {
+                    Some(v) => MemtableRecord {
+                        record_type: RecordType::Put,
+                        lsn: seq,
+                        key: key.clone(),
+                        value: v,
+                    },
+                    None => MemtableRecord {
+                        record_type: RecordType::Delete,
+                        lsn: seq,
+                        key: key.clone(),
+                        value: Vec::new(),
+                    },
+                };
+                guard
+                    .memtables
+                    .entry(cf_id)
+                    .or_default()
+                    .apply(key, record, active_seg);
+            }
+            for &cf_id in &txn.dropped_cfs {
+                guard.manifest.column_families.remove(&cf_id);
+                guard.memtables.remove(&cf_id);
+                guard.frozen_memtables.remove(&cf_id);
+                guard
+                    .manifest
+                    .dropped_cfs
+                    .entry(cf_id)
+                    .and_modify(|seg| *seg = (*seg).max(active_seg))
+                    .or_insert(active_seg);
+                guard.pending_dropped_cfs.insert(cf_id);
+            }
+            drop(guard);
+            self.next_txn_id = self.next_txn_id.saturating_add(1);
+            return Ok(());
+        }
+
         let txn_id = self.next_txn_id;
         let new_wal_offset = if self.config.wal_preallocate.enabled {
             let need_open = self
@@ -1324,6 +1381,162 @@ impl CfLsmStore {
                 }
             } else {
                 self.rotate_wal_and_reclaim()?;
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn dirty_memtable_bytes(&self) -> Result<usize, DBError> {
+        let guard = self.read_state()?;
+        let mut total = 0usize;
+        for mem in guard.memtables.values() {
+            total = total.saturating_add(mem.bytes);
+        }
+        for queue in guard.frozen_memtables.values() {
+            for frozen in queue {
+                for (key, record) in &frozen.entries {
+                    total = total.saturating_add(key.len().saturating_add(record.value.len()));
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    pub fn checkpoint_all_cfs(&mut self, catalog_meta: Option<(&[u8], &[u8])>) -> Result<(), DBError> {
+        self.wait_for_background_maintenance()?;
+        self.check_background_error()?;
+        let _io_guard = self
+            .manifest_io_lock
+            .lock()
+            .map_err(|_| DBError::MutexPoisoned("CF-LSM manifest I/O lock poisoned".to_string()))?;
+
+        let (snapshots, pending_dropped) = {
+            let mut guard = self.write_state()?;
+            if let Some((key, value)) = catalog_meta {
+                let next_seq = guard
+                    .manifest
+                    .committed_sequence
+                    .checked_add(1)
+                    .ok_or_else(|| DBError::StorageError("sequence overflow".to_string()))?;
+                guard.manifest.committed_sequence = next_seq;
+                let active_seg = guard.manifest.active_wal_segment;
+                let record = MemtableRecord {
+                    record_type: RecordType::Put,
+                    lsn: next_seq,
+                    key: key.to_vec(),
+                    value: value.to_vec(),
+                };
+                guard
+                    .memtables
+                    .entry(CATALOG_CF_ID)
+                    .or_default()
+                    .apply(key.to_vec(), record, active_seg);
+            }
+            let mut snapshots = Vec::new();
+            let cf_ids: Vec<CfId> = guard
+                .memtables
+                .iter()
+                .filter(|(_, mem)| !mem.entries.is_empty())
+                .map(|(&cf_id, _)| cf_id)
+                .collect();
+            for cf_id in cf_ids {
+                let Some(mem) = guard.memtables.get(&cf_id) else {
+                    continue;
+                };
+                let records: Vec<(Vec<u8>, MemtableRecord)> = mem
+                    .entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let max_seq = records.iter().map(|(_, r)| r.lsn).max().unwrap_or(0);
+                let file_id = guard.manifest.next_sstable_file_id;
+                guard.manifest.next_sstable_file_id = guard
+                    .manifest
+                    .next_sstable_file_id
+                    .checked_add(1)
+                    .ok_or_else(|| DBError::StorageError("SSTable file_id overflow".to_string()))?;
+                snapshots.push((cf_id, records, max_seq, file_id));
+            }
+            let pending_dropped: Vec<CfId> =
+                guard.pending_dropped_cfs.iter().copied().collect();
+            (snapshots, pending_dropped)
+        };
+
+        let mut written_paths = Vec::with_capacity(snapshots.len());
+        let mut flushed = Vec::with_capacity(snapshots.len());
+        for (cf_id, records, max_seq, file_id) in snapshots {
+            let path = sstable_path(&self.root, cf_id, 0, file_id);
+            match write_sstable(
+                &path,
+                file_id,
+                0,
+                &records,
+                self.config.bloom_false_positive_rate,
+            ) {
+                Ok(meta) => {
+                    written_paths.push(path);
+                    flushed.push((cf_id, max_seq, meta));
+                }
+                Err(err) => {
+                    for created in written_paths {
+                        if created.exists() {
+                            let _ = fs::remove_file(created);
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let flushed_cf_ids: Vec<CfId> = flushed.iter().map(|(cf_id, _, _)| *cf_id).collect();
+        let replay_start_segment = {
+            let mut guard = self.write_state()?;
+            let mut next_manifest = guard.manifest.clone();
+            for (cf_id, max_seq, meta) in flushed {
+                if let Some(cf) = next_manifest.column_families.get_mut(&cf_id) {
+                    cf.flushed_seq = cf.flushed_seq.max(max_seq);
+                    cf.levels.entry(0).or_default().push(meta);
+                }
+            }
+            if !self.config.external_wal.enabled {
+                next_manifest.replay_start_segment = next_manifest
+                    .replay_start_segment
+                    .max(next_manifest.active_wal_segment);
+            }
+            next_manifest.dropped_cfs.clear();
+            let replay_start = next_manifest.replay_start_segment;
+            save_manifest_atomic(&self.root, &next_manifest)?;
+            guard.manifest = next_manifest;
+            for &cf_id in &flushed_cf_ids {
+                if let Some(mem) = guard.memtables.get_mut(&cf_id) {
+                    mem.clear();
+                }
+            }
+            guard.pending_dropped_cfs.clear();
+            replay_start
+        };
+
+        let mut removed_any_dir = false;
+        for cf_id in pending_dropped {
+            let dir = cf_dir(&self.root, cf_id);
+            if dir.exists() {
+                fs::remove_dir_all(dir)?;
+                removed_any_dir = true;
+            }
+        }
+        if removed_any_dir {
+            sync_dir(&self.root.join(SSTABLE_DIR))?;
+        }
+
+        if !self.config.external_wal.enabled {
+            cleanup_covered_wal_segments_at(&self.wal_dir, replay_start_segment)?;
+        }
+
+        for cf_id in flushed_cf_ids {
+            let mut guard = self.write_state()?;
+            if guard.manifest.column_families.contains_key(&cf_id) {
+                compact_cf_if_needed(&self.root, cf_id, &mut guard.manifest, &self.config)?;
             }
         }
 
@@ -1581,6 +1794,134 @@ impl CfLsmStore {
         self.scan_range_locked(&guard, txn, cf_id, start, end)
     }
 
+    pub fn scan_range_limit(
+        &self,
+        txn: Option<&CfLsmTxn>,
+        cf_id: CfId,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        limit: Option<usize>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, DBError> {
+        let Some(max_rows) = limit else {
+            return self.scan_range(txn, cf_id, start, end);
+        };
+        if max_rows == 0 {
+            return Ok(Vec::new());
+        }
+
+        let guard = self.read_state()?;
+        let mut created_in_txn = false;
+        if let Some(t) = txn {
+            if t.dropped_cfs.contains(&cf_id) {
+                return Err(DBError::NotFound);
+            }
+            created_in_txn = t.created_cfs.contains(&cf_id)
+                && !guard.manifest.column_families.contains_key(&cf_id);
+        }
+
+        enum RangeSource<'a> {
+            TxnWrites(std::collections::btree_map::Range<'a, Vec<u8>, Option<Vec<u8>>>),
+            Memtable(std::collections::btree_map::Range<'a, Vec<u8>, MemtableRecord>),
+            Sstable(SstableRangeIter),
+        }
+
+        impl RangeSource<'_> {
+            fn next_item(&mut self) -> Result<Option<(Vec<u8>, u8, u64, Option<Vec<u8>>)>, DBError> {
+                match self {
+                    Self::TxnWrites(iter) => Ok(iter
+                        .next()
+                        .map(|(k, v)| (k.clone(), 1, u64::MAX, v.clone()))),
+                    Self::Memtable(iter) => Ok(iter.next().map(|(k, r)| {
+                        let val = (r.record_type == RecordType::Put).then(|| r.value.clone());
+                        (k.clone(), 0, r.lsn, val)
+                    })),
+                    Self::Sstable(iter) => Ok(iter.next_entry()?.map(|(k, r)| {
+                        let val = (r.record_type == RecordType::Put).then_some(r.value);
+                        (k, 0, r.lsn, val)
+                    })),
+                }
+            }
+        }
+
+        let mut sources: Vec<RangeSource<'_>> = Vec::new();
+        if let Some(t) = txn
+            && let Some(cf_writes) = t.writes.get(&cf_id)
+        {
+            sources.push(RangeSource::TxnWrites(cf_writes.range::<[u8], _>((start, end))));
+        }
+
+        if !created_in_txn {
+            let Some(cf) = guard.manifest.column_families.get(&cf_id) else {
+                return Err(DBError::NotFound);
+            };
+            if let Some(mem) = guard.memtables.get(&cf_id) {
+                sources.push(RangeSource::Memtable(mem.entries.range::<[u8], _>((start, end))));
+            }
+            if let Some(frozen_queue) = guard.frozen_memtables.get(&cf_id) {
+                for frozen in frozen_queue {
+                    sources.push(RangeSource::Memtable(
+                        frozen.entries.range::<[u8], _>((start, end)),
+                    ));
+                }
+            }
+            for (&level, files) in &cf.levels {
+                for meta in files {
+                    let path = sstable_path(&self.root, cf_id, level, meta.file_id);
+                    sources.push(RangeSource::Sstable(SstableRangeIter::open(
+                        &path, meta, start, end,
+                    )?));
+                }
+            }
+        }
+
+        let mut pending: Vec<Option<Option<Vec<u8>>>> = vec![None; sources.len()];
+        let mut heap: BinaryHeap<Reverse<(Vec<u8>, Reverse<u8>, Reverse<u64>, usize)>> =
+            BinaryHeap::new();
+
+        for (idx, source) in sources.iter_mut().enumerate() {
+            if let Some((key, priority, lsn, value)) = source.next_item()? {
+                pending[idx] = Some(value);
+                heap.push(Reverse((key, Reverse(priority), Reverse(lsn), idx)));
+            }
+        }
+
+        let mut out = Vec::with_capacity(max_rows.min(1024));
+        while let Some(Reverse((key, _, _, first_idx))) = heap.pop() {
+            let winner = pending[first_idx].take().flatten();
+            if let Some((next_key, next_prio, next_lsn, next_val)) = sources[first_idx].next_item()? {
+                pending[first_idx] = Some(next_val);
+                heap.push(Reverse((next_key, Reverse(next_prio), Reverse(next_lsn), first_idx)));
+            }
+            while let Some(Reverse((peek_key, _, _, _))) = heap.peek() {
+                if peek_key != &key {
+                    break;
+                }
+                if let Some(Reverse((_, _, _, dup_idx))) = heap.pop() {
+                    pending[dup_idx] = None;
+                    if let Some((next_key, next_prio, next_lsn, next_val)) =
+                        sources[dup_idx].next_item()?
+                    {
+                        pending[dup_idx] = Some(next_val);
+                        heap.push(Reverse((
+                            next_key,
+                            Reverse(next_prio),
+                            Reverse(next_lsn),
+                            dup_idx,
+                        )));
+                    }
+                }
+            }
+            if let Some(val) = winner {
+                out.push((key, val));
+                if out.len() == max_rows {
+                    break;
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
     fn scan_range_locked(
         &self,
         guard: &LsmState,
@@ -1699,7 +2040,9 @@ impl CfLsmStore {
             self.wait_for_background_maintenance()?;
         }
 
-        {
+        if self.config.external_wal.enabled {
+            self.checkpoint_all_cfs(None)?;
+        } else {
             let _io_guard = self.manifest_io_lock.lock().map_err(|_| {
                 DBError::MutexPoisoned("CF-LSM manifest I/O lock poisoned".to_string())
             })?;
@@ -2221,5 +2564,210 @@ mod tests {
             Some(b"beta".to_vec())
         );
         let _ = reopened.verify_all().unwrap();
+    }
+
+    #[test]
+    fn external_wal_default_is_disabled() {
+        assert!(!crate::storage::cf_lsm::ExternalWalConfig::default().enabled);
+        assert!(!CfLsmConfig::default().external_wal.enabled);
+        assert!(crate::storage::cf_lsm::ExternalWalConfig::enabled().enabled);
+    }
+
+    #[test]
+    fn external_wal_skips_local_wal_and_checkpoints_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = CfLsmConfig {
+            memtable_size_threshold: 32,
+            external_wal: crate::storage::cf_lsm::ExternalWalConfig::enabled(),
+            ..tight_config()
+        };
+
+        let mut store = CfLsmStore::open(dir.path(), cfg.clone()).unwrap();
+        let mut init_txn = store.begin_txn();
+        init_txn.create_cf(1);
+        init_txn.put(CATALOG_CF_ID, b"ckpt".to_vec(), b"v1".to_vec());
+        init_txn.put(1, b"k1".to_vec(), b"initial".to_vec());
+        store.commit(init_txn).unwrap();
+        assert_eq!(store.wal_segment_count().unwrap(), 0);
+        assert!(store.dirty_memtable_bytes().unwrap() > 0);
+        store
+            .checkpoint_all_cfs(Some((b"raft_applied", b"10")))
+            .unwrap();
+        assert_eq!(store.dirty_memtable_bytes().unwrap(), 0);
+        assert_eq!(store.wal_segment_count().unwrap(), 0);
+
+        let mut uncommitted_txn = store.begin_txn();
+        uncommitted_txn.create_cf(2);
+        uncommitted_txn.put(CATALOG_CF_ID, b"ckpt".to_vec(), b"v2".to_vec());
+        uncommitted_txn.put(1, b"k1".to_vec(), vec![b'x'; 128]);
+        uncommitted_txn.put(1, b"k2".to_vec(), vec![b'y'; 128]);
+        uncommitted_txn.put(2, b"c2".to_vec(), b"unckpt".to_vec());
+        store.commit(uncommitted_txn).unwrap();
+        assert_eq!(store.wal_segment_count().unwrap(), 0);
+        assert!(store.dirty_memtable_bytes().unwrap() > 0);
+        drop(store);
+
+        let mut reopened = CfLsmStore::open(dir.path(), cfg.clone()).unwrap();
+        assert_eq!(reopened.list_cf_ids(), vec![1]);
+        assert_eq!(
+            reopened.get(None, CATALOG_CF_ID, b"ckpt").unwrap(),
+            Some(b"v1".to_vec())
+        );
+        assert_eq!(
+            reopened.get(None, CATALOG_CF_ID, b"raft_applied").unwrap(),
+            Some(b"10".to_vec())
+        );
+        assert_eq!(
+            reopened.get(None, 1, b"k1").unwrap(),
+            Some(b"initial".to_vec())
+        );
+        assert_eq!(reopened.get(None, 1, b"k2").unwrap(), None);
+        assert_eq!(reopened.wal_segment_count().unwrap(), 0);
+
+        let mut post_txn = reopened.begin_txn();
+        post_txn.create_cf(2);
+        post_txn.put(CATALOG_CF_ID, b"ckpt".to_vec(), b"v3".to_vec());
+        post_txn.put(1, b"k1".to_vec(), b"committed".to_vec());
+        post_txn.put(2, b"c2".to_vec(), b"saved".to_vec());
+        reopened.commit(post_txn).unwrap();
+        reopened
+            .checkpoint_all_cfs(Some((b"raft_applied", b"20")))
+            .unwrap();
+        drop(reopened);
+
+        let final_store = CfLsmStore::open(dir.path(), cfg).unwrap();
+        assert_eq!(final_store.list_cf_ids(), vec![1, 2]);
+        assert_eq!(
+            final_store.get(None, CATALOG_CF_ID, b"ckpt").unwrap(),
+            Some(b"v3".to_vec())
+        );
+        assert_eq!(
+            final_store.get(None, CATALOG_CF_ID, b"raft_applied").unwrap(),
+            Some(b"20".to_vec())
+        );
+        assert_eq!(
+            final_store.get(None, 1, b"k1").unwrap(),
+            Some(b"committed".to_vec())
+        );
+        assert_eq!(
+            final_store.get(None, 2, b"c2").unwrap(),
+            Some(b"saved".to_vec())
+        );
+        assert_eq!(final_store.wal_segment_count().unwrap(), 0);
+        let _ = final_store.verify_all().unwrap();
+    }
+
+    #[test]
+    fn scan_range_limit_matches_scan_range_across_layers_and_large_sstable() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = CfLsmConfig {
+            memtable_size_threshold: 1024 * 1024,
+            max_level0_files: 2,
+            target_sstable_bytes: 256,
+            level_base_bytes: 512,
+            level_size_multiplier: 2,
+            ..CfLsmConfig::default()
+        };
+        let mut store = CfLsmStore::open(dir.path(), cfg).unwrap();
+
+        let mut txn = store.begin_txn();
+        txn.create_cf(1);
+        for i in 0..40u32 {
+            txn.put(1, format!("k{i:03}").into_bytes(), format!("s1-{i}").into_bytes());
+        }
+        store.commit(txn).unwrap();
+        store.flush_cf(1).unwrap();
+
+        let mut txn2 = store.begin_txn();
+        for i in (0..40u32).step_by(3) {
+            txn2.delete(1, format!("k{i:03}").into_bytes());
+        }
+        for i in 10..20u32 {
+            txn2.put(1, format!("k{i:03}").into_bytes(), format!("s2-{i}").into_bytes());
+        }
+        store.commit(txn2).unwrap();
+        store.flush_cf(1).unwrap();
+
+        let mut active = store.begin_txn();
+        active.put(1, b"k005".to_vec(), b"mem-5".to_vec());
+        active.delete(1, b"k008".to_vec());
+        store.commit(active).unwrap();
+
+        {
+            let mut guard = store.write_state().unwrap();
+            freeze_memtable_locked(&mut guard, 1);
+        }
+
+        let mut active2 = store.begin_txn();
+        active2.put(1, b"k007".to_vec(), b"mem2-7".to_vec());
+        active2.delete(1, b"k011".to_vec());
+        store.commit(active2).unwrap();
+
+        let mut overlay = store.begin_txn();
+        overlay.put(1, b"k002".to_vec(), b"txn-2".to_vec());
+        overlay.delete(1, b"k007".to_vec());
+        overlay.put(1, b"k013".to_vec(), b"txn-13".to_vec());
+
+        assert!(
+            store
+                .scan_range_limit(Some(&overlay), 1, Bound::Unbounded, Bound::Unbounded, Some(0))
+                .unwrap()
+                .is_empty()
+        );
+
+        let full = store
+            .scan_range(Some(&overlay), 1, Bound::Unbounded, Bound::Unbounded)
+            .unwrap();
+        for lim in [1usize, 3, 5, 10, 25, 100] {
+            let bounded = store
+                .scan_range_limit(Some(&overlay), 1, Bound::Unbounded, Bound::Unbounded, Some(lim))
+                .unwrap();
+            assert_eq!(bounded, full.iter().take(lim).cloned().collect::<Vec<_>>());
+        }
+        let unlimited = store
+            .scan_range_limit(Some(&overlay), 1, Bound::Unbounded, Bound::Unbounded, None)
+            .unwrap();
+        assert_eq!(unlimited, full);
+
+        let sub_full = store
+            .scan_range(
+                Some(&overlay),
+                1,
+                Bound::Included(b"k005".as_slice()),
+                Bound::Excluded(b"k020".as_slice()),
+            )
+            .unwrap();
+        let sub_lim = store
+            .scan_range_limit(
+                Some(&overlay),
+                1,
+                Bound::Included(b"k005".as_slice()),
+                Bound::Excluded(b"k020".as_slice()),
+                Some(4),
+            )
+            .unwrap();
+        assert_eq!(sub_lim, sub_full.into_iter().take(4).collect::<Vec<_>>());
+
+        let mut large_txn = store.begin_txn();
+        large_txn.create_cf(2);
+        for i in 0..10_000u32 {
+            large_txn.put(2, format!("row-{i:05}").into_bytes(), format!("val-{i:05}").into_bytes());
+        }
+        store.commit(large_txn).unwrap();
+        store.flush_cf(2).unwrap();
+
+        let mid = store
+            .scan_range_limit(
+                None,
+                2,
+                Bound::Included(b"row-05432".as_slice()),
+                Bound::Unbounded,
+                Some(10),
+            )
+            .unwrap();
+        let expected_mid: Vec<(Vec<u8>, Vec<u8>)> = (5432..5442u32)
+            .map(|i| (format!("row-{i:05}").into_bytes(), format!("val-{i:05}").into_bytes()))
+            .collect();
+        assert_eq!(mid, expected_mid);
     }
 }
