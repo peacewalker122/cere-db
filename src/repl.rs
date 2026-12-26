@@ -4,7 +4,10 @@ use crate::{
         FtsCommandEngine, ParseError, Response, execute_command, execute_command_async,
         parse_command,
     },
-    sql::{QueryResult, RaftSqlDatabase, SqlDatabase, SqlValue, parser::{SqlStatement, parse_sql_batch}},
+    sql::{
+        QueryResult, RaftSqlDatabase, ScanAccess, SqlDatabase, SqlValue,
+        parser::{SqlStatement, parse_sql_batch},
+    },
 };
 use std::io::{self, BufRead, Write};
 
@@ -194,9 +197,20 @@ pub(crate) fn format_sql_result(result: QueryResult) -> String {
             let mut lines = Vec::with_capacity(2 + plan.scanned_partitions.len());
             lines.push(format!("TABLE {}", plan.table));
             for partition in plan.scanned_partitions {
+                let access = match partition.access {
+                    ScanAccess::IndexScan {
+                        index_name,
+                        index_file_id,
+                        order_matches,
+                        ..
+                    } => format!(
+                        "INDEX {index_name} (file_id={index_file_id}, ordered={order_matches})"
+                    ),
+                    other => format!("{other:?}"),
+                };
                 lines.push(format!(
-                    "SCAN {} (file_id={}) {:?}",
-                    partition.partition_name, partition.file_id, partition.access
+                    "SCAN {} (file_id={}) {access}",
+                    partition.partition_name, partition.file_id
                 ));
             }
             if !plan.pruned_partitions.is_empty() {

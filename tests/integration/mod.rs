@@ -11,6 +11,7 @@ mod multi_client_properties;
 mod properties;
 mod raft_sql_properties;
 mod scan;
+mod secondary_index_properties;
 mod sql_properties;
 mod tombstones;
 mod wal_reclamation;
