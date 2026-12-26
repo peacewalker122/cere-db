@@ -145,7 +145,7 @@ cargo run -- --sql-mode --sql-backend cf-lsm --data-dir ./sql-lsm-data
 cargo run -- --sql-mode --sql-backend btree --data-dir ./sql-btree-data
 ```
 
-`--sql-mode` cannot be combined with `--raft-mode`. `--sql-backend` selects `cf-lsm` (default) or `btree`. The library API (`SqlDatabase::open(path, SqlConfig::column_family_lsm())` or `SqlConfig::paged_btree()`) fails closed when `SqlConfig::default()` (`enabled: false`) is passed, before touching disk.
+`--sql-mode` runs standalone SQL or combines with `--raft-mode` for distributed Raft SQL consensus (see below). `--sql-backend` selects `cf-lsm` (default) or `btree`. The library API (`SqlDatabase::open(path, SqlConfig::column_family_lsm())` or `SqlConfig::paged_btree()`) fails closed when `SqlConfig::default()` (`enabled: false`) is passed, before touching disk.
 
 Each backend uses its own root marker and exclusive `LOCK` file, and all four roots (`KV2`, `ExperimentalEngine`, `CEREDB-CF-LSM-V1`, `CEREDB-SQL-V1`) are mutually exclusive:
 
@@ -234,6 +234,37 @@ On NVMe `btrfs` (`i5-1135G7`, exact PG17 scale — keep `--work-dir` off `tmpfs`
 | CF-LSM +`bg_maint` +`wal_prealloc` (`delay_us=0`) +TCP | 135.78 TPS | 532.96 TPS (p99 30.7 ms) | 562.61 TPS (p99 19.6 ms) | 28,698 eps |
 | CF-LSM +`--optimized` (`delay_us=500`) +TCP | 88.39 TPS | 794.43 TPS (p99 21.4 ms, avg_b 8.00) | 887.59 TPS (p99 12.4 ms, avg_b 8.00) | 21,164 eps |
 
+## Distributed Raft SQL & pluggable Raft WAL
+
+Both `RaftWalConfig` (`src/storage/raft_wal/mod.rs`) and `RaftSqlConfig` (`src/sql/raft/`) fail closed (`enabled: false` by default).
+
+- `SegmentedRaftLogStore<C>` implements OpenRaft 0.9.24 `RaftLogStorage<C>` generically for any `C: RaftTypeConfig<NodeId = u64>` (plugged into `SqlRaftTypeConfig` and compatible with `ceredb::storage::raft::types::TypeConfig`). Persists CRC32-checked `META` (atomic tmp -> `sync_all` -> rename -> dir sync) and segmented `RFWL` `.rlog` files with inclusive `truncate`/`purge`, optional zero-fill preallocation + `sync_data()`, torn-tail recovery, and fail-closed mid-log corruption detection.
+- `RaftSqlDatabase` runs OpenRaft consensus over CF-LSM (`<root>/CEREDB-RAFT-SQL-V1`, `<root>/raft-wal/`, `<root>/state/`, `<root>/raft-snapshots/`):
+  - Multi-statement `BEGIN`/`COMMIT`/`ROLLBACK` transactions execute as ONE Raft log entry, persisting `b"raft:state"` atomically in the same CF-LSM transaction (and rolling back SQL mutations on conflict while advancing `b"raft:state"`).
+  - Optional `--sql-group-commit` + `--sql-group-commit-delay-us` coalesces concurrent single-statement DML writes into one `IndependentBatch` Raft proposal.
+  - Transparent follower-to-leader HTTP forwarding (`POST /raft/sql/forward`, 64 MiB body limit) for writes and linearizable `ReadIndex` reads (`ensure_linearizable`) by default; `--sql-read-local` opts into local follower reads.
+  - Real CRC32-checked `RFSN` snapshots (`build_snapshot`/`install_snapshot`/`get_current_snapshot`) catch up lagging or restarted nodes after log purge.
+- `RaftSqlEntrypoint` and `SqlEntrypoint` buffer per-client `BEGIN`/`COMMIT`/`ROLLBACK` sessions in `MultiClientServer` and clear uncommitted buffers on `ROLLBACK`, `EXIT`/`QUIT`, or abrupt disconnect (`ClientEntrypoint::on_disconnect`).
+
+```bash
+cargo run -- --sql-mode --raft-mode --raft-init --raft-node-id 1 --raft-http-bind 127.0.0.1:21001 --raft-peers "2:127.0.0.1:21002,3:127.0.0.1:21003" --sql-group-commit --sql-bg-maintenance --sql-wal-prealloc --sql-group-commit-delay-us 500 --server-mode --server-bind 127.0.0.1:6380 --data-dir ./raft-sql-1
+```
+
+Run the live 3-node cluster walkthrough and durable 8-client NVMe `btrfs` benchmark:
+
+```bash
+cargo build --release --example raft_sql_cluster
+./target/release/examples/raft_sql_cluster --optimized --work-dir target/raft-bench-tmp --write-tx 4000 --write-small-tx 4000 --clients 8
+```
+
+On NVMe `btrfs` (all 3 nodes on one drive, `routing=leader`, `--optimized`, `avg_b 8.00`):
+
+| Variant | `partitioned_write` (8c, 12.8 KB) | `partitioned_write_small` (8c, `{}`) |
+|---|---:|---:|
+| 3-node Raft SQL (`4000 tx`, `btrfs`) | 507.93 TPS (avg 15.72 ms, p99 46.7 ms) | 629.07 TPS (avg 12.71 ms, p99 18.8 ms) |
+| Single-node CF-LSM `--optimized` +TCP (`16000 tx`) | 794.43 TPS (avg 10.05 ms, p99 21.4 ms) | 887.59 TPS (avg 9.01 ms, p99 12.4 ms) |
+| PostgreSQL 17 Podman `btrfs` (`16000 tx`) | 582.18 TPS (avg 13.74 ms) | 543.53 TPS (avg 14.72 ms) |
+
 ## Benchmark
 
 Run the public storage-module and end-to-end benchmarks with:
@@ -254,13 +285,16 @@ Integration tests include property-based suites built with `hegeltest`:
 - `tests/integration/sql_properties.rs`: paged B-tree + overflow + freelist invariants, FPI WAL crash/corruption recovery, partitioned SQL differential model, and partition-pruning soundness with `EXPLAIN` (plus deterministic tests for the fail-closed flag, symmetric root isolation, `DEFAULT` conflict rejection, and `DROP TABLE ... CASCADE`).
 - `tests/integration/cf_lsm_properties.rs`: Column Family LSM multi-CF flush/compaction/tombstone/reopen model, CF-LSM WAL crash/corruption atomicity, preallocated WAL zero-tail & corruption invariants, background maintenance concurrent read/drop model, partitioned SQL differential model on `cf-lsm`, partition-pruning soundness + `EXPLAIN`, 4-way symmetric root isolation, `DROP TABLE ... CASCADE` CF directory removal, and cold-CF WAL reclamation.
 - `tests/integration/multi_client_properties.rs`: fail-closed `ServerConfig`/`GroupCommitConfig`/`CommitDelayConfig` defaults, deterministic single-threaded group-commit coalescing + error isolation + torn-tail recovery, Hegel schedule-driven serializability across `cf-lsm`/`btree` and `max_clients` cap checks on `KvEntrypoint(Experimental)`, and concurrent TCP multi-client SQL/KV tests (including `commit_delay` coalescing).
+- `tests/integration/raft_sql_properties.rs`: fail-closed `RaftSqlConfig`/`RaftWalConfig` defaults, Hegel differential `SegmentedRaftLogStore` model (inclusive `truncate`/`purge`, prealloc zero-tail, torn-tail, non-final corruption), 3-node atomic commit/rollback/forwarding/linearizable + `LocalStale` reads, follower snapshot catch-up + leader failover, Hegel 3-node replica convergence model, and end-to-end TCP `RaftSqlEntrypoint` `BEGIN`/`COMMIT`/`ROLLBACK` + disconnect cleanup.
 
 ```bash
 cargo test --test integration properties
 cargo test --test integration sql_properties
 cargo test --test integration cf_lsm_properties
 cargo test --test integration multi_client_properties
+cargo test --test integration raft_sql_properties
 HEGEL_TEST_CASES=200 cargo test --test integration cf_lsm_properties
+HEGEL_TEST_CASES=20 cargo test --test integration raft_sql_properties
 ```
 
 ## Tombstone reclamation
