@@ -127,7 +127,19 @@ enum ExpectedEntryKind {
     Directory,
 }
 
+pub(crate) fn ensure_not_sql_storage(path: &Path) -> Result<(), DBError> {
+    if std::fs::symlink_metadata(path.join(crate::storage::btree::SQL_ROOT_MARKER)).is_ok() {
+        return Err(DBError::StorageError(format!(
+            "{} is reserved by a SQL paged B-tree store ({})",
+            path.display(),
+            crate::storage::btree::SQL_ROOT_MARKER
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn ensure_not_experimental_storage(path: &Path) -> Result<(), DBError> {
+    ensure_not_sql_storage(path)?;
     if let Some(artifact) = EXPERIMENTAL_BOOTSTRAP_ARTIFACTS
         .into_iter()
         .find(|artifact| path.join(artifact).exists())
@@ -955,6 +967,13 @@ fn classify_root(
 ) -> Result<StorageKind, DBError> {
     if entries.is_empty() {
         return Ok(StorageKind::Experimental);
+    }
+    if entries.contains_key(OsStr::new(crate::storage::btree::SQL_ROOT_MARKER)) {
+        return Err(DBError::StorageError(format!(
+            "{} is reserved by a SQL paged B-tree store ({})",
+            root.display(),
+            crate::storage::btree::SQL_ROOT_MARKER
+        )));
     }
     let has_kv2_artifact = [MANIFEST_FILE, "wal", "sstable"]
         .iter()

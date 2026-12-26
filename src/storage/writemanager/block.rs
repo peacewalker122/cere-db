@@ -102,15 +102,12 @@ impl BlockBuilder {
         }
 
         // first_key need to be the smallest key in the block.
-        if self.first_key.is_none() {
-            self.first_key = Some(key.clone());
-        }
-        if key < self.first_key.as_ref().unwrap_or(&vec![]) {
+        if self.first_key.as_ref().is_none_or(|first| key < first) {
             self.first_key = Some(key.clone());
         }
 
         // last_key need to be the largest key in the block.
-        if key > self.last_key.as_ref().unwrap_or(&vec![]) {
+        if self.last_key.as_ref().is_none_or(|last| key > last) {
             self.last_key = Some(key.clone());
         }
 
@@ -594,5 +591,19 @@ mod tests {
                 u32::from_be_bytes([encoded[0], encoded[1], encoded[2], encoded[3]]) as usize;
             assert_eq!(encoded_first_key_len, key_len);
         }
+    }
+
+    #[test]
+    fn test_block_builder_handles_single_empty_key() {
+        let mut builder = BlockBuilder::new(0);
+        let record = MemtableRecord::new(vec![], RecordType::Put, 1);
+        assert!(matches!(
+            builder.add_record(&vec![], &record),
+            BlockBuilderState::EnoughSpace
+        ));
+        let (block, _) = builder.build().expect("single empty key block should build");
+        assert!(block.first_key.is_empty());
+        assert!(block.last_key.is_empty());
+        assert_eq!(block.record_count, 1);
     }
 }

@@ -1,6 +1,6 @@
 # CereDB
 
-CereDB is an experimental embedded key-value store written in Rust. Single-node mode persists data with a write-ahead log (WAL) and SSTables. Optional Raft mode adds multi-node replication. The project includes a command-line REPL for trying the store.
+CereDB is an experimental embedded key-value store written in Rust. Single-node mode persists data with a write-ahead log (WAL) and SSTables. Optional Raft mode adds multi-node replication. Optional SQL mode adds a PostgreSQL-dialect SQL engine backed by one paged B-tree file per partition. The project includes a command-line REPL for trying each mode.
 
 ## Install and run
 
@@ -135,6 +135,50 @@ cargo build --example experimental_compare
   --data-dir target/bench-data/pilot-$(date +%s)
 ```
 
+## SQL mode (partitioned paged B-trees)
+
+SQL mode is opt-in and runs in its own isolated storage format:
+
+```bash
+cargo run -- --sql-mode --data-dir ./sql-data
+```
+
+`--sql-mode` cannot be combined with `--raft-mode`. The library API (`SqlDatabase::open(path, SqlConfig { enabled: true })`) fails closed when `SqlConfig::default()` (`enabled: false`) is passed, before touching disk.
+
+A SQL root uses the `CEREDB-SQL-V1` marker and an exclusive `LOCK` file, and is mutually exclusive with `KV2` and `ExperimentalEngine` roots:
+
+```text
+<data-dir>/
+  CEREDB-SQL-V1
+  LOCK
+  catalog.db                  # file_id = 0 (schemas, schema_version, partitions, next file_id)
+  wal/
+    sql.wal                   # shared Physical Full-Page-Image redo WAL
+  partitions/
+    00000000000000000001.db   # one 4 KiB slotted paged B-tree file per partition or unpartitioned table
+    00000000000000000002.db
+```
+
+Each `.db` file uses 4 KiB slotted pages with per-page CRC32 checksums, in-file overflow page chains for values larger than the inline leaf limit, and an in-file freelist for reusing freed pages. Every DDL and DML statement stages dirty pages in memory, appends them to `wal/sql.wal` with a single `fsync`, writes committed pages to the `.db` files, checkpoints/truncates the WAL, and unlinks dropped files after checkpoint. Uncommitted torn tails stop recovery cleanly; corrupt frames preceding a later valid commit fail closed.
+
+SQL parsing uses `sqlparser` with `PostgreSqlDialect`:
+
+```sql
+CREATE TABLE orders (id BIGINT NOT NULL, region TEXT NOT NULL, note TEXT, PRIMARY KEY (id, region)) PARTITION BY RANGE (id);
+CREATE TABLE orders_2026 PARTITION OF orders FOR VALUES FROM (0) TO (1000);
+CREATE TABLE orders_default PARTITION OF orders DEFAULT;
+INSERT INTO orders VALUES (42, 'us', 'first');
+EXPLAIN SELECT id, note FROM orders WHERE id = 42 AND region = 'us';
+SELECT id, note FROM orders WHERE id BETWEEN 0 AND 999 ORDER BY id DESC LIMIT 10;
+UPDATE orders SET id = 1500 WHERE id = 42;
+DELETE FROM orders WHERE id = 1500;
+DROP TABLE orders CASCADE;
+```
+
+Supported types are `INT`, `BIGINT`, `DOUBLE`, `BOOLEAN`, `TEXT`, `BLOB`/`BYTEA`, and `TIMESTAMP` (stored as UTC microseconds since epoch). Both unpartitioned tables (1 file) and single-column `NOT NULL` `RANGE` or `LIST` partitioned tables (plus optional `DEFAULT`) are supported. `PRIMARY KEY` is required and must include the partition key (`DOUBLE` is disallowed in primary and partition keys). Direct `SELECT` works on child partitions while writes go through the parent table; adding a new partition is rejected if `DEFAULT` already holds matching rows; `UPDATE` moving a row across partitions executes atomically via the shared WAL.
+
+Current limits: single-writer / concurrent-reader OS-locked access, native filesystem only (not yet ported to WASM), literal-only `UPDATE SET` assignments, no joins, subqueries, aggregates, secondary indexes, `ALTER TABLE`, or `VACUUM`. `src/main.rs` prints an error and returns exit code `0` on invalid flag combinations, matching existing CLI behavior.
+
 ## Benchmark
 
 Run the public storage-module and end-to-end benchmarks with:
@@ -146,6 +190,19 @@ cargo bench --bench storage -- --run
 See [benchmark workloads and measurement boundaries](benches/storage/README.md)
 for filtering, filesystem selection, checkpoint/recovery comparisons, and JSON
 results.
+
+## Property-based testing
+
+Integration tests include property-based suites built with `hegeltest`:
+
+- `tests/integration/properties.rs`: differential model checks for `KV2`, `ExperimentalEngine`, `FtsIndex`, and the CLI command parser.
+- `tests/integration/sql_properties.rs`: paged B-tree + overflow + freelist invariants, FPI WAL crash/corruption recovery, partitioned SQL differential model, and partition-pruning soundness with `EXPLAIN` (plus deterministic tests for the fail-closed flag, symmetric root isolation, `DEFAULT` conflict rejection, and `DROP TABLE ... CASCADE`).
+
+```bash
+cargo test --test integration properties
+cargo test --test integration sql_properties
+HEGEL_TEST_CASES=200 cargo test --test integration sql_properties
+```
 
 ## Tombstone reclamation
 

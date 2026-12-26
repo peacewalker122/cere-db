@@ -1,7 +1,7 @@
-use ceredb::repl::run_repl_async;
+use ceredb::repl::{run_repl_async, run_sql_repl};
 use ceredb::storage::experimental::{StorageKind, classify_storage_root};
 use ceredb::storage::kv2::RaftKV2;
-use ceredb::{Config, ExperimentalEngine, FtsIndex, KV2};
+use ceredb::{Config, ExperimentalEngine, FtsIndex, KV2, SqlDatabase};
 use clap::Parser;
 use log::info;
 
@@ -30,9 +30,30 @@ async fn main() {
     info!("SSTable block size: {} KB", config.block_size_kb);
     info!("Max Level-0 files: {}", config.max_level0_files);
 
+    if config.sql_mode && config.raft_mode {
+        eprintln!("Invalid configuration: --sql-mode cannot be combined with --raft-mode");
+        return;
+    }
+
+    if config.sql_mode {
+        let db = match SqlDatabase::open(&config.data_dir, config.to_sql_config()) {
+            Ok(db) => db,
+            Err(err) => {
+                eprintln!("Failed to initialize SqlDatabase: {err}");
+                return;
+            }
+        };
+        if let Err(err) = run_sql_repl(&db) {
+            eprintln!("SQL REPL error: {err}");
+        }
+        return;
+    }
+
     if config.raft_mode {
         info!("Raft mode: enabled");
-        let raft_config = config.to_raft_node_config().expect("raft config should be valid");
+        let raft_config = config
+            .to_raft_node_config()
+            .expect("raft config should be valid");
         info!("Raft node ID: {}", raft_config.node_id);
         info!("Raft peers: {:?}", raft_config.peers);
         info!("Raft HTTP bind: {}", raft_config.http_bind);

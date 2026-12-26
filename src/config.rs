@@ -1,6 +1,7 @@
 use clap::Parser;
 use log::LevelFilter;
 
+use crate::sql::SqlConfig;
 use crate::storage::config::StorageConfig;
 
 use crate::storage::raft::RaftNodeConfig;
@@ -58,6 +59,9 @@ pub struct Config {
     /// HTTP bind address for Raft inter-node RPCs
     #[arg(long, default_value = "127.0.0.1:21001")]
     pub raft_http_bind: String,
+
+    #[arg(long, default_value = "false")]
+    pub sql_mode: bool,
 }
 
 impl Config {
@@ -98,6 +102,12 @@ impl Config {
             .build()
             .map_err(|e| format!("invalid storage config: {e}"))?;
         Ok(config)
+    }
+
+    pub fn to_sql_config(&self) -> SqlConfig {
+        SqlConfig {
+            enabled: self.sql_mode,
+        }
     }
 
     /// Build a RaftNodeConfig from CLI flags.
@@ -158,6 +168,7 @@ mod tests {
             raft_node_id: 1,
             raft_peers: String::new(),
             raft_http_bind: "127.0.0.1:21001".to_string(),
+            sql_mode: false,
         }
     }
 
@@ -243,5 +254,12 @@ mod tests {
             ]
         );
         assert_eq!(raft_cfg.http_bind.port(), 21004);
+    }
+
+    #[test]
+    fn test_sql_config_defaults_disabled() {
+        let config = test_config();
+        assert!(!config.sql_mode);
+        assert!(!config.to_sql_config().enabled);
     }
 }

@@ -1,5 +1,6 @@
 pub mod block;
 pub mod bloom;
+pub mod btree;
 pub mod checksum;
 pub mod compactionmanager;
 pub mod config;
@@ -13,7 +14,7 @@ pub mod manifest_codec;
 pub mod raft;
 mod readmanager;
 pub mod record;
-mod recovermanager;
+pub mod recovermanager;
 pub mod sstable_codec;
 mod sstable_preflight;
 pub mod writemanager;

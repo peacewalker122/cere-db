@@ -4,6 +4,7 @@ pub mod config;
 pub mod error;
 pub mod fts;
 pub mod repl;
+pub mod sql;
 pub mod storage;
 pub mod testing;
 
@@ -14,6 +15,7 @@ pub use fts::{
     MAX_DOCUMENT_BATCH_INPUT_BYTES, MAX_DOCUMENT_BATCH_MUTATION_BYTES,
     MAX_DOCUMENT_BATCH_MUTATIONS, RankedSearchHit, SearchHit,
 };
+pub use sql::{ExplainPlan, QueryResult, SqlConfig, SqlDatabase, SqlType, SqlValue};
 pub use storage::config::StorageConfig;
 pub use storage::experimental::{CleanStats, ExperimentalEngine};
 pub use storage::kv2::KV2;
