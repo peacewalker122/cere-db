@@ -13,6 +13,7 @@ pub mod index;
 pub mod kv2;
 pub mod manifest_codec;
 pub mod raft;
+pub mod raft_wal;
 mod readmanager;
 pub mod record;
 pub mod recovermanager;
