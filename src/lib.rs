@@ -23,6 +23,11 @@ pub use server::{
     MultiClientServer, RaftSqlEntrypoint, ResponseStatus, ServerConfig, ServerMetricsSnapshot,
     SqlEntrypoint, TaskSpawner, TcpClient, TcpTransport, TokioSpawner,
 };
+pub use sim::{
+    CrashFault, SimCluster, SimClusterConfig, SimConfig, SimCore, SimFaultConfig, SimForwardHandler,
+    SimInstant, SimNetwork, SimNetworkClient, SimNetworkMetrics, SimNodeNetworkFactory,
+    SimRaftTypeConfig, SimRuntime, SimWorld, parse_sim_node_addr, sim_node_addr,
+};
 pub use sql::{
     BinaryAppendBatch, BinaryBatchConfig, BinaryIndexFetch, BinaryRow, BinaryRpcConfig,
     CommitDelayConfig, DecodedFrame, ExplainPlan, FLAG_ERR, FLAG_OK, FaultInjectingRaftTransport,
