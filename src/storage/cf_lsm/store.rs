@@ -196,6 +196,7 @@ pub struct CfLsmStore {
     active_wal_offset: u64,
     active_wal: Option<ActiveWalFile>,
     bg_control: Option<Arc<(Mutex<WorkerControl>, Condvar)>>,
+    bg_ctx: Option<Arc<BackgroundContext>>,
     bg_metrics: Arc<BackgroundMetricsAtomic>,
     bg_worker: Option<JoinHandle<()>>,
     _lock_file: File,
@@ -863,7 +864,36 @@ fn process_frozen_checkpoint(
     Ok(())
 }
 
-fn run_background_worker(ctx: BackgroundContext) {
+fn step_background_ctx_once(ctx: &BackgroundContext) -> Result<bool, DBError> {
+    if ctx.config.external_wal.enabled {
+        let checkpoint = {
+            let guard = ctx
+                .state
+                .read()
+                .map_err(|_| DBError::MutexPoisoned("CF-LSM state lock poisoned".to_string()))?;
+            guard.pending_checkpoints.front().cloned()
+        };
+        if let Some(cp) = checkpoint {
+            process_frozen_checkpoint(ctx, &cp)?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    let frozen = {
+        let guard = ctx
+            .state
+            .read()
+            .map_err(|_| DBError::MutexPoisoned("CF-LSM state lock poisoned".to_string()))?;
+        oldest_frozen_locked(&guard)
+    };
+    if let Some(frozen) = frozen {
+        process_frozen_memtable(ctx, &frozen)?;
+        return Ok(true);
+    }
+    try_reclaim_wal(ctx)
+}
+
+fn run_background_worker(ctx: Arc<BackgroundContext>) {
     loop {
         let seen_epoch = {
             let (lock, cvar) = &*ctx.control;
@@ -886,33 +916,7 @@ fn run_background_worker(ctx: BackgroundContext) {
             ctrl.work_epoch
         };
 
-        let result = (|| -> Result<bool, DBError> {
-            if ctx.config.external_wal.enabled {
-                let checkpoint = {
-                    let guard = ctx.state.read().map_err(|_| {
-                        DBError::MutexPoisoned("CF-LSM state lock poisoned".to_string())
-                    })?;
-                    guard.pending_checkpoints.front().cloned()
-                };
-                if let Some(cp) = checkpoint {
-                    process_frozen_checkpoint(&ctx, &cp)?;
-                    return Ok(true);
-                }
-                return Ok(false);
-            }
-            let frozen = {
-                let guard = ctx
-                    .state
-                    .read()
-                    .map_err(|_| DBError::MutexPoisoned("CF-LSM state lock poisoned".to_string()))?;
-                oldest_frozen_locked(&guard)
-            };
-            if let Some(frozen) = frozen {
-                process_frozen_memtable(&ctx, &frozen)?;
-                return Ok(true);
-            }
-            try_reclaim_wal(&ctx)
-        })();
+        let result = step_background_ctx_once(&ctx);
 
         match result {
             Ok(did_work) => {
@@ -1165,12 +1169,14 @@ impl CfLsmStore {
         let manifest_io_lock = Arc::new(Mutex::new(()));
         let bg_metrics = Arc::new(BackgroundMetricsAtomic::default());
 
-        let (bg_control, bg_worker) = if (config.background_maintenance.enabled
-            && !config.external_wal.enabled)
-            || (config.external_wal.enabled && config.async_checkpoint.enabled)
-        {
+        let bg_enabled = (config.background_maintenance.enabled && !config.external_wal.enabled)
+            || (config.external_wal.enabled && config.async_checkpoint.enabled);
+        let is_manual = (config.external_wal.enabled && config.async_checkpoint.manual_step)
+            || (!config.external_wal.enabled && config.background_maintenance.manual_step);
+
+        let (bg_control, bg_ctx, bg_worker) = if bg_enabled {
             let control = Arc::new((Mutex::new(WorkerControl::default()), Condvar::new()));
-            let ctx = BackgroundContext {
+            let ctx = Arc::new(BackgroundContext {
                 root: root.clone(),
                 wal_dir: wal_dir.clone(),
                 config: config.clone(),
@@ -1179,14 +1185,19 @@ impl CfLsmStore {
                 manifest_io_lock: Arc::clone(&manifest_io_lock),
                 control: Arc::clone(&control),
                 metrics: Arc::clone(&bg_metrics),
-            };
-            let handle = thread::Builder::new()
-                .name("cf-lsm-bg".to_string())
-                .spawn(move || run_background_worker(ctx))
-                .map_err(DBError::IO)?;
-            (Some(control), Some(handle))
+            });
+            if is_manual {
+                (Some(control), Some(ctx), None)
+            } else {
+                let worker_ctx = Arc::clone(&ctx);
+                let handle = thread::Builder::new()
+                    .name("cf-lsm-bg".to_string())
+                    .spawn(move || run_background_worker(worker_ctx))
+                    .map_err(DBError::IO)?;
+                (Some(control), Some(ctx), Some(handle))
+            }
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let store = Self {
@@ -1200,6 +1211,7 @@ impl CfLsmStore {
             active_wal_offset,
             active_wal: None,
             bg_control,
+            bg_ctx,
             bg_metrics,
             bg_worker,
             _lock_file: lock_file,
@@ -1232,10 +1244,56 @@ impl CfLsmStore {
         }
     }
 
+    pub fn step_background_once(&self) -> Result<bool, DBError> {
+        let Some(ctx) = &self.bg_ctx else {
+            return Ok(false);
+        };
+        self.check_background_error()?;
+        if self.bg_worker.is_some() {
+            return Ok(false);
+        }
+        match step_background_ctx_once(ctx) {
+            Ok(true) => {
+                let (lock, cvar) = &*ctx.control;
+                let mut ctrl = lock.lock().map_err(|_| {
+                    DBError::MutexPoisoned("CF-LSM worker control poisoned".to_string())
+                })?;
+                ctrl.progress_seq = ctrl.progress_seq.saturating_add(1);
+                cvar.notify_all();
+                Ok(true)
+            }
+            Ok(false) => {
+                let (lock, cvar) = &*ctx.control;
+                let mut ctrl = lock.lock().map_err(|_| {
+                    DBError::MutexPoisoned("CF-LSM worker control poisoned".to_string())
+                })?;
+                ctrl.processed_epoch = ctrl.work_epoch;
+                ctrl.busy = false;
+                cvar.notify_all();
+                Ok(false)
+            }
+            Err(err) => {
+                let (lock, cvar) = &*ctx.control;
+                if let Ok(mut ctrl) = lock.lock() {
+                    ctrl.last_error = Some(clone_db_error(&err));
+                    ctrl.busy = false;
+                    ctrl.processed_epoch = ctrl.work_epoch;
+                    ctrl.progress_seq = ctrl.progress_seq.saturating_add(1);
+                    cvar.notify_all();
+                }
+                Err(err)
+            }
+        }
+    }
+
     pub fn wait_for_background_maintenance(&self) -> Result<(), DBError> {
         let Some(control) = &self.bg_control else {
             return Ok(());
         };
+        if self.bg_worker.is_none() {
+            while self.step_background_once()? {}
+            return Ok(());
+        }
         let (lock, cvar) = &**control;
         let mut ctrl = lock
             .lock()
@@ -1284,6 +1342,23 @@ impl CfLsmStore {
         let Some(control) = &self.bg_control else {
             return Ok(());
         };
+        if self.bg_worker.is_none() {
+            loop {
+                self.check_background_error()?;
+                let pressured = {
+                    let guard = self.read_state()?;
+                    is_pressured(&guard)
+                };
+                if !pressured {
+                    return Ok(());
+                }
+                if !self.step_background_once()? {
+                    return Err(DBError::StorageError(
+                        "background manual step made no progress while pressured".to_string(),
+                    ));
+                }
+            }
+        }
         loop {
             let observed = {
                 let ctrl = control.0.lock().map_err(|_| {
@@ -3487,5 +3562,63 @@ mod tests {
             Err(DBError::Corrupted(_))
         ));
         assert!(fault_cache.forced_misses() > 0);
+    }
+
+    #[test]
+    fn manual_step_async_checkpoint_and_compaction_without_bg_thread() {
+        use crate::storage::cf_lsm::{AsyncCheckpointConfig, ExternalWalConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = CfLsmConfig {
+            memtable_size_threshold: 64,
+            max_level0_files: 2,
+            target_sstable_bytes: 128,
+            level_base_bytes: 256,
+            level_size_multiplier: 2,
+            external_wal: ExternalWalConfig::enabled(),
+            async_checkpoint: AsyncCheckpointConfig::enabled()
+                .with_max_pending_checkpoints(2)
+                .with_manual_step(true),
+            ..tight_config()
+        };
+        let mut store = CfLsmStore::open(dir.path(), cfg.clone()).unwrap();
+        assert!(store.bg_worker.is_none());
+        assert!(store.background_maintenance_metrics().worker_active);
+
+        let mut create = store.begin_txn();
+        create.create_cf(1);
+        store.commit(create).unwrap();
+
+        for i in 0..5u8 {
+            let mut txn = store.begin_txn();
+            txn.put(1, vec![b'k', i], vec![i + 1; 80]);
+            store.commit(txn).unwrap();
+            let pending = store
+                .schedule_async_checkpoint_all_cfs(Some((b"applied", &[i])))
+                .unwrap();
+            assert!(pending >= 1);
+            assert!(store.step_background_once().unwrap());
+        }
+
+        assert!(!store.step_background_once().unwrap());
+        store.wait_for_background_maintenance().unwrap();
+        let metrics = store.background_maintenance_metrics();
+        assert!(metrics.worker_active);
+        assert!(metrics.flushes >= 5);
+        assert!(metrics.compactions >= 1);
+        drop(store);
+
+        let reopened = CfLsmStore::open(dir.path(), cfg).unwrap();
+        for i in 0..5u8 {
+            assert_eq!(
+                reopened.get(None, 1, &[b'k', i]).unwrap(),
+                Some(vec![i + 1; 80])
+            );
+        }
+        assert_eq!(
+            reopened.get(None, CATALOG_CF_ID, b"applied").unwrap(),
+            Some(vec![4])
+        );
+        let _ = reopened.verify_all().unwrap();
     }
 }
