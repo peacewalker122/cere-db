@@ -351,13 +351,7 @@ impl WALManager {
             checkpoint.map(|checkpoint| checkpoint.replay_start_segment),
         )
         .await?;
-        let mut analysis = Analysis::default();
-        if let Some(checkpoint) = checkpoint {
-            analysis.latest_lsn = checkpoint
-                .next_physical_lsn
-                .checked_sub(1)
-                .ok_or_else(|| DBError::Corrupted("invalid checkpoint physical LSN".into()))?;
-        }
+        let mut analysis = init_analysis(checkpoint, false)?;
         let mut latest_version = WAL_VERSION;
         for (index, (_, path)) in paths.iter().enumerate() {
             let tail_handling = if index + 1 == paths.len() {
@@ -426,15 +420,7 @@ impl WALManager {
     pub async fn write_transaction(&self, commands: Vec<LogCommand>) -> Result<(), DBError> {
         self.raw_writes
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.write_transaction_inner(commands).await
-    }
-
-    pub(crate) async fn write_engine_transaction(
-        &self,
-        commands: Vec<LogCommand>,
-        owner: Option<&Arc<CheckpointOwner>>,
-    ) -> Result<(), DBError> {
-        self.append_engine_transactions(vec![commands], owner, ReceiptCollection::Skip)
+        self.append_transactions(vec![commands], ReceiptCollection::Skip)
             .await
             .map(|_| ())
     }
@@ -484,16 +470,6 @@ impl WALManager {
     pub(crate) fn planned_update_count(&self) -> u64 {
         self.planned_update_count
             .load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    async fn write_transaction_inner(&self, commands: Vec<LogCommand>) -> Result<(), DBError> {
-        self.write_transactions_inner(vec![commands]).await
-    }
-
-    async fn write_transactions_inner(&self, groups: Vec<Vec<LogCommand>>) -> Result<(), DBError> {
-        self.append_transactions(groups, ReceiptCollection::Skip)
-            .await
-            .map(|_| ())
     }
 
     async fn append_transactions(
@@ -726,16 +702,7 @@ impl WALManager {
     async fn analyze_committed(&self, track_refs: bool) -> Result<Analysis, DBError> {
         let state = self.state.lock().await;
         ensure_healthy(&state)?;
-        let mut analysis = Analysis {
-            track_refs,
-            ..Analysis::default()
-        };
-        if let Some(checkpoint) = state.checkpoint {
-            analysis.latest_lsn = checkpoint
-                .next_physical_lsn
-                .checked_sub(1)
-                .ok_or_else(|| DBError::Corrupted("invalid checkpoint physical LSN".into()))?;
-        }
+        let mut analysis = init_analysis(state.checkpoint, track_refs)?;
         for (_, path) in segment_paths(
             &self.wal_dir,
             state
@@ -779,11 +746,7 @@ impl WALManager {
                 "Legacy WAL segments do not support value references".into(),
             ));
         }
-        if header.last_checkpoint != 0 || header.last_checkpoint_offset != 0 {
-            return Err(DBError::Corrupted(
-                "Unsupported WAL checkpoint metadata".into(),
-            ));
-        }
+        validate_header_metadata(&header)?;
         let commit_header_end = reference
             .commit_offset
             .checked_add(FRAME_HEADER_SIZE as u64)
@@ -795,21 +758,14 @@ impl WALManager {
         }
         let commit_header =
             read_exact_at(&mut file, reference.commit_offset, FRAME_HEADER_SIZE).await?;
-        let (commit_lsn, commit_body_length) = decode_frame_header(&commit_header)?;
+        let (commit_lsn, commit_body_length) = decode_checked_frame_header(&commit_header)?;
         if commit_lsn != reference.commit_lsn {
             return Err(DBError::Corrupted(
                 "WAL value reference commit LSN mismatch".into(),
             ));
         }
-        let commit_body_length = usize::try_from(commit_body_length)
-            .map_err(|_| DBError::Corrupted("WAL commit length overflow".into()))?;
-        if !(17..=MAX_FRAME_SIZE).contains(&commit_body_length) {
-            return Err(DBError::Corrupted("Invalid WAL commit frame size".into()));
-        }
-        let commit_end = reference
-            .commit_offset
-            .checked_add(FRAME_HEADER_SIZE as u64)
-            .and_then(|end| end.checked_add(commit_body_length as u64))
+        let commit_end = commit_header_end
+            .checked_add(commit_body_length as u64)
             .ok_or_else(|| DBError::Corrupted("WAL value reference commit overflow".into()))?;
         if commit_end > file_length {
             return Err(DBError::Corrupted(
@@ -818,14 +774,7 @@ impl WALManager {
         }
         let frame_header =
             read_exact_at(&mut file, reference.frame_offset, FRAME_HEADER_SIZE).await?;
-        let (frame_lsn, frame_body_length) = decode_frame_header(&frame_header)?;
-        let frame_body_length = usize::try_from(frame_body_length)
-            .map_err(|_| DBError::Corrupted("WAL frame length overflow".into()))?;
-        if !(17..=MAX_FRAME_SIZE).contains(&frame_body_length) {
-            return Err(DBError::Corrupted(
-                "Invalid WAL value reference frame size".into(),
-            ));
-        }
+        let (frame_lsn, frame_body_length) = decode_checked_frame_header(&frame_header)?;
         let frame_length = FRAME_HEADER_SIZE
             .checked_add(frame_body_length)
             .ok_or_else(|| DBError::Corrupted("WAL frame length overflow".into()))?;
@@ -850,100 +799,7 @@ impl WALManager {
             .map_err(|_| DBError::Corrupted("WAL transaction length overflow".into()))?;
         let transaction =
             read_exact_at(&mut file, reference.transaction_start_offset, span).await?;
-        let mut cursor = 0usize;
-        let mut previous_lsn = 0u64;
-        let mut first_lsn = None;
-        let mut selected = None;
-        while cursor < transaction.len() {
-            if transaction.len() - cursor < FRAME_HEADER_SIZE {
-                return Err(DBError::Corrupted(
-                    "Incomplete WAL transaction frame".into(),
-                ));
-            }
-            let body_start = cursor + FRAME_HEADER_SIZE;
-            let frame_header = &transaction[cursor..body_start];
-            let (frame_lsn, frame_body_length) = decode_frame_header(frame_header)?;
-            let frame_body_length = usize::try_from(frame_body_length)
-                .map_err(|_| DBError::Corrupted("WAL frame length overflow".into()))?;
-            if !(17..=MAX_FRAME_SIZE).contains(&frame_body_length) {
-                return Err(DBError::Corrupted("Invalid WAL frame size".into()));
-            }
-            let frame_length = FRAME_HEADER_SIZE
-                .checked_add(frame_body_length)
-                .ok_or_else(|| DBError::Corrupted("WAL frame length overflow".into()))?;
-            let frame_end = cursor
-                .checked_add(frame_length)
-                .ok_or_else(|| DBError::Corrupted("WAL frame length overflow".into()))?;
-            if frame_end > transaction.len() {
-                return Err(DBError::Corrupted(
-                    "Incomplete WAL transaction frame".into(),
-                ));
-            }
-            verify_frame_body(frame_header, &transaction[body_start..frame_end])?;
-            let frame = decode_frame(frame_lsn, &transaction[body_start..frame_end])?;
-            if frame.transaction_id != reference.transaction_id {
-                return Err(DBError::Corrupted(
-                    "WAL transaction identity mismatch".into(),
-                ));
-            }
-            if first_lsn.is_some() {
-                let expected_lsn = previous_lsn
-                    .checked_add(1)
-                    .ok_or_else(|| DBError::Corrupted("WAL transaction LSN overflow".into()))?;
-                if frame.lsn != expected_lsn || frame.previous_lsn != previous_lsn {
-                    return Err(DBError::Corrupted("Invalid WAL transaction chain".into()));
-                }
-            } else if frame.lsn != reference.transaction_id || frame.previous_lsn != 0 {
-                return Err(DBError::Corrupted("Invalid WAL transaction start".into()));
-            }
-            first_lsn.get_or_insert(frame.lsn);
-            let frame_offset = reference
-                .transaction_start_offset
-                .checked_add(cursor as u64)
-                .ok_or_else(|| DBError::Corrupted("WAL offset overflow".into()))?;
-            let is_update = matches!(&frame.record, TransactionRecord::Update(_));
-            if is_update {
-                if frame_end == transaction.len() {
-                    return Err(DBError::Corrupted("WAL transaction has no commit".into()));
-                }
-                if frame_offset == reference.frame_offset {
-                    if selected.is_some() {
-                        return Err(DBError::Corrupted(
-                            "WAL value reference frame is duplicated".into(),
-                        ));
-                    }
-                    if frame.lsn != reference.physical_lsn
-                        || u32::try_from(frame_length).ok() != Some(reference.frame_length)
-                    {
-                        return Err(DBError::Corrupted(
-                            "WAL value reference frame mismatch".into(),
-                        ));
-                    }
-                    if let TransactionRecord::Update(command) = frame.record {
-                        selected = Some(command);
-                    }
-                }
-            } else if frame_offset != reference.commit_offset
-                || frame.lsn != reference.commit_lsn
-                || frame_end != transaction.len()
-            {
-                return Err(DBError::Corrupted(
-                    "WAL value reference commit mismatch".into(),
-                ));
-            }
-            previous_lsn = frame.lsn;
-            cursor = frame_end;
-        }
-        if cursor != transaction.len() || first_lsn != Some(reference.transaction_id) {
-            return Err(DBError::Corrupted(
-                "WAL transaction does not end at its commit".into(),
-            ));
-        }
-        let Some(command) = selected else {
-            return Err(DBError::Corrupted(
-                "WAL value reference frame is missing".into(),
-            ));
-        };
+        let command = verify_transaction_slice(&transaction, reference)?;
         if command.record_type != RecordType::Put || reference.record_type != RecordType::Put {
             return Err(DBError::Corrupted(
                 "WAL value reference is not a put".into(),
@@ -1047,12 +903,7 @@ impl WALManager {
         let mut entries = tokio::fs::read_dir(&self.wal_dir).await?;
         let mut covered = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
-            let Some(id) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.strip_suffix(".log"))
-                .and_then(|id| id.parse::<u64>().ok())
-            else {
+            let Some(id) = parse_log_segment_id(&entry.file_name()) else {
                 continue;
             };
             if id < checkpoint.replay_start_segment {
@@ -1120,6 +971,125 @@ impl WALManager {
     }
 }
 
+fn init_analysis(checkpoint: Option<RecoveryCheckpoint>, track_refs: bool) -> Result<Analysis, DBError> {
+    let mut analysis = Analysis {
+        track_refs,
+        ..Analysis::default()
+    };
+    if let Some(checkpoint) = checkpoint {
+        analysis.latest_lsn = checkpoint
+            .next_physical_lsn
+            .checked_sub(1)
+            .ok_or_else(|| DBError::Corrupted("invalid checkpoint physical LSN".into()))?;
+    }
+    Ok(analysis)
+}
+
+fn validate_header_metadata(header: &WALHeader) -> Result<(), DBError> {
+    if header.last_checkpoint != 0 || header.last_checkpoint_offset != 0 {
+        return Err(DBError::Corrupted(
+            "Unsupported WAL checkpoint metadata".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_log_segment_id(name: &std::ffi::OsStr) -> Option<u64> {
+    name.to_str()
+        .and_then(|name| name.strip_suffix(".log"))
+        .and_then(|id| id.parse::<u64>().ok())
+}
+
+fn verify_transaction_slice(
+    transaction: &[u8],
+    reference: &WalValueRef,
+) -> Result<LogCommand, DBError> {
+    let mut cursor = 0usize;
+    let mut previous_lsn = 0u64;
+    let mut first_lsn = None;
+    let mut selected = None;
+    while cursor < transaction.len() {
+        if transaction.len() - cursor < FRAME_HEADER_SIZE {
+            return Err(DBError::Corrupted(
+                "Incomplete WAL transaction frame".into(),
+            ));
+        }
+        let body_start = cursor + FRAME_HEADER_SIZE;
+        let frame_header = &transaction[cursor..body_start];
+        let (frame_lsn, frame_body_length) = decode_checked_frame_header(frame_header)?;
+        let frame_length = FRAME_HEADER_SIZE
+            .checked_add(frame_body_length)
+            .ok_or_else(|| DBError::Corrupted("WAL frame length overflow".into()))?;
+        let frame_end = cursor
+            .checked_add(frame_length)
+            .ok_or_else(|| DBError::Corrupted("WAL frame length overflow".into()))?;
+        if frame_end > transaction.len() {
+            return Err(DBError::Corrupted(
+                "Incomplete WAL transaction frame".into(),
+            ));
+        }
+        verify_frame_body(frame_header, &transaction[body_start..frame_end])?;
+        let frame = decode_frame(frame_lsn, &transaction[body_start..frame_end])?;
+        if frame.transaction_id != reference.transaction_id {
+            return Err(DBError::Corrupted(
+                "WAL transaction identity mismatch".into(),
+            ));
+        }
+        if first_lsn.is_some() {
+            let expected_lsn = previous_lsn
+                .checked_add(1)
+                .ok_or_else(|| DBError::Corrupted("WAL transaction LSN overflow".into()))?;
+            if frame.lsn != expected_lsn || frame.previous_lsn != previous_lsn {
+                return Err(DBError::Corrupted("Invalid WAL transaction chain".into()));
+            }
+        } else if frame.lsn != reference.transaction_id || frame.previous_lsn != 0 {
+            return Err(DBError::Corrupted("Invalid WAL transaction start".into()));
+        }
+        first_lsn.get_or_insert(frame.lsn);
+        let frame_offset = reference
+            .transaction_start_offset
+            .checked_add(cursor as u64)
+            .ok_or_else(|| DBError::Corrupted("WAL offset overflow".into()))?;
+        if matches!(&frame.record, TransactionRecord::Update(_)) {
+            if frame_end == transaction.len() {
+                return Err(DBError::Corrupted("WAL transaction has no commit".into()));
+            }
+            if frame_offset == reference.frame_offset {
+                if selected.is_some() {
+                    return Err(DBError::Corrupted(
+                        "WAL value reference frame is duplicated".into(),
+                    ));
+                }
+                if frame.lsn != reference.physical_lsn
+                    || u32::try_from(frame_length).ok() != Some(reference.frame_length)
+                {
+                    return Err(DBError::Corrupted(
+                        "WAL value reference frame mismatch".into(),
+                    ));
+                }
+                if let TransactionRecord::Update(command) = frame.record {
+                    selected = Some(command);
+                }
+            }
+        } else if frame_offset != reference.commit_offset
+            || frame.lsn != reference.commit_lsn
+            || frame_end != transaction.len()
+        {
+            return Err(DBError::Corrupted(
+                "WAL value reference commit mismatch".into(),
+            ));
+        }
+        previous_lsn = frame.lsn;
+        cursor = frame_end;
+    }
+    if cursor != transaction.len() || first_lsn != Some(reference.transaction_id) {
+        return Err(DBError::Corrupted(
+            "WAL transaction does not end at its commit".into(),
+        ));
+    }
+    selected.ok_or_else(|| DBError::Corrupted("WAL value reference frame is missing".into()))
+}
+
 fn ensure_healthy(state: &WriterState) -> Result<(), DBError> {
     if state.poisoned {
         return Err(DBError::StorageError(
@@ -1147,12 +1117,7 @@ async fn segment_paths(
     let mut entries = tokio::fs::read_dir(directory).await?;
     let mut paths = Vec::new();
     while let Some(entry) = entries.next_entry().await? {
-        if let Some(id) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.strip_suffix(".log"))
-            .and_then(|id| id.parse::<u64>().ok())
-        {
+        if let Some(id) = parse_log_segment_id(&entry.file_name()) {
             if floor.is_some_and(|floor| id < floor) {
                 continue;
             }
@@ -1405,6 +1370,16 @@ fn decode_frame_header(bytes: &[u8]) -> Result<(u64, u32), DBError> {
     Ok((be_u64(bytes, 0)?, be_u32(bytes, 8)?))
 }
 
+fn decode_checked_frame_header(bytes: &[u8]) -> Result<(u64, usize), DBError> {
+    let (lsn, body_length) = decode_frame_header(bytes)?;
+    let body_length = usize::try_from(body_length)
+        .map_err(|_| DBError::Corrupted("WAL frame length overflow".into()))?;
+    if !(17..=MAX_FRAME_SIZE).contains(&body_length) {
+        return Err(DBError::Corrupted("Invalid WAL frame size".into()));
+    }
+    Ok((lsn, body_length))
+}
+
 fn verify_frame_body(header: &[u8], body: &[u8]) -> Result<u32, DBError> {
     let checksum = be_u32(header, 12)?;
     let mut hasher = crc32fast::Hasher::new();
@@ -1513,11 +1488,7 @@ async fn scan_segment_with_tail_handling(
             "Legacy WAL after transactional segment".into(),
         ));
     }
-    if header.last_checkpoint != 0 || header.last_checkpoint_offset != 0 {
-        return Err(DBError::Corrupted(
-            "Unsupported WAL checkpoint metadata".into(),
-        ));
-    }
+    validate_header_metadata(&header)?;
     let segment_id = analysis
         .track_refs
         .then(|| segment_id_from_path(path))
@@ -1541,12 +1512,7 @@ async fn scan_segment_with_tail_handling(
                 break;
             }
             let frame_header = &bytes[offset..offset + FRAME_HEADER_SIZE];
-            let (lsn, length) = decode_frame_header(frame_header)?;
-            let length = usize::try_from(length)
-                .map_err(|_| DBError::Corrupted("WAL frame length overflow".into()))?;
-            if !(17..=MAX_FRAME_SIZE).contains(&length) {
-                return Err(DBError::Corrupted("Invalid WAL frame size".into()));
-            }
+            let (lsn, length) = decode_checked_frame_header(frame_header)?;
             if bytes.len() - offset - FRAME_HEADER_SIZE < length {
                 break;
             }
@@ -1626,58 +1592,34 @@ pub struct WALHeader {
 }
 
 impl WALHeader {
-    /// Encode header to bytes
     pub fn encode(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(WAL_HEADER_SIZE as usize);
         buf.extend_from_slice(&self.magic);
         buf.extend_from_slice(&self.version.to_be_bytes());
         buf.extend_from_slice(&self.last_checkpoint.to_be_bytes());
         buf.extend_from_slice(&self.last_checkpoint_offset.to_be_bytes());
-
-        let mut hash = crc32fast::Hasher::new();
-        hash.update(&buf);
-
-        buf.extend_from_slice(&hash.finalize().to_be_bytes());
-
+        buf.extend_from_slice(&crc32fast::hash(&buf).to_be_bytes());
         buf
     }
 
-    /// Decode header from bytes
     pub fn decode(buf: &[u8]) -> Result<Self, DBError> {
         if buf.len() < WAL_HEADER_SIZE as usize {
             return Err(DBError::Corrupted(
                 "Buffer too short for WAL header".to_string(),
             ));
         }
-
-        let mut magic = [0u8; 8];
-        magic.copy_from_slice(&buf[0..8]);
-
+        let magic: [u8; 8] = buf[0..8].try_into()?;
         if &magic != WAL_MAGIC {
             return Err(DBError::Corrupted("Invalid WAL magic number".to_string()));
         }
-
-        let mut b = [0u8; 8];
-        b.copy_from_slice(&buf[8..16]);
-        let version = u64::from_be_bytes(b);
+        let version = be_u64(buf, 8)?;
         if version != LEGACY_WAL_VERSION && version != WAL_VERSION {
             return Err(DBError::Corrupted("Unsupported WAL version".into()));
         }
-
-        b.copy_from_slice(&buf[16..24]);
-        let last_checkpoint = u64::from_be_bytes(b);
-
-        b.copy_from_slice(&buf[24..32]);
-        let last_checkpoint_offset = u64::from_be_bytes(b);
-
-        let mut checksum_data = [0u8; 4];
-        checksum_data.copy_from_slice(&buf[32..36]);
-        let checksum = u32::from_be_bytes(checksum_data);
-
-        let mut hash = crc32fast::Hasher::new();
-        hash.update(&buf[0..32]);
-
-        if checksum != hash.finalize() {
+        let last_checkpoint = be_u64(buf, 16)?;
+        let last_checkpoint_offset = be_u64(buf, 24)?;
+        let checksum = be_u32(buf, 32)?;
+        if checksum != crc32fast::hash(&buf[0..32]) {
             return Err(DBError::Corrupted(
                 "WAL header checksum mismatch".to_string(),
             ));
@@ -1743,38 +1685,32 @@ mod test {
 
     use super::*;
 
-    #[tokio::test]
-    async fn initialize_new_file_segment() {
-        let wal_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()); // make sure to use a unique temp directory for each test run
-        std::fs::create_dir_all(&wal_dir).unwrap();
-
-        let wal_manager = super::WALManager::new(wal_dir.clone(), 1024 * 1024)
+    async fn temp_wal() -> (tempfile::TempDir, WALManager) {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WALManager::new(dir.path().to_path_buf(), 1024 * 1024)
             .await
             .unwrap();
+        (dir, wal)
+    }
 
-        assert_eq!(wal_manager.state.lock().await.segment_id, 0);
-        assert_eq!(
-            wal_manager
-                .state
-                .lock()
-                .await
-                .file
-                .metadata()
-                .await
-                .unwrap()
-                .len(),
-            WAL_HEADER_SIZE as u64
-        );
+    async fn read_segment0(dir: &Path) -> Vec<WALRecord> {
+        WALManager::read_committed_file(segment_path(dir, 0))
+            .await
+            .unwrap()
+    }
 
-        // Clean up
-        std::fs::remove_dir_all(wal_dir).unwrap();
+    #[tokio::test]
+    async fn initialize_new_file_segment() {
+        let (_dir, wal_manager) = temp_wal().await;
+        let state = wal_manager.state.lock().await;
+        assert_eq!(state.segment_id, 0);
+        assert_eq!(state.file.metadata().await.unwrap().len(), WAL_HEADER_SIZE);
     }
 
     #[tokio::test]
     async fn checkpoint_replay_ignores_retained_prefix_and_preserves_physical_lsn() {
-        let directory = tempfile::tempdir().unwrap();
+        let (directory, wal) = temp_wal().await;
         let wal_dir = directory.path().to_path_buf();
-        let wal = WALManager::new(wal_dir.clone(), 1024 * 1024).await.unwrap();
         wal.write_log(&b"old".to_vec(), &b"prefix".to_vec(), 1, RecordType::Put)
             .await
             .unwrap();
@@ -1790,7 +1726,7 @@ mod test {
             next_physical_lsn,
             committed_sequence: 1,
         };
-        let wal = WALManager::new_with_checkpoint(wal_dir.clone(), 1024 * 1024, Some(checkpoint))
+        let wal = WALManager::new_with_checkpoint(wal_dir, 1024 * 1024, Some(checkpoint))
             .await
             .unwrap();
         assert!(wal.recover_records().await.unwrap().is_empty());
@@ -1808,9 +1744,8 @@ mod test {
 
     #[tokio::test]
     async fn checkpoint_replay_rejects_missing_segment_after_floor() {
-        let directory = tempfile::tempdir().unwrap();
+        let (directory, wal) = temp_wal().await;
         let wal_dir = directory.path().to_path_buf();
-        let wal = WALManager::new(wal_dir.clone(), 1024 * 1024).await.unwrap();
         wal.write_log(&b"base".to_vec(), &b"value".to_vec(), 1, RecordType::Put)
             .await
             .unwrap();
@@ -1821,14 +1756,12 @@ mod test {
             next_physical_lsn,
             committed_sequence: 1,
         };
-        wal.write_log(&b"one".to_vec(), &b"value".to_vec(), 2, RecordType::Put)
-            .await
-            .unwrap();
-        wal.rotate_wal_file().await.unwrap();
-        wal.write_log(&b"two".to_vec(), &b"value".to_vec(), 3, RecordType::Put)
-            .await
-            .unwrap();
-        wal.rotate_wal_file().await.unwrap();
+        for (key, lsn) in [(b"one".as_slice(), 2), (b"two".as_slice(), 3)] {
+            wal.write_log(&key.to_vec(), &b"value".to_vec(), lsn, RecordType::Put)
+                .await
+                .unwrap();
+            wal.rotate_wal_file().await.unwrap();
+        }
         drop(wal);
         tokio::fs::remove_file(segment_path(&wal_dir, replay_start_segment + 1))
             .await
@@ -1842,377 +1775,162 @@ mod test {
 
     #[tokio::test]
     async fn write_log_creates_new_segment() {
-        let wal_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&wal_dir).unwrap();
-
-        println!("Testing WALManager write_log with wal_dir: {:?}", wal_dir);
-
-        let wal_manager = super::WALManager::new(wal_dir.clone(), 1024 * 1024)
-            .await
-            .unwrap();
-
-        // Write a log entry (no rotation triggered with large segment size)
+        let (dir, wal_manager) = temp_wal().await;
         let key = b"key".to_vec();
         let value = vec![0u8; 2048];
-        let record_type = RecordType::Put;
-
         let lsn = wal_manager
-            .write_log(&key, &value, 1, record_type)
+            .write_log(&key, &value, 1, RecordType::Put)
             .await
             .unwrap();
         assert_eq!(lsn, 1);
-
-        // Segment ID should remain at 0 (no rotation with 1MB segment size)
         assert_eq!(wal_manager.state.lock().await.segment_id, 0);
 
-        // check the attached file, is it contains the log entry we just wrote?
-        let wal_file_path = wal_dir.join(format!(
-            "{:020}.log",
-            wal_manager.state.lock().await.segment_id
-        ));
-        let mut wal_file = File::open(&wal_file_path).await.unwrap();
-
-        // read from the header_last_offset to the end of the file
+        let wal_file_path = segment_path(dir.path(), 0);
         let mut buf = Vec::new();
-        wal_file.read_to_end(&mut buf).await.unwrap();
-
-        // parse the header first...
-        let header = WALHeader::decode(&buf[0..WAL_HEADER_SIZE as usize].to_vec()).unwrap();
+        File::open(&wal_file_path)
+            .await
+            .unwrap()
+            .read_to_end(&mut buf)
+            .await
+            .unwrap();
+        let header = WALHeader::decode(&buf[..WAL_HEADER_SIZE as usize]).unwrap();
         assert_eq!(header.magic, *WAL_MAGIC);
         assert_eq!(header.version, WAL_VERSION);
         assert_eq!(header.last_checkpoint, 0);
         assert_eq!(header.last_checkpoint_offset, 0);
 
-        // verify the log entry content
-        let log_entry = WALManager::read_committed_file(wal_file_path)
-            .await
-            .unwrap();
-        assert_eq!(log_entry.len(), 1);
-        assert_eq!(log_entry[0].record_type, record_type as u8);
-        assert_eq!(log_entry[0].key, key);
-        assert_eq!(log_entry[0].value, value);
-
-        // Clean up
-        std::fs::remove_dir_all(wal_dir).unwrap();
+        let records = read_segment0(dir.path()).await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].record_type, RecordType::Put as u8);
+        assert_eq!(records[0].key, key);
+        assert_eq!(records[0].value, value);
     }
 
     #[tokio::test]
-    async fn write_log_single_record() {
-        let wal_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&wal_dir).unwrap();
-
-        let wal_manager = super::WALManager::new(wal_dir.clone(), 1024 * 1024)
-            .await
-            .unwrap();
-
-        let key = b"test_key".to_vec();
-        let value = b"test_value".to_vec();
-
-        let lsn = wal_manager
-            .write_log(&key, &value, 1, RecordType::Put)
-            .await
-            .unwrap();
-
-        // Verify LSN starts from 1
-        assert_eq!(lsn, 1);
-
-        // Read back and verify
-        let wal_file_path = wal_dir.join("00000000000000000000.log");
-        let records = WALManager::read_committed_file(wal_file_path)
-            .await
-            .unwrap();
-
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].key, key);
-        assert_eq!(records[0].value, value);
-        assert_eq!(records[0].record_type, RecordType::Put as u8);
-
-        std::fs::remove_dir_all(wal_dir).unwrap();
+    async fn write_log_single_record_variants() {
+        let cases = [
+            (b"test_key".to_vec(), b"test_value".to_vec(), RecordType::Put),
+            (b"delete_me".to_vec(), Vec::new(), RecordType::Delete),
+            (b"key_with_empty_value".to_vec(), Vec::new(), RecordType::Put),
+            (vec![0u8; 10_000], vec![1u8; 50_000], RecordType::Put),
+        ];
+        for (key, value, record_type) in cases {
+            let (dir, wal_manager) = temp_wal().await;
+            let lsn = wal_manager
+                .write_log(&key, &value, 1, record_type)
+                .await
+                .unwrap();
+            assert_eq!(lsn, 1);
+            let records = read_segment0(dir.path()).await;
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].key, key);
+            assert_eq!(records[0].value, value);
+            assert_eq!(records[0].record_type, record_type as u8);
+        }
     }
 
     #[tokio::test]
     async fn write_log_multiple_records() {
-        let wal_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&wal_dir).unwrap();
-
-        let wal_manager = super::WALManager::new(wal_dir.clone(), 1024 * 1024)
-            .await
-            .unwrap();
-
-        // Write multiple records
-        let mut expected_lsns = vec![];
+        let (dir, wal_manager) = temp_wal().await;
         for i in 0..5 {
-            let key = format!("key_{}", i).into_bytes();
-            let value = format!("value_{}", i).into_bytes();
-            let lsn = wal_manager
-                .write_log(&key, &value, 1, RecordType::Put)
+            wal_manager
+                .write_log(
+                    &format!("key_{i}").into_bytes(),
+                    &format!("value_{i}").into_bytes(),
+                    1,
+                    RecordType::Put,
+                )
                 .await
                 .unwrap();
-            expected_lsns.push(lsn);
         }
-
-        // Read back and verify all records
-        let wal_file_path = wal_dir.join("00000000000000000000.log");
-        let records = WALManager::read_committed_file(wal_file_path)
-            .await
-            .unwrap();
-
+        let records = read_segment0(dir.path()).await;
         assert_eq!(records.len(), 5);
         for (i, record) in records.iter().enumerate() {
-            assert_eq!(record.key, format!("key_{}", i).into_bytes());
-            assert_eq!(record.value, format!("value_{}", i).into_bytes());
-            assert_eq!(record.lsn, (1) as u64);
+            assert_eq!(record.key, format!("key_{i}").into_bytes());
+            assert_eq!(record.value, format!("value_{i}").into_bytes());
+            assert_eq!(record.lsn, 1);
         }
-
-        std::fs::remove_dir_all(wal_dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn write_log_delete_record() {
-        let wal_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&wal_dir).unwrap();
-
-        let wal_manager = super::WALManager::new(wal_dir.clone(), 1024 * 1024)
-            .await
-            .unwrap();
-
-        let key = b"delete_me".to_vec();
-
-        let lsn = wal_manager
-            .write_log(&key, &vec![], 1, RecordType::Delete)
-            .await
-            .unwrap();
-
-        assert_eq!(lsn, 1);
-
-        // Read back and verify
-        let wal_file_path = wal_dir.join("00000000000000000000.log");
-        let records = WALManager::read_committed_file(wal_file_path)
-            .await
-            .unwrap();
-
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].key, key);
-        assert_eq!(records[0].value, vec![] as Vec<u8>);
-        assert_eq!(records[0].record_type, RecordType::Delete as u8);
-
-        std::fs::remove_dir_all(wal_dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn write_log_empty_value() {
-        let wal_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&wal_dir).unwrap();
-
-        let wal_manager = super::WALManager::new(wal_dir.clone(), 1024 * 1024)
-            .await
-            .unwrap();
-
-        let key = b"key_with_empty_value".to_vec();
-        let value = vec![];
-
-        let lsn = wal_manager
-            .write_log(&key, &value, 1, RecordType::Put)
-            .await
-            .unwrap();
-
-        assert_eq!(lsn, 1);
-
-        // Read back and verify
-        let wal_file_path = wal_dir.join("00000000000000000000.log");
-        let records = WALManager::read_committed_file(wal_file_path)
-            .await
-            .unwrap();
-
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].key, key);
-        assert_eq!(records[0].value, vec![] as Vec<u8>);
-        assert_eq!(records[0].record_type, RecordType::Put as u8);
-
-        std::fs::remove_dir_all(wal_dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn write_log_large_key_and_value() {
-        let wal_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&wal_dir).unwrap();
-
-        let wal_manager = super::WALManager::new(wal_dir.clone(), 1024 * 1024)
-            .await
-            .unwrap();
-
-        // Write a record with large key and value
-        let key = vec![0u8; 10000]; // 10KB key
-        let value = vec![1u8; 50000]; // 50KB value
-
-        let lsn = wal_manager
-            .write_log(&key, &value, 1, RecordType::Put)
-            .await
-            .unwrap();
-
-        assert_eq!(lsn, 1);
-
-        // Read back and verify
-        let wal_file_path = wal_dir.join("00000000000000000000.log");
-        let records = WALManager::read_committed_file(wal_file_path)
-            .await
-            .unwrap();
-
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].key.len(), 10000);
-        assert_eq!(records[0].value.len(), 50000);
-        assert!(records[0].key.iter().all(|&b| b == 0));
-        assert!(records[0].value.iter().all(|&b| b == 1));
-
-        std::fs::remove_dir_all(wal_dir).unwrap();
     }
 
     #[tokio::test]
     async fn recover_empty_wal() {
-        let wal_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&wal_dir).unwrap();
-
-        // Create an empty WAL directory
-        let wal_manager = super::WALManager::new(wal_dir.clone(), 1024 * 1024)
-            .await
-            .unwrap();
-
+        let (_dir, wal_manager) = temp_wal().await;
         let mut memtable = SkipMap::new();
-        let result = wal_manager.recover(&mut memtable).await;
-        assert!(result.is_ok());
-        assert_eq!(memtable.len(), 0);
-
-        std::fs::remove_dir_all(wal_dir).unwrap();
+        wal_manager.recover(&mut memtable).await.unwrap();
+        assert!(memtable.is_empty());
     }
 
     #[tokio::test]
-    async fn recover_with_put_records() {
-        let wal_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&wal_dir).unwrap();
-
-        // Write some records first
-        {
-            let wal_manager = super::WALManager::new(wal_dir.clone(), 1024 * 1024)
-                .await
-                .unwrap();
-
+    async fn recover_with_put_and_delete_records() {
+        let (dir, wal_manager) = temp_wal().await;
+        for (key, value) in [
+            (b"key1".as_slice(), b"value1".as_slice()),
+            (b"key2", b"value2"),
+            (b"key3", b"value3"),
+        ] {
             wal_manager
-                .write_log(&b"key1".to_vec(), &b"value1".to_vec(), 1, RecordType::Put)
-                .await
-                .unwrap();
-            wal_manager
-                .write_log(&b"key2".to_vec(), &b"value2".to_vec(), 1, RecordType::Put)
-                .await
-                .unwrap();
-            wal_manager
-                .write_log(&b"key3".to_vec(), &b"value3".to_vec(), 1, RecordType::Put)
+                .write_log(&key.to_vec(), &value.to_vec(), 1, RecordType::Put)
                 .await
                 .unwrap();
         }
-
-        // Recover into a new memtable
-        let wal_manager = super::WALManager::new(wal_dir.clone(), 1024 * 1024)
+        drop(wal_manager);
+        let wal_manager = WALManager::new(dir.path().to_path_buf(), 1024 * 1024)
             .await
             .unwrap();
         let mut memtable = SkipMap::new();
         wal_manager.recover(&mut memtable).await.unwrap();
-
-        // Verify all records were recovered
         assert_eq!(memtable.len(), 3);
-
-        let binding1 = memtable.get(&b"key1".to_vec()).unwrap();
-        let (rt1, val1) = binding1.value();
-        assert_eq!(*rt1, RecordType::Put);
-        assert_eq!(val1, &b"value1".to_vec());
-
-        let binding2 = memtable.get(&b"key2".to_vec()).unwrap();
-        let (rt2, val2) = binding2.value();
-        assert_eq!(*rt2, RecordType::Put);
-        assert_eq!(val2, &b"value2".to_vec());
-
-        let binding3 = memtable.get(&b"key3".to_vec()).unwrap();
-        let (rt3, val3) = binding3.value();
-        assert_eq!(*rt3, RecordType::Put);
-        assert_eq!(val3, &b"value3".to_vec());
-
-        std::fs::remove_dir_all(wal_dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn recover_with_delete_records() {
-        let wal_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&wal_dir).unwrap();
-
-        // Write put and delete records
-        {
-            let wal_manager = super::WALManager::new(wal_dir.clone(), 1024 * 1024)
-                .await
-                .unwrap();
-
-            // Put a key
-            wal_manager
-                .write_log(&b"key1".to_vec(), &b"value1".to_vec(), 1, RecordType::Put)
-                .await
-                .unwrap();
-            // Delete it
-            wal_manager
-                .write_log(&b"key1".to_vec(), &b"".to_vec(), 1, RecordType::Delete)
-                .await
-                .unwrap();
+        for (key, value) in [
+            (b"key1".as_slice(), b"value1".as_slice()),
+            (b"key2", b"value2"),
+            (b"key3", b"value3"),
+        ] {
+            assert_eq!(
+                memtable.get(&key.to_vec()).unwrap().value(),
+                &(RecordType::Put, value.to_vec())
+            );
         }
 
-        // Recover
-        let wal_manager = super::WALManager::new(wal_dir.clone(), 1024 * 1024)
+        let (del_dir, del_wal) = temp_wal().await;
+        del_wal
+            .write_log(&b"key1".to_vec(), &b"value1".to_vec(), 1, RecordType::Put)
             .await
             .unwrap();
-        let mut memtable = SkipMap::new();
-        wal_manager.recover(&mut memtable).await.unwrap();
-
-        // The key should exist with a Delete record type (empty value)
-        assert_eq!(memtable.len(), 1);
-        let binding = memtable.get(&b"key1".to_vec()).unwrap();
-        let (rt, val) = binding.value();
-        assert_eq!(*rt, RecordType::Delete);
-        assert!(val.is_empty());
-
-        std::fs::remove_dir_all(wal_dir).unwrap();
+        del_wal
+            .write_log(&b"key1".to_vec(), &Vec::new(), 1, RecordType::Delete)
+            .await
+            .unwrap();
+        drop(del_wal);
+        let del_wal = WALManager::new(del_dir.path().to_path_buf(), 1024 * 1024)
+            .await
+            .unwrap();
+        let mut del_memtable = SkipMap::new();
+        del_wal.recover(&mut del_memtable).await.unwrap();
+        assert_eq!(del_memtable.len(), 1);
+        assert_eq!(
+            del_memtable.get(&b"key1".to_vec()).unwrap().value(),
+            &(RecordType::Delete, Vec::new())
+        );
     }
 
     #[tokio::test]
     async fn recover_checksum_verification() {
-        let wal_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&wal_dir).unwrap();
+        let (dir, wal_manager) = temp_wal().await;
+        wal_manager
+            .write_log(&b"key".to_vec(), &b"value".to_vec(), 1, RecordType::Put)
+            .await
+            .unwrap();
+        drop(wal_manager);
 
-        // Write a valid record
-        {
-            let wal_manager = super::WALManager::new(wal_dir.clone(), 1024 * 1024)
-                .await
-                .unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(segment_path(dir.path(), 0))
+            .unwrap();
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(65)).unwrap();
+        file.write_all(&[0xFF]).unwrap();
 
-            wal_manager
-                .write_log(&b"key".to_vec(), &b"value".to_vec(), 1, RecordType::Put)
-                .await
-                .unwrap();
-        }
-
-        // Corrupt the WAL file by modifying a byte in the data
-        {
-            // Use zero-padded segment ID format (20 digits)
-            let wal_file_path = wal_dir.join("00000000000000000000.log");
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .open(&wal_file_path)
-                .unwrap();
-            use std::io::Seek;
-            file.seek(std::io::SeekFrom::Start(65)).unwrap();
-            file.write_all(&[0xFF]).unwrap();
-        }
-
-        // Recover should fail due to checksum mismatch
-        let result = super::WALManager::new(wal_dir.clone(), 1024 * 1024).await;
+        let result = WALManager::new(dir.path().to_path_buf(), 1024 * 1024).await;
         assert!(matches!(result, Err(DBError::Corrupted(_))));
-
-        std::fs::remove_dir_all(wal_dir).unwrap();
     }
 }
 

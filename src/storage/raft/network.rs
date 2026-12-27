@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use openraft::OptionalSend;
 use openraft::error::{InstallSnapshotError, RPCError, RaftError};
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
@@ -25,12 +24,8 @@ pub struct RaftHttpNetwork {
 
 impl RaftHttpNetwork {
     pub fn new(peers: Vec<(u64, String)>) -> Self {
-        let mut m = std::collections::HashMap::new();
-        for (id, url) in peers {
-            m.insert(id, url);
-        }
         Self {
-            peer_urls: Arc::new(RwLock::new(m)),
+            peer_urls: Arc::new(RwLock::new(peers.into_iter().collect())),
         }
     }
 
@@ -67,6 +62,29 @@ impl RaftNetworkFactory<TypeConfig> for RaftHttpNetwork {
     }
 }
 
+impl RaftHttpClient {
+    async fn post_rpc<Req, Resp, E>(
+        &self,
+        endpoint: &str,
+        rpc: &Req,
+    ) -> Result<Resp, RPCError<u64, openraft::impls::BasicNode, E>>
+    where
+        Req: serde::Serialize,
+        Resp: serde::de::DeserializeOwned,
+        E: std::error::Error,
+    {
+        let resp = reqwest::Client::new()
+            .post(format!("{}/raft/{endpoint}", self.target_url))
+            .json(rpc)
+            .send()
+            .await
+            .map_err(|e| RPCError::Network(openraft::error::NetworkError::new(&e)))?;
+        resp.json()
+            .await
+            .map_err(|e| RPCError::Network(openraft::error::NetworkError::new(&e)))
+    }
+}
+
 impl RaftNetwork<TypeConfig> for RaftHttpClient {
     async fn append_entries(
         &mut self,
@@ -74,19 +92,7 @@ impl RaftNetwork<TypeConfig> for RaftHttpClient {
         _option: RPCOption,
     ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, openraft::impls::BasicNode, RaftError<u64>>>
     {
-        let resp = reqwest::Client::new()
-            .post(format!("{}/raft/append_entries", self.target_url))
-            .json(&rpc)
-            .send()
-            .await
-            .map_err(|e| RPCError::Network(openraft::error::NetworkError::new(&e)))?;
-
-        let resp: AppendEntriesResponse<u64> = resp
-            .json()
-            .await
-            .map_err(|e| RPCError::Network(openraft::error::NetworkError::new(&e)))?;
-
-        Ok(resp)
+        self.post_rpc("append_entries", &rpc).await
     }
 
     async fn install_snapshot(
@@ -97,19 +103,7 @@ impl RaftNetwork<TypeConfig> for RaftHttpClient {
         InstallSnapshotResponse<u64>,
         RPCError<u64, openraft::impls::BasicNode, RaftError<u64, InstallSnapshotError>>,
     > {
-        let resp = reqwest::Client::new()
-            .post(format!("{}/raft/install_snapshot", self.target_url))
-            .json(&rpc)
-            .send()
-            .await
-            .map_err(|e| RPCError::Network(openraft::error::NetworkError::new(&e)))?;
-
-        let resp: InstallSnapshotResponse<u64> = resp
-            .json()
-            .await
-            .map_err(|e| RPCError::Network(openraft::error::NetworkError::new(&e)))?;
-
-        Ok(resp)
+        self.post_rpc("install_snapshot", &rpc).await
     }
 
     async fn vote(
@@ -117,18 +111,6 @@ impl RaftNetwork<TypeConfig> for RaftHttpClient {
         rpc: VoteRequest<u64>,
         _option: RPCOption,
     ) -> Result<VoteResponse<u64>, RPCError<u64, openraft::impls::BasicNode, RaftError<u64>>> {
-        let resp = reqwest::Client::new()
-            .post(format!("{}/raft/vote", self.target_url))
-            .json(&rpc)
-            .send()
-            .await
-            .map_err(|e| RPCError::Network(openraft::error::NetworkError::new(&e)))?;
-
-        let resp: VoteResponse<u64> = resp
-            .json()
-            .await
-            .map_err(|e| RPCError::Network(openraft::error::NetworkError::new(&e)))?;
-
-        Ok(resp)
+        self.post_rpc("vote", &rpc).await
     }
 }

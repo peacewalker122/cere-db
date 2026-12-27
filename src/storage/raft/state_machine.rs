@@ -40,13 +40,7 @@ pub struct KVStateMachine {
 impl KVStateMachine {
     /// Create a new state machine wrapping the given `WriteComponent`.
     pub fn new(write_component: Arc<RwLock<WriteComponent>>) -> Self {
-        Self {
-            write_component,
-            inner: Arc::new(Mutex::new(SMInner {
-                last_applied: None,
-                membership: StoredMembership::default(),
-            })),
-        }
+        Self::with_last_applied(write_component, None, StoredMembership::default())
     }
 
     /// Create a new state machine with a pre-configured last-applied log ID

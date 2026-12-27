@@ -1,4 +1,4 @@
-use std::io::{Cursor, SeekFrom};
+use std::io::SeekFrom;
 
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 
@@ -156,7 +156,7 @@ impl SSTableCodec {
     pub async fn deserialize<R: AsyncBufRead + AsyncSeek + Unpin>(
         reader: &mut R,
     ) -> Result<Self, DBError> {
-        let (footer, index, bloom) = Self::deserialize_sections(reader).await?;
+        let (_footer, index, bloom) = Self::deserialize_sections(reader).await?;
 
         Ok(Self {
             blocks: Vec::new(),
@@ -248,24 +248,6 @@ impl SSTableCodec {
     }
 }
 
-fn decode_sparse_index(index_block: &[u8]) -> Result<Vec<SparseIndexEntry>, DBError> {
-    if index_block.len() < 8 {
-        return Err(DBError::Corrupted("Index block too small".to_string()));
-    }
-
-    let mut cursor = Cursor::new(index_block);
-    let mut count_buf = [0u8; 8];
-    std::io::Read::read_exact(&mut cursor, &mut count_buf)?;
-    let count = u64::from_be_bytes(count_buf) as usize;
-
-    let mut entries = Vec::with_capacity(count);
-    for _ in 0..count {
-        entries.push(SparseIndexEntry::decode(&mut cursor)?);
-    }
-
-    Ok(entries)
-}
-
 impl Iterator for SSTableCodec {
     type Item = Block;
 
@@ -281,6 +263,7 @@ impl Iterator for SSTableCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
     use std::sync::Arc;
 
     use crate::storage::{
@@ -299,7 +282,6 @@ mod tests {
             record_count: 2,
             data_size: 64,
             data: Some(vec![
-                // add memtable record
                 MemtableRecord {
                     key: b"alpha".to_vec(),
                     value: b"value1".to_vec(),
@@ -336,8 +318,6 @@ mod tests {
             ]),
         };
 
-        let blocks = vec![block_a.clone(), block_b.clone()];
-
         let index = vec![
             SparseIndexEntry {
                 first_key: block_a.first_key.clone(),
@@ -357,36 +337,13 @@ mod tests {
         bloom.insert(b"alpha");
         bloom.insert(b"omega");
 
-        let data_block_end = (blocks
-            .iter()
-            .map(|block| block.encode().len())
-            .sum::<usize>()) as u64;
-
-        let mut index_block = Vec::new();
-        index_block.extend_from_slice(&(index.len() as u64).to_be_bytes());
-        for entry in index.iter() {
-            index_block.extend_from_slice(&entry.encode());
-        }
-
-        let bloom_block = bloom.encode();
-        let footer = SSTableFooter {
-            data_block_start: 0,
-            data_block_end,
-            index_block_start: data_block_end,
-            index_block_end: data_block_end + index_block.len() as u64,
-            index_checksum: crc32fast::hash(&index_block),
-            bloom_block_start: data_block_end + index_block.len() as u64,
-            bloom_block_end: data_block_end + index_block.len() as u64 + bloom_block.len() as u64,
-            bloom_checksum: crc32fast::hash(&bloom_block),
-        };
-
-        let codec = SSTableCodec::new(blocks, index, bloom);
-        let raw = codec.serialize();
-        (codec, raw.0)
+        let codec = SSTableCodec::new(vec![block_a, block_b], index, bloom);
+        let raw = codec.serialize().0;
+        (codec, raw)
     }
 
     #[test]
-    fn range_from_index_returns_first_and_last_boundaries() {
+    fn range_from_index_handles_populated_and_empty_indexes() {
         let index = vec![
             SparseIndexEntry {
                 first_key: b"alpha".to_vec(),
@@ -401,86 +358,27 @@ mod tests {
                 record_count: 4,
             },
         ];
-
         let (smallest, largest) = SSTableCodec::range_from_index(&index).unwrap();
         assert_eq!(smallest, b"alpha");
         assert_eq!(largest, b"omega");
-    }
-
-    #[test]
-    fn range_from_index_returns_none_for_empty_index() {
-        let index = Vec::new();
-        assert!(SSTableCodec::range_from_index(&index).is_none());
+        assert!(SSTableCodec::range_from_index(&[]).is_none());
     }
 
     #[tokio::test]
     async fn deserialize_reads_footer_and_bloom() {
-        let bloom = BloomFilterWrapper::with_rate(16, 0.01);
-        let index = Vec::<SparseIndexEntry>::new();
-
-        let index_block = {
-            let mut buf = Vec::new();
-            buf.extend_from_slice(&0u64.to_be_bytes());
-            buf
-        };
-        let bloom_block = bloom.encode();
-        // let footer = SSTableFooter {
-        //     data_block_start: 0,
-        //     data_block_end: 0,
-        //     index_block_start: 0,
-        //     index_block_end: index_block.len() as u64,
-        //     index_checksum: crc32fast::hash(&index_block),
-        //     bloom_block_start: index_block.len() as u64,
-        //     bloom_block_end: index_block.len() as u64 + bloom_block.len() as u64,
-        //     bloom_checksum: crc32fast::hash(&bloom_block),
-        // };
-
-        let codec = SSTableCodec::new(Vec::new(), index, bloom);
+        let codec = SSTableCodec::new(Vec::new(), Vec::new(), BloomFilterWrapper::with_rate(16, 0.01));
         let (raw, footer) = codec.serialize();
         let mut cursor = Cursor::new(raw);
-        let decoded = SSTableCodec::deserialize(&mut cursor).await.unwrap();
-
+        let _decoded = SSTableCodec::deserialize(&mut cursor).await.unwrap();
         assert_eq!(footer.index_block_start, 0);
-        assert_eq!(footer.index_block_end, index_block.len() as u64);
+        assert_eq!(footer.index_block_end, 8);
     }
-
-    // #[tokio::test]
-    // async fn serialize_and_deserialize_sections_roundtrip_preserves_footer_index_and_bloom() {
-    //     let (codec, raw) = build_codec_fixture();
-    //     let mut cursor = Cursor::new(raw);
-    //
-    //     let (footer, indexes, bloom) = SSTableCodec::deserialize_sections(&mut cursor)
-    //         .await
-    //         .unwrap();
-    //
-    //     assert_eq!(footer.data_block_start, codec.footer.data_block_start);
-    //     assert_eq!(footer.data_block_end, codec.footer.data_block_end);
-    //     assert_eq!(footer.index_block_start, codec.footer.index_block_start);
-    //     assert_eq!(footer.index_block_end, codec.footer.index_block_end);
-    //     assert_eq!(footer.index_checksum, codec.footer.index_checksum);
-    //     assert_eq!(footer.bloom_block_start, codec.footer.bloom_block_start);
-    //     assert_eq!(footer.bloom_block_end, codec.footer.bloom_block_end);
-    //     assert_eq!(footer.bloom_checksum, codec.footer.bloom_checksum);
-    //
-    //     assert_eq!(indexes.len(), codec.index.len());
-    //     for (decoded, expected) in indexes.iter().zip(codec.index.iter()) {
-    //         assert_eq!(decoded.first_key, expected.first_key);
-    //         assert_eq!(decoded.last_key, expected.last_key);
-    //         assert_eq!(decoded.block_offset, expected.block_offset);
-    //         assert_eq!(decoded.record_count, expected.record_count);
-    //     }
-    //
-    //     assert!(bloom.contains(b"alpha"));
-    //     assert!(bloom.contains(b"omega"));
-    // }
 
     #[tokio::test]
     async fn deserialize_returns_section_metadata_without_loading_blocks() {
         let (codec, raw) = build_codec_fixture();
         let mut cursor = Cursor::new(raw);
-
         let decoded = SSTableCodec::deserialize(&mut cursor).await.unwrap();
-
         assert!(decoded.blocks.is_empty());
         assert_eq!(decoded.index.len(), codec.index.len());
         assert!(decoded.bloom().contains(b"alpha"));
@@ -489,21 +387,20 @@ mod tests {
 
     #[tokio::test]
     async fn deserialize_reads_sstable_written_by_flush_serialize_path() {
-        let temp_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(temp_dir.join("sstable/level-0")).unwrap();
-        std::fs::create_dir_all(temp_dir.join("wal")).unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp_dir.path().join("sstable/level-0")).unwrap();
+        std::fs::create_dir_all(temp_dir.path().join("wal")).unwrap();
 
-        let wal_manager = WALManager::new(temp_dir.join("wal"), 1024 * 1024)
+        let wal_manager = WALManager::new(temp_dir.path().join("wal"), 1024 * 1024)
             .await
             .unwrap();
         let manifest_manager = Arc::new(
-            ManifestManager::load_or_create(temp_dir.join("MANIFEST"))
+            ManifestManager::load_or_create(temp_dir.path().join("MANIFEST"))
                 .await
                 .unwrap(),
         );
-
         let mut write_component = WriteComponent::new(
-            temp_dir.join("sstable"),
+            temp_dir.path().join("sstable"),
             Arc::new(wal_manager),
             manifest_manager,
             0,
@@ -512,71 +409,35 @@ mod tests {
 
         let memtable: SkipMap<(Vec<u8>, u64), MemtableRecord> = SkipMap::new();
         for i in 0..1000 {
-            // expected to create 1 block that will put an index entry, and a bloom filter with 10k keys
             memtable.insert(
-                (format!("flush-key-{i}").as_bytes().to_vec(), i),
+                (format!("flush-key-{i}").into_bytes(), i),
                 MemtableRecord::new(b"flush-val-a".to_vec(), RecordType::Put, i),
             );
         }
 
-        let flush_result = write_component.flush(Arc::new(memtable)).await.unwrap();
-        // let raw = tokio::fs::read(&flush_result.sstable_path).await.unwrap();
-        let raw = flush_result.data;
-
-        log::debug!("Raw SSTable size: {} bytes", raw.len());
+        let raw = write_component.flush(Arc::new(memtable)).await.unwrap().data;
         let mut cursor = Cursor::new(raw.clone());
         let (footer, index, bloom) = SSTableCodec::deserialize_sections(&mut cursor)
             .await
             .unwrap();
 
-        // assert!(decoded.blocks.is_empty());
         assert!(!index.is_empty());
         assert!(bloom.contains(b"flush-key-1"));
         assert!(bloom.contains(b"flush-key-3"));
-
-        // let footer = decoded.footer();
-        // assert_eq!(footer.bloom_block_end + FOOTER_SIZE, raw.len() as u64);
-        //
-        let index_start = footer.index_block_start as usize;
-        let index_end = footer.index_block_end as usize;
-        let bloom_start = footer.bloom_block_start as usize;
-        let bloom_end = footer.bloom_block_end as usize;
-
         assert_eq!(
-            crc32fast::hash(&raw[index_start..index_end]),
+            crc32fast::hash(&raw[footer.index_block_start as usize..footer.index_block_end as usize]),
             footer.index_checksum
         );
         assert_eq!(
-            crc32fast::hash(&raw[bloom_start..bloom_end]),
+            crc32fast::hash(&raw[footer.bloom_block_start as usize..footer.bloom_block_end as usize]),
             footer.bloom_checksum
         );
 
-        // search the given blocks
-        let Block = SSTableCodec::get_block(&mut cursor, &footer, &index, "flush-key-3".as_bytes())
+        let block = SSTableCodec::get_block(&mut cursor, &footer, &index, b"flush-key-3")
             .await
             .unwrap();
-
-        // assert_eq!(Block.first_key, b"flush-key-0".to_vec());
-        assert!(Block.data.is_some());
-        assert_ne!(Block.data.as_ref().unwrap().len(), 0);
-
-        // check the record
-        let record = Block.data.as_ref().unwrap();
-        log::debug!("Decoded block record count: {}", record.len());
-
-        for r in record.iter() {
-            log::debug!(
-                "Record key: {:?}, value: {:?}, type: {:?}, lsn: {}",
-                String::from_utf8_lossy(&r.key),
-                String::from_utf8_lossy(&r.value),
-                r.record_type,
-                r.lsn
-            );
-        }
-
-        let found = record.iter().find(|r| r.key == b"flush-key-3".to_vec());
-        assert!(found.is_some());
-
-        std::fs::remove_dir_all(temp_dir).unwrap();
+        let records = block.data.as_ref().unwrap();
+        assert!(!records.is_empty());
+        assert!(records.iter().any(|r| r.key == b"flush-key-3"));
     }
 }

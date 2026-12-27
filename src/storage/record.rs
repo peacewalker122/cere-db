@@ -1,9 +1,74 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::io::{AsyncRead, AsyncSeek};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek};
 
 use crate::error::DBError;
+
+fn parse_record_type(byte: u8) -> Result<RecordType, DBError> {
+    match byte {
+        1 => Ok(RecordType::Put),
+        2 => Ok(RecordType::Delete),
+        _ => Err(DBError::Corrupted("Invalid record type".to_string())),
+    }
+}
+
+fn read_u8<R: Read>(reader: &mut R) -> Result<u8, DBError> {
+    let mut buf = [0u8; 1];
+    reader.read_exact(&mut buf)?;
+    Ok(buf[0])
+}
+
+fn read_u64_be<R: Read>(reader: &mut R) -> Result<u64, DBError> {
+    let mut buf = [0u8; 8];
+    reader.read_exact(&mut buf)?;
+    Ok(u64::from_be_bytes(buf))
+}
+
+fn read_u32_be<R: Read>(reader: &mut R) -> Result<u32, DBError> {
+    let mut buf = [0u8; 4];
+    reader.read_exact(&mut buf)?;
+    Ok(u32::from_be_bytes(buf))
+}
+
+fn read_u32_le<R: Read>(reader: &mut R) -> Result<u32, DBError> {
+    let mut buf = [0u8; 4];
+    reader.read_exact(&mut buf)?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn read_u64_le<R: Read>(reader: &mut R) -> Result<u64, DBError> {
+    let mut buf = [0u8; 8];
+    reader.read_exact(&mut buf)?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn read_bytes<R: Read>(reader: &mut R, len: usize) -> Result<Vec<u8>, DBError> {
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+async fn async_read_u32_le<R: AsyncRead + Unpin>(reader: &mut R) -> Result<u32, DBError> {
+    let mut buf = [0u8; 4];
+    reader.read_exact(&mut buf).await?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+async fn async_read_u64_le<R: AsyncRead + Unpin>(reader: &mut R) -> Result<u64, DBError> {
+    let mut buf = [0u8; 8];
+    reader.read_exact(&mut buf).await?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+async fn async_read_bytes<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    len: usize,
+) -> Result<Vec<u8>, DBError> {
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await?;
+    Ok(buf)
+}
 
 /// Get current Unix timestamp in milliseconds
 pub fn current_timestamp_millis() -> u64 {
@@ -69,49 +134,25 @@ impl Record {
         buf
     }
 
-    /// Decode a record from a reader at a specific offset
     pub fn decode<T: Read + Seek>(reader: &mut T) -> Result<Record, DBError> {
-        let mut record_type_buf = [0u8; 1];
-        reader.read_exact(&mut record_type_buf)?;
-        let record_type_byte = record_type_buf[0];
+        let record_type_byte = read_u8(reader)?;
+        let timestamp = read_u64_be(reader)?;
+        let key_len = read_u64_be(reader)? as usize;
+        let value_len = read_u64_be(reader)? as usize;
+        let key = read_bytes(reader, key_len)?;
+        let value = read_bytes(reader, value_len)?;
+        let checksum = read_u32_be(reader)?;
 
-        let mut u64_buf = [0u8; 8];
-        reader.read_exact(&mut u64_buf)?;
-        let timestamp = u64::from_be_bytes(u64_buf);
-
-        reader.read_exact(&mut u64_buf)?;
-        let key_len = u64::from_be_bytes(u64_buf) as usize;
-
-        reader.read_exact(&mut u64_buf)?;
-        let value_len = u64::from_be_bytes(u64_buf) as usize;
-
-        let mut key_buf = vec![0u8; key_len];
-        reader.read_exact(&mut key_buf)?;
-
-        let mut value_buf = vec![0u8; value_len];
-        reader.read_exact(&mut value_buf)?;
-
-        let mut checksum_buf = [0u8; 4];
-        reader.read_exact(&mut checksum_buf)?;
-        let checksum = u32::from_be_bytes(checksum_buf);
-
-        if crc32fast::hash(&value_buf) != checksum {
+        if crc32fast::hash(&value) != checksum {
             return Err(DBError::Corrupted("Checksum mismatch".to_string()));
         }
 
-        let record_type = match record_type_byte {
-            1 => RecordType::Put,
-            2 => RecordType::Delete,
-            _ => {
-                return Err(DBError::Corrupted("Invalid record type".to_string()));
-            }
-        };
-
+        let record_type = parse_record_type(record_type_byte)?;
         let next_offset = (1 + 8 + 8 + 8 + key_len + value_len + 4) as u64;
 
         Ok(Self {
-            key: key_buf, // allocate new Vec for key
-            value: value_buf,
+            key,
+            value,
             record_type,
             timestamp,
             offset: next_offset,
@@ -143,15 +184,9 @@ impl PartialOrd for Record {
 
 impl Ord for Record {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // compare the key first.
-
-        let res = self.key.cmp(&other.key);
-        if res != std::cmp::Ordering::Equal {
-            return res;
-        }
-
-        // If keys are equal, compare timestamps in descending order (newer first)
-        other.timestamp.cmp(&self.timestamp)
+        self.key
+            .cmp(&other.key)
+            .then_with(|| other.timestamp.cmp(&self.timestamp))
     }
 }
 
@@ -177,53 +212,19 @@ pub fn decode_record<R: Read + Seek>(
     offset: u64,
 ) -> Result<DecodeRecordResult, DBError> {
     reader.seek(SeekFrom::Start(offset))?;
-
-    // Read record type
-    let mut record_type_buf = [0u8; 1];
-    reader.read_exact(&mut record_type_buf)?;
-    let record_type = match record_type_buf[0] {
-        1 => RecordType::Put,
-        2 => RecordType::Delete,
-        _ => {
-            return Err(DBError::Corrupted("Invalid record type".to_string()));
-        }
-    };
-
-    // Read LSN
-    let mut lsn_buf = [0u8; 8];
-    reader.read_exact(&mut lsn_buf)?;
-    let lsn = u64::from_be_bytes(lsn_buf);
-
-    let mut timestamp_buf = [0u8; 8];
-    reader.read_exact(&mut timestamp_buf)?;
-
-    // Read key length
-    let mut len_buf = [0u8; 8];
-    reader.read_exact(&mut len_buf)?;
-    let key_len = u64::from_be_bytes(len_buf) as usize;
-
-    // Read value length
-    reader.read_exact(&mut len_buf)?;
-    let value_len = u64::from_be_bytes(len_buf) as usize;
-
-    // Read key
-    let mut key = vec![0u8; key_len];
-    reader.read_exact(&mut key)?;
-
-    // Read value
-    let mut value = vec![0u8; value_len];
-    reader.read_exact(&mut value)?;
-
-    // Read and verify checksum
-    let mut checksum_buf = [0u8; 4];
-    reader.read_exact(&mut checksum_buf)?;
-    let checksum = u32::from_be_bytes(checksum_buf);
+    let record_type = parse_record_type(read_u8(&mut reader)?)?;
+    let lsn = read_u64_be(&mut reader)?;
+    let _timestamp = read_u64_be(&mut reader)?;
+    let key_len = read_u64_be(&mut reader)? as usize;
+    let value_len = read_u64_be(&mut reader)? as usize;
+    let key = read_bytes(&mut reader, key_len)?;
+    let value = read_bytes(&mut reader, value_len)?;
+    let checksum = read_u32_be(&mut reader)?;
 
     if crc32fast::hash(&value) != checksum {
         return Err(DBError::Corrupted("Checksum mismatch".to_string()));
     }
 
-    // Calculate next offset
     let next_offset = offset + 1 + 8 + 8 + 8 + key_len as u64 + value_len as u64 + 4;
 
     Ok(DecodeRecordResult {
@@ -277,38 +278,16 @@ impl MemtableRecord {
 
     pub fn decode<T: Read + Seek>(encoded: T) -> Result<Self, DBError> {
         let mut reader = encoded;
-
-        let mut key_len_buf = [0u8; 4];
-        reader.read_exact(&mut key_len_buf)?;
-        let key_len = u32::from_le_bytes(key_len_buf) as usize;
-
-        let mut key_buf = vec![0u8; key_len];
-        reader.read_exact(&mut key_buf)?;
-
-        let mut value_len_buf = [0u8; 4];
-        reader.read_exact(&mut value_len_buf)?;
-        let value_len = u32::from_le_bytes(value_len_buf) as usize;
-
-        let mut value_buf = vec![0u8; value_len];
-        reader.read_exact(&mut value_buf)?;
-
-        let mut record_type_buf = [0u8; 1];
-        reader.read_exact(&mut record_type_buf)?;
-        let record_type = match record_type_buf[0] {
-            1 => RecordType::Put,
-            2 => RecordType::Delete,
-            _ => {
-                return Err(DBError::Corrupted("Invalid record type".to_string()));
-            }
-        };
-
-        let mut lsn_buf = [0u8; 8];
-        reader.read_exact(&mut lsn_buf)?;
-        let lsn = u64::from_le_bytes(lsn_buf);
+        let key_len = read_u32_le(&mut reader)? as usize;
+        let key = read_bytes(&mut reader, key_len)?;
+        let value_len = read_u32_le(&mut reader)? as usize;
+        let value = read_bytes(&mut reader, value_len)?;
+        let record_type = parse_record_type(read_u8(&mut reader)?)?;
+        let lsn = read_u64_le(&mut reader)?;
 
         Ok(Self {
-            key: key_buf,
-            value: value_buf,
+            key,
+            value,
             record_type,
             lsn,
         })
@@ -317,35 +296,14 @@ impl MemtableRecord {
     pub async fn async_decode<T: AsyncRead + AsyncSeek + Unpin>(
         mut reader: T,
     ) -> Result<Self, DBError> {
-        use tokio::io::AsyncReadExt;
-
-        let mut key_len_buf = [0u8; 4];
-        reader.read_exact(&mut key_len_buf).await?;
-        let key_len = u32::from_le_bytes(key_len_buf) as usize;
-
-        let mut key_buf = vec![0u8; key_len];
-        reader.read_exact(&mut key_buf).await?;
-
-        let mut value_len_buf = [0u8; 4];
-        reader.read_exact(&mut value_len_buf).await?;
-        let value_len = u32::from_le_bytes(value_len_buf) as usize;
-
-        let mut value_buf = vec![0u8; value_len];
-        reader.read_exact(&mut value_buf).await?;
-
+        let key_len = async_read_u32_le(&mut reader).await? as usize;
+        let key = async_read_bytes(&mut reader, key_len).await?;
+        let value_len = async_read_u32_le(&mut reader).await? as usize;
+        let value = async_read_bytes(&mut reader, value_len).await?;
         let mut record_type_buf = [0u8; 1];
         reader.read_exact(&mut record_type_buf).await?;
-        let record_type = match record_type_buf[0] {
-            1 => RecordType::Put,
-            2 => RecordType::Delete,
-            _ => {
-                return Err(DBError::Corrupted("Invalid record type".to_string()));
-            }
-        };
-
-        let mut lsn_buf = [0u8; 8];
-        reader.read_exact(&mut lsn_buf).await?;
-        let lsn = u64::from_le_bytes(lsn_buf);
+        let record_type = parse_record_type(record_type_buf[0])?;
+        let lsn = async_read_u64_le(&mut reader).await?;
 
         log::info!(
             "Decoded MemtableRecord: key_len={}, value_len={}, record_type={:?}, lsn={}",
@@ -356,8 +314,8 @@ impl MemtableRecord {
         );
 
         Ok(Self {
-            key: key_buf,
-            value: value_buf,
+            key,
+            value,
             record_type,
             lsn,
         })
@@ -366,14 +324,9 @@ impl MemtableRecord {
 
 impl Ord for MemtableRecord {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // compare the key first.
-        let res = self.key.cmp(&other.key);
-        if res != std::cmp::Ordering::Equal {
-            return res;
-        }
-
-        // If keys are equal, compare timestamps in descending order (newer first)
-        other.lsn.cmp(&self.lsn)
+        self.key
+            .cmp(&other.key)
+            .then_with(|| other.lsn.cmp(&self.lsn))
     }
 }
 
@@ -390,155 +343,59 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    #[test]
-    fn test_record_tombstone() {
-        // Positive test: Verifies that tombstone (delete) records can be created and decoded correctly
-        let key = b"deleted_key".to_vec();
-        let timestamp = 1234567890123_u64;
-        let record = Record::tombstone(key, timestamp);
-        let encoded = record.encode();
+    fn put_record(key: &[u8], value: &[u8], timestamp: u64) -> Record {
+        Record::new(key.to_vec(), value.to_vec(), RecordType::Put, timestamp)
+    }
 
-        let decoded = Record::decode(&mut Cursor::new(encoded)).unwrap();
-
-        assert_eq!(decoded.key, b"deleted_key");
-        assert_eq!(decoded.value, b"");
-        assert_eq!(decoded.record_type, RecordType::Delete);
+    fn roundtrip(record: &Record) -> Record {
+        Record::decode(&mut Cursor::new(record.encode())).unwrap()
     }
 
     #[test]
-    fn test_record_decode_calculates_offset() {
-        // Positive test: Verifies that the next record offset is calculated correctly after decoding
-        let key = b"test".to_vec();
-        let value = b"data".to_vec();
-        let timestamp = 1234567890123_u64;
-        let record = Record::new(key, value, RecordType::Put, timestamp);
-        let encoded = record.encode();
+    fn test_record_roundtrip_and_offset() {
+        let deleted = roundtrip(&Record::tombstone(b"deleted_key".to_vec(), 1234567890123));
+        assert_eq!(deleted.key, b"deleted_key");
+        assert_eq!(deleted.value, b"");
+        assert_eq!(deleted.record_type, RecordType::Delete);
 
-        let decoded = Record::decode(&mut Cursor::new(encoded)).unwrap();
+        let sized = roundtrip(&put_record(b"test", b"data", 1234567890123));
+        assert_eq!(sized.offset, 37);
 
-        // Offset should be: 1 (type) + 8 (timestamp) + 8 (key_len) + 8 (val_len) + 4 (key) + 4 (val) + 4 (checksum) = 37
-        assert_eq!(decoded.offset, 37);
+        for timestamp in [1234567890123_u64, 0, u64::MAX] {
+            let decoded = roundtrip(&put_record(b"ts_key", b"ts_value", timestamp));
+            assert_eq!(decoded.timestamp, timestamp);
+            assert_eq!(decoded.key, b"ts_key");
+            assert_eq!(decoded.value, b"ts_value");
+        }
     }
 
     #[test]
     fn test_record_checksum_validation() {
-        // Negative test: Verifies that corrupted data is detected via checksum validation
-        let key = b"key".to_vec();
-        let value = b"value".to_vec();
-        let timestamp = 1234567890123_u64;
-        let record = Record::new(key, value, RecordType::Put, timestamp);
-        let mut encoded = record.encode();
-
-        // Corrupt the value section (not the metadata)
-        // Format: 1 (type) + 8 (timestamp) + 8 (key_len) + 8 (val_len) + 3 (key) + 5 (value) + 4 (checksum)
-        // Value starts at offset 28 (1 + 8 + 8 + 8 + 3), so corrupt the first byte of value
-        let value_offset = 1 + 8 + 8 + 8 + 3; // After metadata and key
-        encoded[value_offset] ^= 0xFF;
-
+        let mut encoded = put_record(b"key", b"value", 1234567890123).encode();
+        encoded[1 + 8 + 8 + 8 + 3] ^= 0xFF;
         let result = Record::decode(&mut Cursor::new(encoded));
-        assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), DBError::Corrupted(_)));
+        assert!(matches!(result, Err(DBError::Corrupted(_))));
     }
 
     #[test]
-    fn test_record_timestamp_encoding() {
-        // Positive test: Verifies that timestamp is preserved through encode/decode cycle
-        let key = b"timestamped_key".to_vec();
-        let value = b"timestamped_value".to_vec();
-        let timestamp = 1234567890123_u64;
-        let record = Record::new(key, value, RecordType::Put, timestamp);
-        let encoded = record.encode();
+    fn test_record_ordering_and_equality() {
+        let a = put_record(b"apple", b"value1", 1234567890123);
+        let b = put_record(b"banana", b"value2", 1234567890123);
+        let c = put_record(b"cherry", b"value3", 1234567890123);
+        assert!(a < b && b < c && a < c);
 
-        let decoded = Record::decode(&mut Cursor::new(encoded)).unwrap();
+        let old = put_record(b"same_key", b"old_value", 1000);
+        let mid = put_record(b"same_key", b"mid_value", 2000);
+        let new = put_record(b"same_key", b"new_value", 3000);
+        assert!(new < mid && mid < old && new < old);
 
-        assert_eq!(decoded.timestamp, timestamp);
-        assert_eq!(decoded.key, b"timestamped_key");
-        assert_eq!(decoded.value, b"timestamped_value");
-    }
-
-    #[test]
-    fn test_record_timestamp_extreme_values() {
-        // Positive test: Verifies that extreme timestamp values (0 and u64::MAX) are handled correctly
-        let key = b"extreme_key".to_vec();
-        let value = b"extreme_value".to_vec();
-
-        // Test with timestamp = 0
-        let record_min = Record::new(key.clone(), value.clone(), RecordType::Put, 0);
-        let encoded_min = record_min.encode();
-        let decoded_min = Record::decode(&mut Cursor::new(encoded_min)).unwrap();
-        assert_eq!(decoded_min.timestamp, 0);
-
-        // Test with timestamp = u64::MAX
-        let record_max = Record::new(key, value, RecordType::Put, u64::MAX);
-        let encoded_max = record_max.encode();
-        let decoded_max = Record::decode(&mut Cursor::new(encoded_max)).unwrap();
-        assert_eq!(decoded_max.timestamp, u64::MAX);
-    }
-
-    #[test]
-    fn test_record_ordering_by_key() {
-        // Positive test: Verifies that records with different keys are ordered correctly (lexicographically)
-        let timestamp = 1234567890123_u64;
-        let record_a = Record::new(
-            b"apple".to_vec(),
-            b"value1".to_vec(),
-            RecordType::Put,
-            timestamp,
+        assert_eq!(
+            put_record(b"eq_key", b"eq_value", 1234567890123),
+            put_record(b"eq_key", b"eq_value", 1234567890123)
         );
-        let record_b = Record::new(
-            b"banana".to_vec(),
-            b"value2".to_vec(),
-            RecordType::Put,
-            timestamp,
+        assert_ne!(
+            put_record(b"eq_key", b"eq_value", 1000),
+            put_record(b"eq_key", b"eq_value", 2000)
         );
-        let record_c = Record::new(
-            b"cherry".to_vec(),
-            b"value3".to_vec(),
-            RecordType::Put,
-            timestamp,
-        );
-
-        assert!(record_a < record_b);
-        assert!(record_b < record_c);
-        assert!(record_a < record_c);
-    }
-
-    #[test]
-    fn test_record_ordering_by_timestamp() {
-        // Positive test: Verifies that records with same key are ordered by timestamp descending (newer first)
-        let key = b"same_key".to_vec();
-        let record_old = Record::new(key.clone(), b"old_value".to_vec(), RecordType::Put, 1000);
-        let record_mid = Record::new(key.clone(), b"mid_value".to_vec(), RecordType::Put, 2000);
-        let record_new = Record::new(key, b"new_value".to_vec(), RecordType::Put, 3000);
-
-        // Newer timestamps should come BEFORE older ones (descending order)
-        assert!(record_new < record_mid);
-        assert!(record_mid < record_old);
-        assert!(record_new < record_old);
-    }
-
-    #[test]
-    fn test_record_equality_same_timestamp() {
-        // Positive test: Verifies that identical records (including timestamp) are considered equal
-        let key = b"eq_key".to_vec();
-        let value = b"eq_value".to_vec();
-        let timestamp = 1234567890123_u64;
-
-        let record1 = Record::new(key.clone(), value.clone(), RecordType::Put, timestamp);
-        let record2 = Record::new(key, value, RecordType::Put, timestamp);
-
-        assert_eq!(record1, record2);
-    }
-
-    #[test]
-    fn test_record_equality_different_timestamp() {
-        // Negative test: Verifies that records differing only in timestamp are NOT considered equal
-        let key = b"eq_key".to_vec();
-        let value = b"eq_value".to_vec();
-
-        let record1 = Record::new(key.clone(), value.clone(), RecordType::Put, 1000);
-        let record2 = Record::new(key, value, RecordType::Put, 2000);
-
-        assert_ne!(record1, record2);
     }
 }

@@ -12,7 +12,7 @@ use tokio::{
 };
 
 use crate::error::DBError;
-use crate::storage::{bloom::BloomFilterWrapper, durable_dir};
+use crate::storage::durable_dir;
 
 const ENTRY_KIND_ADD: u8 = 1;
 const ENTRY_KIND_REMOVE: u8 = 2;
@@ -57,24 +57,17 @@ impl LruFileCache {
     /// with its own file position for reading.
     /// Updates LRU order on hit. Evicts oldest entry on miss if cache is full.
     pub async fn get_or_open(&mut self, path: &str) -> Result<Arc<File>, DBError> {
-        // Cache hit: update LRU order and return handle
-        if self.handles.contains_key(path) {
+        if let Some(handle) = self.handles.get(path).cloned() {
             self.touch(path);
-            return Ok(Arc::clone(self.handles.get(path).unwrap()));
+            return Ok(handle);
         }
 
-        // Cache miss: open file
-        let file = File::open(path).await?;
-        let handle = Arc::new(file);
-
-        // Evict if at capacity
+        let handle = Arc::new(File::open(path).await?);
         if self.handles.len() >= self.capacity {
             self.evict_oldest();
         }
-
         self.handles.insert(path.to_string(), Arc::clone(&handle));
         self.order.push_back(path.to_string());
-
         Ok(handle)
     }
 
@@ -220,7 +213,12 @@ impl ManifestManager {
             )));
         }
         let bytes = tokio::fs::read(path).await?;
-        Ok(snapshot_from_owned_state(replay_manifest(&bytes)?))
+        Ok(snapshot_from_state(&replay_manifest(&bytes)?))
+    }
+
+    async fn append_entry(&self, kind: u8, payload: &[u8]) -> Result<(), DBError> {
+        let entry = encode_entry(kind, payload)?;
+        append_manifest_entry(&self.manifest_path, &entry).await
     }
 
     pub async fn allocate_file_id(&self) -> Result<u64, DBError> {
@@ -235,24 +233,15 @@ impl ManifestManager {
 
     pub async fn register_sstable(&self, meta: SSTableMeta) -> Result<(), DBError> {
         let mut state = self.state.lock().await;
-
-        let payload = encode_add_payload(&meta)?;
-        let entry = encode_entry(ENTRY_KIND_ADD, &payload)?;
-        append_manifest_entry(&self.manifest_path, &entry).await?;
-
-        state
-            .levels
-            .entry(meta.level)
-            .or_default()
-            .insert(meta.file_id, meta.clone());
-
+        self.append_entry(ENTRY_KIND_ADD, &encode_add_payload(&meta)?)
+            .await?;
         if meta.file_id >= state.next_file_id {
             state.next_file_id = meta
                 .file_id
                 .checked_add(1)
                 .ok_or_else(|| DBError::StorageError("manifest file id overflow".to_string()))?;
         }
-
+        insert_into_levels(&mut state, meta);
         Ok(())
     }
 
@@ -278,11 +267,9 @@ impl ManifestManager {
             .iter()
             .map(|meta| (meta.level, meta.file_id))
             .collect();
-        let entry = if outputs.len() <= 1 {
-            encode_entry(
-                ENTRY_KIND_COMPACTION,
-                &encode_compaction_payload(&removals, outputs.first())?,
-            )?
+        if outputs.len() <= 1 {
+            let payload = encode_compaction_payload(&removals, outputs.first())?;
+            self.append_entry(ENTRY_KIND_COMPACTION, &payload).await?;
         } else {
             let mut payload = encode_compaction_payload(&removals, None)?;
             let count = u32::try_from(outputs.len())
@@ -291,40 +278,27 @@ impl ManifestManager {
             for meta in &outputs {
                 push_bytes(&mut payload, &encode_add_payload(meta)?)?;
             }
-            encode_entry(ENTRY_KIND_COMPACTION_OUTPUTS, &payload)?
-        };
-        append_manifest_entry(&self.manifest_path, &entry).await?;
+            self.append_entry(ENTRY_KIND_COMPACTION_OUTPUTS, &payload)
+                .await?;
+        }
         apply_compaction(&mut state, &removals, outputs);
         Ok(())
     }
 
     pub async fn remove_sstable(&self, level: u32, file_id: u64) -> Result<(), DBError> {
         let mut state = self.state.lock().await;
-
-        // Get path before removing so we can evict from cache
         let path = state
             .levels
             .get(&level)
             .and_then(|files| files.get(&file_id))
             .map(|meta| meta.path.clone());
-
-        let payload = encode_remove_payload(level, file_id);
-        let entry = encode_entry(ENTRY_KIND_REMOVE, &payload)?;
-        append_manifest_entry(&self.manifest_path, &entry).await?;
-
-        if let Some(files) = state.levels.get_mut(&level) {
-            files.remove(&file_id);
-            if files.is_empty() {
-                state.levels.remove(&level);
-            }
-        }
-
-        // Evict from file cache if we had the path
+        self.append_entry(ENTRY_KIND_REMOVE, &encode_remove_payload(level, file_id))
+            .await?;
+        remove_from_levels(&mut state.levels, level, file_id);
         drop(state);
         if let Some(path) = path {
             self.evict_file(&path).await;
         }
-
         Ok(())
     }
 
@@ -334,14 +308,10 @@ impl ManifestManager {
         active_wal_segment: u64,
     ) -> Result<(), DBError> {
         let mut state = self.state.lock().await;
-
         let payload = encode_checkpoint_payload(checkpoint_lsn, active_wal_segment);
-        let entry = encode_entry(ENTRY_KIND_CHECKPOINT, &payload)?;
-        append_manifest_entry(&self.manifest_path, &entry).await?;
-
+        self.append_entry(ENTRY_KIND_CHECKPOINT, &payload).await?;
         state.checkpoint_lsn = checkpoint_lsn;
         state.active_wal_segment = active_wal_segment;
-
         Ok(())
     }
 
@@ -354,8 +324,8 @@ impl ManifestManager {
         payload.extend_from_slice(&checkpoint.replay_start_segment.to_be_bytes());
         payload.extend_from_slice(&checkpoint.next_physical_lsn.to_be_bytes());
         payload.extend_from_slice(&checkpoint.committed_sequence.to_be_bytes());
-        let entry = encode_entry(ENTRY_KIND_RECOVERY_CHECKPOINT, &payload)?;
-        append_manifest_entry(&self.manifest_path, &entry).await?;
+        self.append_entry(ENTRY_KIND_RECOVERY_CHECKPOINT, &payload)
+            .await?;
         state.active_wal_segment = checkpoint.replay_start_segment;
         state.recovery_checkpoint = Some(checkpoint);
         Ok(())
@@ -408,20 +378,6 @@ impl ManifestManager {
     }
 }
 
-fn snapshot_from_owned_state(state: ManifestState) -> ManifestSnapshot {
-    ManifestSnapshot {
-        version: state.version,
-        next_file_id: state.next_file_id,
-        active_wal_segment: state.active_wal_segment,
-        recovery_checkpoint: state.recovery_checkpoint,
-        levels: state
-            .levels
-            .into_iter()
-            .map(|(level, files)| (level, files.into_values().collect()))
-            .collect(),
-    }
-}
-
 fn snapshot_from_state(state: &ManifestState) -> ManifestSnapshot {
     ManifestSnapshot {
         version: state.version,
@@ -459,24 +415,11 @@ fn replay_manifest(data: &[u8]) -> Result<ManifestState, DBError> {
         match kind {
             ENTRY_KIND_ADD => {
                 let meta = decode_add_payload(payload)?;
-                state
-                    .levels
-                    .entry(meta.level)
-                    .or_default()
-                    .insert(meta.file_id, meta.clone());
-
-                if meta.file_id >= state.next_file_id {
-                    state.next_file_id = meta.file_id + 1;
-                }
+                insert_into_levels(&mut state, meta);
             }
             ENTRY_KIND_REMOVE => {
                 let (level, file_id) = decode_remove_payload(payload)?;
-                if let Some(files) = state.levels.get_mut(&level) {
-                    files.remove(&file_id);
-                    if files.is_empty() {
-                        state.levels.remove(&level);
-                    }
-                }
+                remove_from_levels(&mut state.levels, level, file_id);
             }
             ENTRY_KIND_COMPACTION => {
                 let (removals, output) = decode_compaction_payload(payload)?;
@@ -636,26 +579,31 @@ fn encode_compaction_payload(
     Ok(payload)
 }
 
+fn decode_removals(
+    cursor: &mut Cursor<&[u8]>,
+    payload_len: usize,
+    reserved_tail: usize,
+) -> Result<Vec<(u32, u64)>, DBError> {
+    let count = read_u32(cursor)? as usize;
+    if count > payload_len.saturating_sub(reserved_tail) / 12 {
+        return Err(DBError::Corrupted("invalid compaction input count".into()));
+    }
+    let mut removals = Vec::with_capacity(count);
+    for _ in 0..count {
+        removals.push((read_u32(cursor)?, read_u64(cursor)?));
+    }
+    Ok(removals)
+}
+
 fn decode_compaction_payload(
     payload: &[u8],
 ) -> Result<(Vec<(u32, u64)>, Option<SSTableMeta>), DBError> {
     let mut cursor = Cursor::new(payload);
-    let count = read_u32(&mut cursor)? as usize;
-    if count > payload.len().saturating_sub(4) / 12 {
-        return Err(DBError::Corrupted(
-            "invalid compaction input count".to_string(),
-        ));
-    }
-    let mut removals = Vec::with_capacity(count);
-    for _ in 0..count {
-        removals.push((read_u32(&mut cursor)?, read_u64(&mut cursor)?));
-    }
+    let removals = decode_removals(&mut cursor, payload.len(), 4)?;
     let remaining = &payload[cursor.position() as usize..];
-    let output = if remaining.is_empty() {
-        None
-    } else {
-        Some(decode_add_payload(remaining)?)
-    };
+    let output = (!remaining.is_empty())
+        .then(|| decode_add_payload(remaining))
+        .transpose()?;
     Ok((removals, output))
 }
 
@@ -663,14 +611,7 @@ fn decode_compaction_outputs(
     payload: &[u8],
 ) -> Result<(Vec<(u32, u64)>, Vec<SSTableMeta>), DBError> {
     let mut cursor = Cursor::new(payload);
-    let count = read_u32(&mut cursor)? as usize;
-    if count > payload.len().saturating_sub(8) / 12 {
-        return Err(DBError::Corrupted("invalid compaction input count".into()));
-    }
-    let mut removals = Vec::with_capacity(count);
-    for _ in 0..count {
-        removals.push((read_u32(&mut cursor)?, read_u64(&mut cursor)?));
-    }
+    let removals = decode_removals(&mut cursor, payload.len(), 8)?;
     let count = read_u32(&mut cursor)? as usize;
     if count > payload.len().saturating_sub(cursor.position() as usize) / 4 {
         return Err(DBError::Corrupted("invalid compaction output count".into()));
@@ -694,26 +635,38 @@ fn decode_compaction_outputs(
     Ok((removals, outputs))
 }
 
+fn remove_from_levels(
+    levels: &mut HashMap<u32, BTreeMap<u64, SSTableMeta>>,
+    level: u32,
+    file_id: u64,
+) {
+    if let Some(files) = levels.get_mut(&level) {
+        files.remove(&file_id);
+        if files.is_empty() {
+            levels.remove(&level);
+        }
+    }
+}
+
+fn insert_into_levels(state: &mut ManifestState, meta: SSTableMeta) {
+    state.next_file_id = state.next_file_id.max(meta.file_id + 1);
+    state
+        .levels
+        .entry(meta.level)
+        .or_default()
+        .insert(meta.file_id, meta);
+}
+
 fn apply_compaction(
     state: &mut ManifestState,
     removals: &[(u32, u64)],
     outputs: impl IntoIterator<Item = SSTableMeta>,
 ) {
     for (level, file_id) in removals {
-        if let Some(files) = state.levels.get_mut(level) {
-            files.remove(file_id);
-            if files.is_empty() {
-                state.levels.remove(level);
-            }
-        }
+        remove_from_levels(&mut state.levels, *level, *file_id);
     }
     for meta in outputs {
-        state.next_file_id = state.next_file_id.max(meta.file_id + 1);
-        state
-            .levels
-            .entry(meta.level)
-            .or_default()
-            .insert(meta.file_id, meta);
+        insert_into_levels(state, meta);
     }
 }
 
@@ -791,36 +744,65 @@ fn read_u64(cursor: &mut Cursor<&[u8]>) -> Result<u64, DBError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::bloom::BloomFilterWrapper;
+
+    fn sample_meta(
+        file_id: u64,
+        level: u32,
+        path: String,
+        record_count: usize,
+        smallest_key: &[u8],
+        largest_key: &[u8],
+    ) -> SSTableMeta {
+        SSTableMeta {
+            file_id,
+            level,
+            path,
+            record_count,
+            smallest_key: smallest_key.to_vec(),
+            largest_key: largest_key.to_vec(),
+            bloom_offset: 0,
+            bloom_size: 0,
+        }
+    }
+
+    fn temp_data_files(count: usize) -> (tempfile::TempDir, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = (0..count)
+            .map(|i| {
+                let path = dir.path().join(format!("file{i}.dat"));
+                std::fs::write(&path, b"data").unwrap();
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+        (dir, paths)
+    }
+
+    fn assert_torn_and_corrupt(prefix_len: usize, complete: &[u8]) {
+        for end in prefix_len + 1..complete.len() {
+            assert!(
+                replay_manifest(&complete[..end]).is_err(),
+                "accepted torn entry ending at {end}"
+            );
+        }
+        let mut corrupt = complete.to_vec();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 1;
+        assert!(replay_manifest(&corrupt).is_err());
+    }
 
     #[test]
     fn encode_and_decode_entry_roundtrip() {
         let meta = SSTableMeta {
-            file_id: 42,
-            level: 0,
-            path: "data/level-0/42.sst".to_string(),
-            record_count: 101,
-            smallest_key: b"a".to_vec(),
-            largest_key: b"z".to_vec(),
             bloom_offset: 128,
             bloom_size: 256,
+            ..sample_meta(42, 0, "data/level-0/42.sst".into(), 101, b"a", b"z")
         };
-
-        let payload = encode_add_payload(&meta).unwrap();
-        let entry = encode_entry(ENTRY_KIND_ADD, &payload).unwrap();
-
+        let entry = encode_entry(ENTRY_KIND_ADD, &encode_add_payload(&meta).unwrap()).unwrap();
         let (kind, decoded_payload, next_offset) = decode_entry(&entry, 0).unwrap();
         assert_eq!(kind, ENTRY_KIND_ADD);
         assert_eq!(next_offset, entry.len());
-
-        let decoded = decode_add_payload(decoded_payload).unwrap();
-        assert_eq!(decoded.file_id, meta.file_id);
-        assert_eq!(decoded.level, meta.level);
-        assert_eq!(decoded.path, meta.path);
-        assert_eq!(decoded.record_count, meta.record_count);
-        assert_eq!(decoded.smallest_key, meta.smallest_key);
-        assert_eq!(decoded.largest_key, meta.largest_key);
-        assert_eq!(decoded.bloom_offset, meta.bloom_offset);
-        assert_eq!(decoded.bloom_size, meta.bloom_size);
+        assert_eq!(decode_add_payload(decoded_payload).unwrap(), meta);
     }
 
     #[test]
@@ -840,21 +822,14 @@ mod tests {
         assert_eq!(decoded.level, 0);
         assert_eq!(decoded.path, "data/level-0/7.sst");
         assert_eq!(decoded.record_count, 1);
-        // Legacy payload: full bloom bitmap is at path position — decode treats
-        // the next 16 bytes (bloom_offset + bloom_size) as 0 since the legacy
-        // bloom data doesn't parse as offset/size. However the position advances
-        // by 16, and the remaining bytes become smallest_key/largest_key.
-        // The key point: manifest no longer stores bloom inline.
         assert!(decoded.smallest_key.is_empty());
         assert!(decoded.largest_key.is_empty());
     }
 
     #[tokio::test]
     async fn manager_replays_entries() {
-        let temp_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let manifest_path = temp_dir.join("MANIFEST");
-
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("MANIFEST");
         let manager = ManifestManager::load_or_create(manifest_path.clone())
             .await
             .unwrap();
@@ -862,14 +837,16 @@ mod tests {
         let file_id_1 = manager.allocate_file_id().await.unwrap();
         manager
             .register_sstable(SSTableMeta {
-                file_id: file_id_1,
-                level: 0,
-                path: format!("data/level-0/{file_id_1}.sst"),
-                record_count: 9,
                 bloom_offset: 4096,
                 bloom_size: 1024,
-                smallest_key: b"k1".to_vec(),
-                largest_key: b"k9".to_vec(),
+                ..sample_meta(
+                    file_id_1,
+                    0,
+                    format!("data/level-0/{file_id_1}.sst"),
+                    9,
+                    b"k1",
+                    b"k9",
+                )
             })
             .await
             .unwrap();
@@ -877,14 +854,16 @@ mod tests {
         let file_id_2 = manager.allocate_file_id().await.unwrap();
         manager
             .register_sstable(SSTableMeta {
-                file_id: file_id_2,
-                level: 1,
-                path: format!("data/level-1/{file_id_2}.sst"),
-                record_count: 2,
                 bloom_offset: 8192,
                 bloom_size: 512,
-                smallest_key: b"aa".to_vec(),
-                largest_key: b"az".to_vec(),
+                ..sample_meta(
+                    file_id_2,
+                    1,
+                    format!("data/level-1/{file_id_2}.sst"),
+                    2,
+                    b"aa",
+                    b"az",
+                )
             })
             .await
             .unwrap();
@@ -892,25 +871,22 @@ mod tests {
         manager.remove_sstable(0, file_id_1).await.unwrap();
         manager.mark_checkpoint(77, 3).await.unwrap();
 
-        let reopened = ManifestManager::load_or_create(manifest_path)
+        let snapshot = ManifestManager::load_or_create(manifest_path)
             .await
-            .unwrap();
-        let snapshot = reopened.snapshot().await;
-
+            .unwrap()
+            .snapshot()
+            .await;
         assert_eq!(snapshot.active_wal_segment, 3);
         assert!(snapshot.levels.get(&0).is_none());
         assert_eq!(snapshot.levels.get(&1).unwrap().len(), 1);
         assert_eq!(snapshot.next_file_id, file_id_2 + 1);
-
-        std::fs::remove_dir_all(temp_dir).unwrap();
     }
 
     #[tokio::test]
     async fn legacy_checkpoint_remains_informational_and_recovery_checkpoint_replays() {
         let directory = tempfile::tempdir().unwrap();
-        let manager = ManifestManager::load_or_create(directory.path().join("MANIFEST"))
-            .await
-            .unwrap();
+        let path = directory.path().join("MANIFEST");
+        let manager = ManifestManager::load_or_create(path.clone()).await.unwrap();
         manager.mark_checkpoint(77, 3).await.unwrap();
         assert!(manager.snapshot().await.recovery_checkpoint.is_none());
         let checkpoint = RecoveryCheckpoint {
@@ -922,9 +898,7 @@ mod tests {
             .publish_recovery_checkpoint(checkpoint)
             .await
             .unwrap();
-        let reopened = ManifestManager::load_or_create(directory.path().join("MANIFEST"))
-            .await
-            .unwrap();
+        let reopened = ManifestManager::load_or_create(path).await.unwrap();
         assert_eq!(
             reopened.snapshot().await.recovery_checkpoint,
             Some(checkpoint)
@@ -933,197 +907,97 @@ mod tests {
 
     #[test]
     fn decode_rejects_checksum_mismatch() {
-        let payload = encode_checkpoint_payload(12, 8);
-        let mut entry = encode_entry(ENTRY_KIND_CHECKPOINT, &payload).unwrap();
-
+        let mut entry =
+            encode_entry(ENTRY_KIND_CHECKPOINT, &encode_checkpoint_payload(12, 8)).unwrap();
         let last = entry.len() - 1;
         entry[last] ^= 0xFF;
-
-        let result = decode_entry(&entry, 0);
-        assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), DBError::Corrupted(_)));
+        assert!(matches!(decode_entry(&entry, 0), Err(DBError::Corrupted(_))));
     }
-
-    // ===== LRU File Cache Tests =====
 
     #[tokio::test]
     async fn lru_cache_opens_and_caches_file() {
-        let temp_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let file_path = temp_dir.join("test.dat");
-        std::fs::write(&file_path, b"hello").unwrap();
-
+        let (_dir, paths) = temp_data_files(1);
         let mut cache = LruFileCache::new(4);
-        let handle1 = cache
-            .get_or_open(file_path.to_str().unwrap())
-            .await
-            .unwrap();
-        let handle2 = cache
-            .get_or_open(file_path.to_str().unwrap())
-            .await
-            .unwrap();
-
-        // Same Arc returned on cache hit
+        let handle1 = cache.get_or_open(&paths[0]).await.unwrap();
+        let handle2 = cache.get_or_open(&paths[0]).await.unwrap();
         assert!(Arc::ptr_eq(&handle1, &handle2));
         assert_eq!(cache.len(), 1);
-
-        std::fs::remove_dir_all(temp_dir).unwrap();
     }
 
     #[tokio::test]
     async fn lru_cache_evicts_oldest_when_full() {
-        let temp_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        // Create 3 files
-        for i in 0..3 {
-            std::fs::write(temp_dir.join(format!("file{i}.dat")), b"data").unwrap();
-        }
-
+        let (_dir, paths) = temp_data_files(3);
         let mut cache = LruFileCache::new(2);
-        let path0 = temp_dir.join("file0.dat").to_string_lossy().to_string();
-        let path1 = temp_dir.join("file1.dat").to_string_lossy().to_string();
-        let path2 = temp_dir.join("file2.dat").to_string_lossy().to_string();
-
-        // Open 3 files with capacity 2
-        let h0 = cache.get_or_open(&path0).await.unwrap();
-        let h1 = cache.get_or_open(&path1).await.unwrap();
-        let h2 = cache.get_or_open(&path2).await.unwrap();
-
-        // Should have evicted file0 (oldest), kept file1 and file2
+        let _h0 = cache.get_or_open(&paths[0]).await.unwrap();
+        let h1 = cache.get_or_open(&paths[1]).await.unwrap();
+        let h2 = cache.get_or_open(&paths[2]).await.unwrap();
         assert_eq!(cache.len(), 2);
-        assert!(!cache.handles.contains_key(&path0));
-        assert!(cache.handles.contains_key(&path1));
-        assert!(cache.handles.contains_key(&path2));
-
-        // Verify Arc pointers for cached files
-        assert!(Arc::ptr_eq(&h1, cache.handles.get(&path1).unwrap()));
-        assert!(Arc::ptr_eq(&h2, cache.handles.get(&path2).unwrap()));
-
-        std::fs::remove_dir_all(temp_dir).unwrap();
+        assert!(!cache.handles.contains_key(&paths[0]));
+        assert!(Arc::ptr_eq(&h1, cache.handles.get(&paths[1]).unwrap()));
+        assert!(Arc::ptr_eq(&h2, cache.handles.get(&paths[2]).unwrap()));
     }
 
     #[tokio::test]
     async fn lru_cache_touch_updates_order() {
-        let temp_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        for i in 0..3 {
-            std::fs::write(temp_dir.join(format!("file{i}.dat")), b"data").unwrap();
-        }
-
+        let (_dir, paths) = temp_data_files(3);
         let mut cache = LruFileCache::new(2);
-        let path0 = temp_dir.join("file0.dat").to_string_lossy().to_string();
-        let path1 = temp_dir.join("file1.dat").to_string_lossy().to_string();
-        let path2 = temp_dir.join("file2.dat").to_string_lossy().to_string();
-
-        // Open file0, file1
-        cache.get_or_open(&path0).await.unwrap();
-        cache.get_or_open(&path1).await.unwrap();
-
-        // Touch file0 to make it recently used
-        cache.get_or_open(&path0).await.unwrap();
-
-        // Open file2 - should evict file1 (now oldest), not file0
-        cache.get_or_open(&path2).await.unwrap();
-
+        cache.get_or_open(&paths[0]).await.unwrap();
+        cache.get_or_open(&paths[1]).await.unwrap();
+        cache.get_or_open(&paths[0]).await.unwrap();
+        cache.get_or_open(&paths[2]).await.unwrap();
         assert_eq!(cache.len(), 2);
-        // file0 should still be cached (was touched)
-        assert!(cache.handles.contains_key(&path0));
-        // file1 should have been evicted
-        assert!(!cache.handles.contains_key(&path1));
-
-        std::fs::remove_dir_all(temp_dir).unwrap();
+        assert!(cache.handles.contains_key(&paths[0]));
+        assert!(!cache.handles.contains_key(&paths[1]));
     }
 
     #[tokio::test]
     async fn lru_cache_remove_evicts_specific_file() {
-        let temp_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        for i in 0..3 {
-            std::fs::write(temp_dir.join(format!("file{i}.dat")), b"data").unwrap();
-        }
-
+        let (_dir, paths) = temp_data_files(3);
         let mut cache = LruFileCache::new(4);
-        let path0 = temp_dir.join("file0.dat").to_string_lossy().to_string();
-        let path1 = temp_dir.join("file1.dat").to_string_lossy().to_string();
-        let path2 = temp_dir.join("file2.dat").to_string_lossy().to_string();
-
-        cache.get_or_open(&path0).await.unwrap();
-        cache.get_or_open(&path1).await.unwrap();
-        cache.get_or_open(&path2).await.unwrap();
-
+        for path in &paths {
+            cache.get_or_open(path).await.unwrap();
+        }
         assert_eq!(cache.len(), 3);
-
-        // Remove file1
-        cache.remove(&path1);
+        cache.remove(&paths[1]);
         assert_eq!(cache.len(), 2);
-        assert!(!cache.handles.contains_key(&path1));
-
-        std::fs::remove_dir_all(temp_dir).unwrap();
+        assert!(!cache.handles.contains_key(&paths[1]));
     }
 
     #[tokio::test]
     async fn manifest_manager_evicts_file_from_cache_on_remove() {
-        let temp_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let manifest_path = temp_dir.join("MANIFEST");
-        std::fs::create_dir_all(temp_dir.join("sstable/level-0")).unwrap();
-
-        let sstable_path = temp_dir.join("sstable/level-0/test.dat");
+        let dir = tempfile::tempdir().unwrap();
+        let sstable_dir = dir.path().join("sstable/level-0");
+        std::fs::create_dir_all(&sstable_dir).unwrap();
+        let sstable_path = sstable_dir.join("test.dat");
         std::fs::write(&sstable_path, b"data").unwrap();
+        let path_str = sstable_path.to_string_lossy().into_owned();
 
-        let manager = ManifestManager::load_or_create(manifest_path)
+        let manager = ManifestManager::load_or_create(dir.path().join("MANIFEST"))
             .await
             .unwrap();
-
-        // Open file via cache
-        let _handle = manager
-            .get_or_open_file(&sstable_path.to_string_lossy())
-            .await
-            .unwrap();
+        let _handle = manager.get_or_open_file(&path_str).await.unwrap();
         assert_eq!(manager.file_cache_len().await, 1);
 
-        // Register and then remove
         let file_id = manager.allocate_file_id().await.unwrap();
         manager
             .register_sstable(SSTableMeta {
-                file_id,
-                level: 0,
-                path: sstable_path.to_string_lossy().to_string(),
-                record_count: 1,
                 bloom_offset: 4096,
                 bloom_size: 1024,
-                smallest_key: b"a".to_vec(),
-                largest_key: b"z".to_vec(),
+                ..sample_meta(file_id, 0, path_str, 1, b"a", b"z")
             })
             .await
             .unwrap();
-
         manager.remove_sstable(0, file_id).await.unwrap();
-
-        // File should be evicted from cache
         assert_eq!(manager.file_cache_len().await, 0);
-
-        std::fs::remove_dir_all(temp_dir).unwrap();
     }
+
     #[tokio::test]
     async fn compaction_publication_rejects_stale_manifest_without_appending() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("MANIFEST");
         let manager = Arc::new(ManifestManager::load_or_create(path.clone()).await.unwrap());
         let expected = manager.snapshot().await;
-        let meta = SSTableMeta {
-            file_id: 1,
-            level: 0,
-            path: "input".to_string(),
-            record_count: 1,
-            smallest_key: b"a".to_vec(),
-            largest_key: b"z".to_vec(),
-            bloom_offset: 0,
-            bloom_size: 0,
-        };
+        let meta = sample_meta(1, 0, "input".into(), 1, b"a", b"z");
         manager.register_sstable(meta.clone()).await.unwrap();
         let before = tokio::fs::read(&path).await.unwrap();
         assert!(
@@ -1156,14 +1030,9 @@ mod tests {
         let path = directory.path().join("MANIFEST");
         let manager = Arc::new(ManifestManager::load_or_create(path.clone()).await.unwrap());
         let input = SSTableMeta {
-            file_id: 1,
-            level: 0,
-            path: "input".into(),
-            record_count: 3,
-            smallest_key: b"a".to_vec(),
-            largest_key: b"z".to_vec(),
             bloom_offset: 32,
             bloom_size: 8,
+            ..sample_meta(1, 0, "input".into(), 3, b"a", b"z")
         };
         manager.register_sstable(input.clone()).await.unwrap();
         let single = SSTableMeta {
@@ -1218,49 +1087,21 @@ mod tests {
         assert_eq!(reopened.levels.len(), 1);
         assert_eq!(reopened.levels[&2], outputs);
         assert_eq!(reopened.next_file_id, 5);
-        // A torn replacement must fail closed, never expose just one output or
-        // removals without their replacements. Old manifests still reopen.
-        for end in legacy.len() + 1..complete.len() {
-            assert!(
-                replay_manifest(&complete[..end]).is_err(),
-                "accepted torn entry ending at {end}"
-            );
-        }
-        let mut corrupt = complete;
-        let last = corrupt.len() - 1;
-        corrupt[last] ^= 1;
-        assert!(replay_manifest(&corrupt).is_err());
+        assert_torn_and_corrupt(legacy.len(), &complete);
     }
 
     #[test]
     fn compaction_manifest_entry_never_replays_a_partial_replacement() {
-        let meta = SSTableMeta {
-            file_id: 1,
-            level: 0,
-            path: "input".to_string(),
-            record_count: 1,
-            smallest_key: b"a".to_vec(),
-            largest_key: b"z".to_vec(),
-            bloom_offset: 0,
-            bloom_size: 0,
-        };
+        let meta = sample_meta(1, 0, "input".into(), 1, b"a", b"z");
         let original = encode_entry(ENTRY_KIND_ADD, &encode_add_payload(&meta).unwrap()).unwrap();
         let replacement = encode_entry(
             ENTRY_KIND_COMPACTION,
             &encode_compaction_payload(&[(0, 1)], None).unwrap(),
         )
         .unwrap();
-        for length in 1..replacement.len() {
-            let mut interrupted = original.clone();
-            interrupted.extend_from_slice(&replacement[..length]);
-            assert!(replay_manifest(&interrupted).is_err());
-        }
-        let mut complete = original;
+        let mut complete = original.clone();
         complete.extend_from_slice(&replacement);
         assert!(replay_manifest(&complete).unwrap().levels.is_empty());
-        let mut corrupt = complete;
-        let last = corrupt.len() - 1;
-        corrupt[last] ^= 1;
-        assert!(replay_manifest(&corrupt).is_err());
+        assert_torn_and_corrupt(original.len(), &complete);
     }
 }
