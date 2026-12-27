@@ -6,14 +6,16 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use openraft::error::{CheckIsLeaderError, RaftError};
-use openraft::{BasicNode, Raft, ServerState, SnapshotPolicy};
+use openraft::{AsyncRuntime, BasicNode, Raft, ServerState, SnapshotPolicy};
 
 use crate::error::DBError;
 use crate::sim::network::{
     SimFaultConfig, SimForwardHandler, SimNetwork, SimNetworkMetrics, SimRaftTypeConfig,
     sim_node_addr,
 };
-use crate::sim::runtime::{SimConfig, SimWorld, TRACE_CHECKPOINT, TRACE_CRASH, TRACE_RESTART};
+use crate::sim::runtime::{
+    SimConfig, SimRuntime, SimWorld, TRACE_CHECKPOINT, TRACE_CRASH, TRACE_RESTART,
+};
 use crate::sql::catalog::Catalog;
 use crate::sql::executor::{
     QueryResult, SqlCommitMetrics, execute_binary_index_fetch, execute_read_statement,
@@ -65,6 +67,7 @@ pub struct SimClusterConfig {
     pub heartbeat_interval_ms: u64,
     pub max_forward_hops: u8,
     pub max_pending_checkpoints: usize,
+    pub op_timeout_ms: u64,
 }
 
 impl Default for SimClusterConfig {
@@ -81,6 +84,7 @@ impl Default for SimClusterConfig {
             heartbeat_interval_ms: 50,
             max_forward_hops: 3,
             max_pending_checkpoints: 2,
+            op_timeout_ms: 1_500,
         }
     }
 }
@@ -123,6 +127,11 @@ impl SimCluster {
         if cluster_config.node_count == 0 {
             return Err(DBError::StorageError(
                 "simulation cluster requires node_count >= 1".to_string(),
+            ));
+        }
+        if cluster_config.op_timeout_ms == 0 {
+            return Err(DBError::StorageError(
+                "simulation cluster requires op_timeout_ms >= 1".to_string(),
             ));
         }
 
@@ -259,7 +268,7 @@ impl SimCluster {
         let max_hops = self.config.max_forward_hops;
         let sql_owned = sql.to_string();
 
-        let result = self.world.block_on_node(node_id, async move {
+        let result = self.block_on_node_timed(node_id, async move {
             let statements = parse_sql_batch(&sql_owned)?;
             if statements.is_empty() {
                 return Err(DBError::StorageError("empty SQL statement".to_string()));
@@ -379,7 +388,7 @@ impl SimCluster {
         let max_hops = self.config.max_forward_hops;
         let req = RaftSqlRequest::BinaryAppend(Arc::new(batch));
 
-        let result = self.world.block_on_node(node_id, async move {
+        let result = self.block_on_node_timed(node_id, async move {
             match submit_write_checked(node_id, &raft, &network, req, 0, max_hops).await {
                 ForwardResponse::WriteOk(RaftSqlResponse::BinaryAppendOk(count)) => Ok(count),
                 ForwardResponse::WriteOk(RaftSqlResponse::TxnErr(msg)) => {
@@ -410,7 +419,7 @@ impl SimCluster {
         let network = self.network.clone();
         let max_hops = self.config.max_forward_hops;
 
-        let result = self.world.block_on_node(node_id, async move {
+        let result = self.block_on_node_timed(node_id, async move {
             execute_binary_fetch_on_node(node_id, &raft, &store, &network, req, consistency, max_hops)
                 .await
         })?;
@@ -421,9 +430,14 @@ impl SimCluster {
     pub fn trigger_snapshot(&mut self, node_id: u64) -> Result<(), DBError> {
         let node = self.live_node(node_id)?;
         let raft = node.raft.clone();
-        self.world
-            .block_on_node(node_id, async move { raft.trigger().snapshot().await })?
-            .map_err(|e| DBError::StorageError(format!("trigger snapshot failed: {e}")))
+        let result = self.block_on_node_timed(node_id, async move {
+            raft.trigger()
+                .snapshot()
+                .await
+                .map_err(|e| DBError::StorageError(format!("trigger snapshot failed: {e}")))
+        })?;
+        self.observe_election_safety()?;
+        result
     }
 
     pub fn step_node_background(&self, node_id: u64) -> Result<bool, DBError> {
@@ -584,6 +598,21 @@ impl SimCluster {
             }
         }
         Ok(())
+    }
+
+    fn block_on_node_timed<T, F>(&self, node_id: u64, fut: F) -> Result<Result<T, DBError>, DBError>
+    where
+        F: std::future::Future<Output = Result<T, DBError>> + Send,
+    {
+        let timeout = Duration::from_millis(self.config.op_timeout_ms);
+        self.world.block_on_node(node_id, async move {
+            match SimRuntime::timeout(timeout, fut).await {
+                Ok(res) => res,
+                Err(_) => Err(DBError::StorageError(
+                    "simulation operation timed out".to_string(),
+                )),
+            }
+        })
     }
 
     fn live_node(&self, node_id: u64) -> Result<&SimNode, DBError> {
@@ -1246,6 +1275,55 @@ mod tests {
             assert_eq!(got, expected);
             cluster.verify_node_storage(id).expect("verify");
         }
+        cluster.shutdown_all().expect("shutdown");
+    }
+
+    #[test]
+    fn sim_isolated_node_operation_times_out_within_budget() {
+        let dir = TempDir::new("sim3-timeout");
+        let sim_cfg = SimConfig::enabled(999).with_max_virtual_time_ms(10_000);
+        let cluster_cfg = SimClusterConfig {
+            op_timeout_ms: 500,
+            ..SimClusterConfig::default()
+        };
+        let mut cluster = SimCluster::start(dir.path(), sim_cfg, cluster_cfg).expect("start");
+        let leader = cluster.wait_for_leader(2_000).expect("leader");
+
+        cluster
+            .execute_sql(
+                leader,
+                "CREATE TABLE items (id INT PRIMARY KEY, val INT)",
+                ReadConsistency::Linearizable,
+            )
+            .expect("ddl");
+
+        cluster.isolate_node(leader);
+        let err = cluster.execute_sql(
+            leader,
+            "INSERT INTO items VALUES (1, 1)",
+            ReadConsistency::Linearizable,
+        );
+        assert!(matches!(err, Err(DBError::StorageError(_))), "got {err:?}");
+        assert!(cluster.now_ns() < 5_000_000_000);
+
+        cluster.heal_network();
+        cluster.advance_virtual_ms(500).expect("settle heal");
+        let new_leader = cluster.wait_for_leader(2_000).expect("leader after heal");
+        cluster
+            .execute_sql(
+                new_leader,
+                "INSERT INTO items VALUES (2, 2)",
+                ReadConsistency::Linearizable,
+            )
+            .expect("insert after heal");
+        let rows = cluster
+            .execute_sql(
+                new_leader,
+                "SELECT id, val FROM items ORDER BY id",
+                ReadConsistency::Linearizable,
+            )
+            .expect("read after heal");
+        assert!(matches!(rows, QueryResult::Rows { .. }));
         cluster.shutdown_all().expect("shutdown");
     }
 }

@@ -172,19 +172,26 @@ fn wait_for_convergence(cluster: &mut SimCluster, max_rounds: usize) -> QueryRes
     for _ in 0..max_rounds {
         let _ = cluster.step_all_background_once();
         cluster.advance_virtual_ms(50).expect("advance convergence");
-        let mut results = Vec::with_capacity(ids.len());
-        let mut all_ok = true;
+        let Some(leader) = cluster.current_leader() else {
+            continue;
+        };
+        let Ok(leader_res) =
+            cluster.execute_sql(leader, OUTBOX_SELECT_SQL, ReadConsistency::Linearizable)
+        else {
+            continue;
+        };
+        let mut all_match = true;
         for &id in &ids {
             match cluster.execute_sql(id, OUTBOX_SELECT_SQL, ReadConsistency::LocalStale) {
-                Ok(res) => results.push(res),
-                Err(_) => {
-                    all_ok = false;
+                Ok(res) if res == leader_res => {}
+                _ => {
+                    all_match = false;
                     break;
                 }
             }
         }
-        if all_ok && results.len() == ids.len() && results.windows(2).all(|w| w[0] == w[1]) {
-            return results.remove(0);
+        if all_match {
+            return leader_res;
         }
     }
     panic!("cluster did not converge across all nodes within {max_rounds} rounds");
@@ -484,12 +491,13 @@ fn dst_three_node_chaos_linearizability_and_convergence(tc: TestCase) {
     let dir = TempDir::new().expect("tempdir");
     let sim_cfg = SimConfig::enabled(seed)
         .with_max_steps(800_000)
-        .with_max_virtual_time_ms(300_000);
+        .with_max_virtual_time_ms(600_000);
     let cluster_cfg = SimClusterConfig {
         node_count: 3,
         faults: SimFaultConfig::reliable(),
         memtable_size_threshold: 256,
         snapshot_logs_since_last: 12,
+        op_timeout_ms: 1_000,
         ..SimClusterConfig::default()
     };
     let mut cluster = SimCluster::start(dir.path(), sim_cfg, cluster_cfg).expect("start");
@@ -722,6 +730,7 @@ fn dst_three_node_chaos_linearizability_and_convergence(tc: TestCase) {
     cluster.heal_network();
     cluster.set_fault_config(SimFaultConfig::reliable());
     step_background_until_idle(&cluster, 8);
+    cluster.advance_virtual_ms(500).expect("settle heal");
     let _ = cluster.wait_for_leader(5_000).expect("final leader");
     let canonical_sql = wait_for_convergence(&mut cluster, 80);
     let canonical_map = sql_rows_to_map(&canonical_sql);
