@@ -10,15 +10,21 @@ use std::thread::{self, JoinHandle};
 
 use crate::error::DBError;
 use crate::storage::btree::SQL_ROOT_MARKER;
+use crate::storage::cf_lsm::cache::{
+    BlockCacheKey, BlockCacheMetrics, ClockRingBlockCache, NoopBlockCache, SstableBlockCache,
+    estimate_records_bytes,
+};
 use crate::storage::cf_lsm::compaction::{
-    apply_compaction_to_manifest, cf_dir, cleanup_compaction_inputs, compact_cf_if_needed,
-    execute_compaction_io, plan_next_compaction, sstable_path,
+    apply_compaction_to_manifest, cf_dir, cleanup_compaction_inputs,
+    compact_cf_if_needed_with_cache, execute_compaction_io, invalidate_compaction_inputs,
+    plan_next_compaction, sstable_path,
 };
 use crate::storage::cf_lsm::manifest::{
     CfManifest, ManifestData, load_manifest, manifest_temp_path, save_manifest_atomic,
 };
 use crate::storage::cf_lsm::sstable::{
-    SstableRangeIter, get_from_sstable, scan_sstable, verify_sstable, write_sstable,
+    SstableRangeIter, WrittenCachePayload, get_from_sstable_cached, scan_sstable_cached,
+    verify_sstable, write_sstable_with_cache,
 };
 use crate::storage::cf_lsm::wal::{self, ActiveWalFile, WalOp};
 use crate::storage::cf_lsm::{
@@ -173,6 +179,7 @@ struct BackgroundContext {
     wal_dir: PathBuf,
     config: CfLsmConfig,
     state: Arc<RwLock<LsmState>>,
+    cache: Arc<dyn SstableBlockCache>,
     manifest_io_lock: Arc<Mutex<()>>,
     control: Arc<(Mutex<WorkerControl>, Condvar)>,
     metrics: Arc<BackgroundMetricsAtomic>,
@@ -183,6 +190,7 @@ pub struct CfLsmStore {
     wal_dir: PathBuf,
     config: CfLsmConfig,
     state: Arc<RwLock<LsmState>>,
+    cache: Arc<dyn SstableBlockCache>,
     manifest_io_lock: Arc<Mutex<()>>,
     next_txn_id: u64,
     active_wal_offset: u64,
@@ -191,6 +199,30 @@ pub struct CfLsmStore {
     bg_metrics: Arc<BackgroundMetricsAtomic>,
     bg_worker: Option<JoinHandle<()>>,
     _lock_file: File,
+}
+
+fn populate_cache_from_write(
+    cache: &dyn SstableBlockCache,
+    cf_id: CfId,
+    file_id: u64,
+    cached: Option<WrittenCachePayload>,
+) {
+    let Some((meta, blocks)) = cached else {
+        return;
+    };
+    cache.insert_meta(cf_id, file_id, meta);
+    for (block_offset, records) in blocks {
+        let bytes = estimate_records_bytes(&records);
+        cache.insert_block(
+            BlockCacheKey {
+                cf_id,
+                file_id,
+                block_offset,
+            },
+            records,
+            bytes,
+        );
+    }
 }
 
 fn clone_db_error(error: &DBError) -> DBError {
@@ -460,15 +492,17 @@ fn process_frozen_memtable(
         .collect();
     let file_id = alloc_sstable_file_id(&ctx.state)?;
     let path = sstable_path(&ctx.root, frozen.cf_id, 0, file_id);
-    let meta = write_sstable(
+    let capture_cache = ctx.config.block_cache.enabled && ctx.config.block_cache.write_through;
+    let (meta, cached_payload) = write_sstable_with_cache(
         &path,
         file_id,
         0,
         &records,
         ctx.config.bloom_false_positive_rate,
+        capture_cache,
     )?;
 
-    {
+    let cf_present = {
         let _io_guard = ctx
             .manifest_io_lock
             .lock()
@@ -513,6 +547,11 @@ fn process_frozen_memtable(
         if !cf_present && path.exists() {
             let _ = fs::remove_file(&path);
         }
+        cf_present
+    };
+
+    if cf_present && capture_cache {
+        populate_cache_from_write(ctx.cache.as_ref(), frozen.cf_id, file_id, cached_payload);
     }
 
     ctx.metrics.flushes.fetch_add(1, Ordering::Relaxed);
@@ -573,6 +612,7 @@ fn process_frozen_memtable(
                 guard.manifest = next_manifest;
             }
             cleanup_compaction_inputs(&ctx.root, &plan)?;
+            invalidate_compaction_inputs(ctx.cache.as_ref(), &plan);
         }
         ctx.metrics.compactions.fetch_add(1, Ordering::Relaxed);
     }
@@ -632,6 +672,7 @@ fn process_frozen_checkpoint(
     ctx: &BackgroundContext,
     checkpoint: &FrozenCheckpoint,
 ) -> Result<(), DBError> {
+    let capture_cache = ctx.config.block_cache.enabled && ctx.config.block_cache.write_through;
     let mut written_paths = Vec::with_capacity(checkpoint.items.len());
     let mut flushed = Vec::with_capacity(checkpoint.items.len());
     for frozen in &checkpoint.items {
@@ -642,16 +683,17 @@ fn process_frozen_checkpoint(
             .collect();
         let file_id = alloc_sstable_file_id(&ctx.state)?;
         let path = sstable_path(&ctx.root, frozen.cf_id, 0, file_id);
-        match write_sstable(
+        match write_sstable_with_cache(
             &path,
             file_id,
             0,
             &records,
             ctx.config.bloom_false_positive_rate,
+            capture_cache,
         ) {
-            Ok(meta) => {
+            Ok((meta, cached_payload)) => {
                 written_paths.push(path);
-                flushed.push((frozen.cf_id, frozen.id, frozen.max_seq, meta));
+                flushed.push((frozen.cf_id, frozen.id, frozen.max_seq, meta, cached_payload));
             }
             Err(err) => {
                 for created in written_paths {
@@ -666,6 +708,7 @@ fn process_frozen_checkpoint(
 
     let mut flushed_entries = Vec::with_capacity(flushed.len());
     let mut compaction_cf_ids = Vec::with_capacity(flushed.len());
+    let mut cache_entries = Vec::with_capacity(flushed.len());
     {
         let _io_guard = ctx
             .manifest_io_lock
@@ -679,13 +722,17 @@ fn process_frozen_checkpoint(
             guard.manifest.clone()
         };
         let mut removed_paths = Vec::new();
-        for (cf_id, frozen_id, max_seq, meta) in flushed {
+        for (cf_id, frozen_id, max_seq, meta, cached_payload) in flushed {
+            let file_id = meta.file_id;
             if let Some(cf) = next_manifest.column_families.get_mut(&cf_id) {
                 cf.flushed_seq = cf.flushed_seq.max(max_seq);
                 cf.levels.entry(0).or_default().push(meta);
                 compaction_cf_ids.push(cf_id);
+                if capture_cache {
+                    cache_entries.push((cf_id, file_id, cached_payload));
+                }
             } else {
-                removed_paths.push(sstable_path(&ctx.root, cf_id, 0, meta.file_id));
+                removed_paths.push(sstable_path(&ctx.root, cf_id, 0, file_id));
             }
             flushed_entries.push((cf_id, frozen_id));
         }
@@ -731,6 +778,7 @@ fn process_frozen_checkpoint(
         }
         let mut removed_any_dir = false;
         for &cf_id in &checkpoint.pending_dropped_cfs {
+            ctx.cache.invalidate_cf(cf_id);
             let dir = cf_dir(&ctx.root, cf_id);
             if dir.exists() {
                 fs::remove_dir_all(dir)?;
@@ -740,6 +788,10 @@ fn process_frozen_checkpoint(
         if removed_any_dir {
             sync_dir(&ctx.root.join(SSTABLE_DIR))?;
         }
+    }
+
+    for (cf_id, file_id, cached_payload) in cache_entries {
+        populate_cache_from_write(ctx.cache.as_ref(), cf_id, file_id, cached_payload);
     }
 
     ctx.metrics
@@ -802,6 +854,7 @@ fn process_frozen_checkpoint(
                     guard.manifest = next_manifest;
                 }
                 cleanup_compaction_inputs(&ctx.root, &plan)?;
+                invalidate_compaction_inputs(ctx.cache.as_ref(), &plan);
             }
             ctx.metrics.compactions.fetch_add(1, Ordering::Relaxed);
         }
@@ -899,7 +952,22 @@ fn run_background_worker(ctx: BackgroundContext) {
 
 impl CfLsmStore {
     pub fn open(root: impl AsRef<Path>, config: CfLsmConfig) -> Result<Self, DBError> {
+        Self::open_with_cache(root, config, None)
+    }
+
+    pub fn open_with_cache(
+        root: impl AsRef<Path>,
+        config: CfLsmConfig,
+        cache: Option<Arc<dyn SstableBlockCache>>,
+    ) -> Result<Self, DBError> {
         config.validate()?;
+        let cache: Arc<dyn SstableBlockCache> = match cache {
+            Some(c) => c,
+            None if config.block_cache.enabled => Arc::new(ClockRingBlockCache::new(
+                config.block_cache.effective_capacity_bytes(),
+            )),
+            None => Arc::new(NoopBlockCache),
+        };
         let root = root.as_ref().to_path_buf();
         let is_fresh = validate_root(&root)?;
         fs::create_dir_all(&root)?;
@@ -1107,6 +1175,7 @@ impl CfLsmStore {
                 wal_dir: wal_dir.clone(),
                 config: config.clone(),
                 state: Arc::clone(&state),
+                cache: Arc::clone(&cache),
                 manifest_io_lock: Arc::clone(&manifest_io_lock),
                 control: Arc::clone(&control),
                 metrics: Arc::clone(&bg_metrics),
@@ -1125,6 +1194,7 @@ impl CfLsmStore {
             wal_dir,
             config,
             state,
+            cache,
             manifest_io_lock,
             next_txn_id,
             active_wal_offset,
@@ -1137,6 +1207,10 @@ impl CfLsmStore {
         store.cleanup_orphan_sstables()?;
         cleanup_covered_wal_segments_at(&store.wal_dir, replay_start_segment)?;
         Ok(store)
+    }
+
+    pub fn block_cache_metrics(&self) -> BlockCacheMetrics {
+        self.cache.metrics()
     }
 
     pub fn begin_txn(&self) -> CfLsmTxn {
@@ -1383,6 +1457,9 @@ impl CfLsmStore {
                 guard.pending_dropped_cfs.insert(cf_id);
             }
             drop(guard);
+            for &cf_id in &txn.dropped_cfs {
+                self.cache.invalidate_cf(cf_id);
+            }
             self.next_txn_id = self.next_txn_id.saturating_add(1);
             return Ok(());
         }
@@ -1474,6 +1551,7 @@ impl CfLsmStore {
             };
             save_manifest_atomic(&self.root, &manifest_snapshot)?;
             for cf_id in &txn.dropped_cfs {
+                self.cache.invalidate_cf(*cf_id);
                 let dir = cf_dir(&self.root, *cf_id);
                 if dir.exists() {
                     fs::remove_dir_all(dir)?;
@@ -1778,20 +1856,22 @@ impl CfLsmStore {
             (snapshots, pending_dropped)
         };
 
+        let capture_cache = self.config.block_cache.enabled && self.config.block_cache.write_through;
         let mut written_paths = Vec::with_capacity(snapshots.len());
         let mut flushed = Vec::with_capacity(snapshots.len());
         for (cf_id, records, max_seq, file_id) in snapshots {
             let path = sstable_path(&self.root, cf_id, 0, file_id);
-            match write_sstable(
+            match write_sstable_with_cache(
                 &path,
                 file_id,
                 0,
                 &records,
                 self.config.bloom_false_positive_rate,
+                capture_cache,
             ) {
-                Ok(meta) => {
+                Ok((meta, cached_payload)) => {
                     written_paths.push(path);
-                    flushed.push((cf_id, max_seq, meta));
+                    flushed.push((cf_id, max_seq, meta, cached_payload));
                 }
                 Err(err) => {
                     for created in written_paths {
@@ -1804,14 +1884,19 @@ impl CfLsmStore {
             }
         }
 
-        let flushed_cf_ids: Vec<CfId> = flushed.iter().map(|(cf_id, _, _)| *cf_id).collect();
+        let flushed_cf_ids: Vec<CfId> = flushed.iter().map(|(cf_id, _, _, _)| *cf_id).collect();
+        let mut cache_entries = Vec::with_capacity(flushed.len());
         let replay_start_segment = {
             let mut guard = self.write_state()?;
             let mut next_manifest = guard.manifest.clone();
-            for (cf_id, max_seq, meta) in flushed {
+            for (cf_id, max_seq, meta, cached_payload) in flushed {
+                let file_id = meta.file_id;
                 if let Some(cf) = next_manifest.column_families.get_mut(&cf_id) {
                     cf.flushed_seq = cf.flushed_seq.max(max_seq);
                     cf.levels.entry(0).or_default().push(meta);
+                    if capture_cache {
+                        cache_entries.push((cf_id, file_id, cached_payload));
+                    }
                 }
             }
             if !self.config.external_wal.enabled {
@@ -1835,8 +1920,13 @@ impl CfLsmStore {
             replay_start
         };
 
+        for (cf_id, file_id, cached_payload) in cache_entries {
+            populate_cache_from_write(self.cache.as_ref(), cf_id, file_id, cached_payload);
+        }
+
         let mut removed_any_dir = false;
         for cf_id in pending_dropped {
+            self.cache.invalidate_cf(cf_id);
             let dir = cf_dir(&self.root, cf_id);
             if dir.exists() {
                 fs::remove_dir_all(dir)?;
@@ -1854,7 +1944,13 @@ impl CfLsmStore {
         for cf_id in flushed_cf_ids {
             let mut guard = self.write_state()?;
             if guard.manifest.column_families.contains_key(&cf_id) {
-                compact_cf_if_needed(&self.root, cf_id, &mut guard.manifest, &self.config)?;
+                compact_cf_if_needed_with_cache(
+                    &self.root,
+                    cf_id,
+                    &mut guard.manifest,
+                    &self.config,
+                    self.cache.as_ref(),
+                )?;
             }
         }
 
@@ -1903,12 +1999,14 @@ impl CfLsmStore {
         };
         let max_seq = records.iter().map(|(_, r)| r.lsn).max().unwrap_or(0);
         let path = sstable_path(&self.root, cf_id, 0, file_id);
-        let meta = write_sstable(
+        let capture_cache = self.config.block_cache.enabled && self.config.block_cache.write_through;
+        let (meta, cached_payload) = write_sstable_with_cache(
             &path,
             file_id,
             0,
             &records,
             self.config.bloom_false_positive_rate,
+            capture_cache,
         )?;
         let mut guard = self.write_state()?;
         let cf = guard
@@ -1922,7 +2020,16 @@ impl CfLsmStore {
         if let Some(mem) = guard.memtables.get_mut(&cf_id) {
             mem.clear();
         }
-        compact_cf_if_needed(&self.root, cf_id, &mut guard.manifest, &self.config)
+        if capture_cache {
+            populate_cache_from_write(self.cache.as_ref(), cf_id, file_id, cached_payload);
+        }
+        compact_cf_if_needed_with_cache(
+            &self.root,
+            cf_id,
+            &mut guard.manifest,
+            &self.config,
+            self.cache.as_ref(),
+        )
     }
 
     fn rotate_wal_and_reclaim(&mut self) -> Result<(), DBError> {
@@ -2091,7 +2198,8 @@ impl CfLsmStore {
             };
             for meta in iter {
                 let path = sstable_path(&self.root, cf_id, level, meta.file_id);
-                if let Some(record) = get_from_sstable(&path, meta, key)?
+                if let Some(record) =
+                    get_from_sstable_cached(&path, cf_id, meta, key, self.cache.as_ref())?
                     && best.as_ref().is_none_or(|cur| record.lsn > cur.lsn)
                 {
                     best = Some(record);
@@ -2188,8 +2296,13 @@ impl CfLsmStore {
             for (&level, files) in &cf.levels {
                 for meta in files {
                     let path = sstable_path(&self.root, cf_id, level, meta.file_id);
-                    sources.push(RangeSource::Sstable(SstableRangeIter::open(
-                        &path, meta, start, end,
+                    sources.push(RangeSource::Sstable(SstableRangeIter::open_cached(
+                        &path,
+                        cf_id,
+                        meta,
+                        start,
+                        end,
+                        Arc::clone(&self.cache),
                     )?));
                 }
             }
@@ -2268,7 +2381,9 @@ impl CfLsmStore {
             for (&level, files) in &cf.levels {
                 for meta in files {
                     let path = sstable_path(&self.root, cf_id, level, meta.file_id);
-                    for (key, record) in scan_sstable(&path, meta, start, end)? {
+                    for (key, record) in
+                        scan_sstable_cached(&path, cf_id, meta, start, end, self.cache.as_ref())?
+                    {
                         if merged.get(&key).is_none_or(|cur| record.lsn >= cur.lsn) {
                             merged.insert(key, record);
                         }
@@ -2475,6 +2590,7 @@ impl CfLsmStore {
                     && cf_id != CATALOG_CF_ID
                     && !live_cf_ids.contains(&cf_id)
                 {
+                    self.cache.invalidate_cf(cf_id);
                     fs::remove_dir_all(entry.path())?;
                     removed += 1;
                     removed_dir = true;
@@ -3246,5 +3362,127 @@ mod tests {
             Some(b"1".to_vec())
         );
         let _ = reopened.verify_all().unwrap();
+    }
+
+    #[test]
+    fn block_cache_flush_write_through_serves_reads_from_ram() {
+        use crate::storage::cf_lsm::BlockCacheConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = CfLsmConfig {
+            memtable_size_threshold: 1024 * 1024,
+            block_cache: BlockCacheConfig::enabled(4 * 1024 * 1024),
+            ..tight_config()
+        };
+        let mut store = CfLsmStore::open(dir.path(), cfg).unwrap();
+
+        let mut txn = store.begin_txn();
+        txn.create_cf(1);
+        for i in 0..10u32 {
+            txn.put(1, format!("k-{i:02}").into_bytes(), format!("v-{i:02}").into_bytes());
+        }
+        store.commit(txn).unwrap();
+        store.flush_cf(1).unwrap();
+
+        let after_flush = store.block_cache_metrics();
+        assert!(after_flush.enabled);
+        assert!(after_flush.entry_count >= 2);
+        assert_eq!(after_flush.misses, 0);
+
+        for i in 0..10u32 {
+            let val = store.get(None, 1, format!("k-{i:02}").as_bytes()).unwrap();
+            assert_eq!(val, Some(format!("v-{i:02}").into_bytes()));
+        }
+        let after_reads = store.block_cache_metrics();
+        assert!(after_reads.hits >= 20);
+        assert_eq!(after_reads.misses, 0);
+        assert!(after_reads.bytes_used <= after_reads.capacity_bytes);
+    }
+
+    #[test]
+    fn block_cache_invalidates_on_compaction_and_drop_cf() {
+        use crate::storage::cf_lsm::{BlockCacheConfig, FaultInjectingBlockCache};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = CfLsmConfig {
+            memtable_size_threshold: 64,
+            max_level0_files: 2,
+            target_sstable_bytes: 128,
+            level_base_bytes: 256,
+            level_size_multiplier: 2,
+            block_cache: BlockCacheConfig::enabled(4 * 1024 * 1024),
+            ..tight_config()
+        };
+        let fault_cache = Arc::new(FaultInjectingBlockCache::new(ClockRingBlockCache::new(
+            4 * 1024 * 1024,
+        )));
+        let mut store = CfLsmStore::open_with_cache(
+            dir.path(),
+            cfg,
+            Some(Arc::clone(&fault_cache) as Arc<dyn SstableBlockCache>),
+        )
+        .unwrap();
+
+        let mut create = store.begin_txn();
+        create.create_cf(1);
+        store.commit(create).unwrap();
+
+        for i in 0..6u8 {
+            let mut txn = store.begin_txn();
+            txn.put(1, vec![b'k', i], vec![i; 80]);
+            store.commit(txn).unwrap();
+        }
+        assert!(fault_cache.invalidated_sstables() > 0);
+
+        let mut drop_txn = store.begin_txn();
+        drop_txn.drop_cf(1);
+        store.commit(drop_txn).unwrap();
+        assert!(fault_cache.invalidated_cfs() >= 1);
+        assert_eq!(store.block_cache_metrics().bytes_used, 0);
+        assert_eq!(store.block_cache_metrics().entry_count, 0);
+    }
+
+    #[test]
+    fn block_cache_miss_on_corrupt_sstable_fails_closed() {
+        use crate::storage::cf_lsm::{BlockCacheConfig, FaultInjectingBlockCache};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = CfLsmConfig {
+            memtable_size_threshold: 1024 * 1024,
+            block_cache: BlockCacheConfig::enabled(4 * 1024 * 1024),
+            ..tight_config()
+        };
+        let fault_cache = Arc::new(FaultInjectingBlockCache::new(ClockRingBlockCache::new(
+            4 * 1024 * 1024,
+        )));
+        let mut store = CfLsmStore::open_with_cache(
+            dir.path(),
+            cfg,
+            Some(Arc::clone(&fault_cache) as Arc<dyn SstableBlockCache>),
+        )
+        .unwrap();
+
+        let mut txn = store.begin_txn();
+        txn.create_cf(1);
+        txn.put(1, b"alpha".to_vec(), b"value".to_vec());
+        store.commit(txn).unwrap();
+        store.flush_cf(1).unwrap();
+
+        let file_id = {
+            let guard = store.read_state().unwrap();
+            guard.manifest.column_families[&1].levels[&0][0].file_id
+        };
+        let path = sstable_path(dir.path(), 1, 0, file_id);
+        let mut bytes = fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&path, &bytes).unwrap();
+
+        fault_cache.set_force_miss(true);
+        assert!(matches!(
+            store.get(None, 1, b"alpha"),
+            Err(DBError::Corrupted(_))
+        ));
+        assert!(fault_cache.forced_misses() > 0);
     }
 }

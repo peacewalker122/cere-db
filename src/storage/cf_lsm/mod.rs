@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::error::DBError;
 
+pub mod cache;
 pub mod compaction;
 pub mod manifest;
 pub mod sstable;
@@ -128,6 +129,7 @@ pub struct CfLsmConfig {
     pub wal_preallocate: WalPreallocateConfig,
     pub external_wal: ExternalWalConfig,
     pub async_checkpoint: AsyncCheckpointConfig,
+    pub block_cache: BlockCacheConfig,
 }
 
 impl Default for CfLsmConfig {
@@ -145,6 +147,7 @@ impl Default for CfLsmConfig {
             wal_preallocate: WalPreallocateConfig::default(),
             external_wal: ExternalWalConfig::default(),
             async_checkpoint: AsyncCheckpointConfig::default(),
+            block_cache: BlockCacheConfig::default(),
         }
     }
 }
@@ -191,6 +194,7 @@ impl CfLsmConfig {
         }
         self.background_maintenance.validate()?;
         self.async_checkpoint.validate()?;
+        self.block_cache.validate()?;
         if self.async_checkpoint.enabled && !self.external_wal.enabled {
             return Err(DBError::StorageError(
                 "async_checkpoint requires external_wal".to_string(),
@@ -219,4 +223,10 @@ pub struct CfLsmSnapshot {
     pub cfs: BTreeMap<CfId, Vec<(Vec<u8>, Vec<u8>)>>,
 }
 
+pub use cache::{
+    BlockCacheConfig, BlockCacheKey, BlockCacheMetrics, CachedSstableMeta, ClockRingBlockCache,
+    DEFAULT_CACHE_BYTES, FaultInjectingBlockCache, MAX_AUTO_CACHE_BYTES, MAX_USAGE_COUNT,
+    MIN_AUTO_CACHE_BYTES, NoopBlockCache, SstableBlockCache, estimate_meta_bytes,
+    estimate_records_bytes, resolve_auto_cache_bytes, resolve_auto_cache_bytes_from_meminfo,
+};
 pub use store::{CfLsmStore, CfLsmTxn};

@@ -3,6 +3,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 use crate::error::DBError;
+use crate::storage::cf_lsm::cache::{NoopBlockCache, SstableBlockCache};
 use crate::storage::cf_lsm::manifest::{ManifestData, save_manifest_atomic};
 use crate::storage::cf_lsm::sstable::{
     CfSSTableMeta, merge_records_newest, read_all_records, write_sstable,
@@ -274,11 +275,30 @@ pub fn cleanup_compaction_inputs(root: &Path, plan: &CompactionPlan) -> Result<(
     Ok(())
 }
 
+pub fn invalidate_compaction_inputs(cache: &dyn SstableBlockCache, plan: &CompactionPlan) {
+    for meta in &plan.selected_current {
+        cache.invalidate_sstable(plan.cf_id, meta.file_id);
+    }
+    for meta in &plan.selected_next {
+        cache.invalidate_sstable(plan.cf_id, meta.file_id);
+    }
+}
+
 pub fn compact_cf_if_needed(
     root: &Path,
     cf_id: CfId,
     manifest: &mut ManifestData,
     config: &CfLsmConfig,
+) -> Result<(), DBError> {
+    compact_cf_if_needed_with_cache(root, cf_id, manifest, config, &NoopBlockCache)
+}
+
+pub fn compact_cf_if_needed_with_cache(
+    root: &Path,
+    cf_id: CfId,
+    manifest: &mut ManifestData,
+    config: &CfLsmConfig,
+    cache: &dyn SstableBlockCache,
 ) -> Result<(), DBError> {
     while let Some(plan) = plan_next_compaction(root, cf_id, manifest, config)? {
         let mut next_id = manifest.next_sstable_file_id;
@@ -293,6 +313,7 @@ pub fn compact_cf_if_needed(
         apply_compaction_to_manifest(&plan, new_outputs, manifest);
         save_manifest_atomic(root, manifest)?;
         cleanup_compaction_inputs(root, &plan)?;
+        invalidate_compaction_inputs(cache, &plan);
     }
     Ok(())
 }
