@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use ceredb::sql::ScanAccess;
@@ -624,6 +625,20 @@ fn single_wal_raft_config(
     }
 }
 
+fn reserve_test_addr() -> SocketAddr {
+    static NEXT_TEST_PORT: AtomicU16 = AtomicU16::new(22000);
+    loop {
+        let port = NEXT_TEST_PORT.fetch_add(1, Ordering::Relaxed);
+        if port >= 29000 {
+            NEXT_TEST_PORT.store(22000, Ordering::Relaxed);
+        }
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        if TcpListener::bind(addr).is_ok() {
+            return addr;
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn raft_single_wal_crash_recovery_and_quorum_mem_invariants() {
     for durability in [DurabilityMode::Fsync, DurabilityMode::QuorumMemory] {
@@ -633,11 +648,7 @@ async fn raft_single_wal_crash_recovery_and_quorum_mem_invariants() {
 
         for node_id in 1u64..=3 {
             let dir = TempDir::new().expect("node tempdir");
-            let cfg = single_wal_raft_config(
-                node_id,
-                SocketAddr::from(([127, 0, 0, 1], 0)),
-                durability,
-            );
+            let cfg = single_wal_raft_config(node_id, reserve_test_addr(), durability);
             let node = RaftSqlDatabase::open(dir.path(), cfg)
                 .await
                 .expect("open raft node");
@@ -971,7 +982,7 @@ async fn three_node_async_checkpoint_concurrent_io_and_crash_reopen() {
         let cfg = RaftSqlConfig {
             enabled: true,
             node_id,
-            http_bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            http_bind: reserve_test_addr(),
             peers: Vec::new(),
             lsm: CfLsmConfig {
                 memtable_size_threshold: 1024,

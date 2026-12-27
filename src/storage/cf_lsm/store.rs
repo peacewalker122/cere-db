@@ -2703,6 +2703,9 @@ impl CfLsmStore {
                         cf_entry.path().display()
                     )));
                 };
+                if guard.pending_dropped_cfs.contains(&cf_id) {
+                    continue;
+                }
                 let Some(cf) = guard.manifest.column_families.get(&cf_id) else {
                     return Err(DBError::Corrupted(format!(
                         "orphan CF directory on disk: cf-{cf_id}"

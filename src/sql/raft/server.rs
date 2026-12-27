@@ -194,6 +194,7 @@ pub(crate) async fn start_sql_raft_server(
                 }
             });
         }
+        drop(listener);
         drop(http_tx);
         let _ = http_handle.await;
     });

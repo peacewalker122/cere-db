@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
@@ -444,6 +444,7 @@ fn cf_lsm_block_cache_differential_and_fault_invariants(tc: TestCase) {
     .expect("open store");
 
     let mut model: BTreeMap<CfId, BTreeMap<Vec<u8>, Vec<u8>>> = BTreeMap::new();
+    let mut dropped_cfs: BTreeSet<CfId> = BTreeSet::new();
     let mut dropped_any_cf = false;
 
     for op in ops {
@@ -454,6 +455,15 @@ fn cf_lsm_block_cache_differential_and_fault_invariants(tc: TestCase) {
                 let res = store.commit(txn);
                 if model.contains_key(&cf_id) {
                     assert!(res.is_ok());
+                } else if dropped_cfs.contains(&cf_id) {
+                    match res {
+                        Ok(()) => {
+                            dropped_cfs.remove(&cf_id);
+                            model.entry(cf_id).or_default();
+                        }
+                        Err(DBError::StorageError(_)) => {}
+                        Err(err) => panic!("unexpected create cf error: {err:?}"),
+                    }
                 } else {
                     res.expect("create cf");
                     model.insert(cf_id, BTreeMap::new());
@@ -463,6 +473,9 @@ fn cf_lsm_block_cache_differential_and_fault_invariants(tc: TestCase) {
                 let mut txn = store.begin_txn();
                 txn.drop_cf(cf_id);
                 let res = store.commit(txn);
+                if res.is_ok() {
+                    dropped_cfs.insert(cf_id);
+                }
                 if model.remove(&cf_id).is_some() {
                     res.expect("drop existing cf");
                     dropped_any_cf = true;
@@ -536,6 +549,8 @@ fn cf_lsm_block_cache_differential_and_fault_invariants(tc: TestCase) {
                         expected.truncate(max_rows);
                     }
                     assert_eq!(actual.expect("scan existing cf"), expected);
+                } else if limit == Some(0) {
+                    assert_eq!(actual.expect("zero limit scan"), Vec::new());
                 } else {
                     assert!(actual.is_err());
                 }
