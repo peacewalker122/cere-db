@@ -6,7 +6,7 @@ mod document_batches;
 mod dst_properties;
 mod experimental;
 mod fts;
-// mod raft_cluster; // old rust-raft tests removed during openraft migration
+mod common;
 mod batches;
 mod cf_lsm_properties;
 mod multi_client_properties;

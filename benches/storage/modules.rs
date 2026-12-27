@@ -16,7 +16,11 @@ use ceredb::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::support::{BenchConfig, BenchResult, DiskUsage, Measurement};
+use crate::support::{
+    BenchConfig, BenchResult, DiskUsage, FtsCorpus, Measurement, bench_fts_query_suite,
+    fts_documents, require, verify_fts_documents, verify_fts_postings, verify_fts_ranked_hits,
+    verify_fts_search_hits,
+};
 
 pub async fn run(
     config: &BenchConfig,
@@ -38,44 +42,29 @@ async fn fts_put_workloads(
     sample: usize,
     measurements: &mut Vec<Measurement>,
 ) -> BenchResult<()> {
-    let sizes = [1usize, 16, 64, 256];
-    if !sizes.iter().any(|size| {
-        config.includes(&format!("fts/put_sequential_{size}"))
-            || config.includes(&format!("fts/put_batch_{size}"))
-    }) {
+    let fts_put_table = [
+        (1usize, "fts/put_sequential_1", "fts/put_batch_1"),
+        (16, "fts/put_sequential_16", "fts/put_batch_16"),
+        (64, "fts/put_sequential_64", "fts/put_batch_64"),
+        (256, "fts/put_sequential_256", "fts/put_batch_256"),
+    ];
+    if !fts_put_table
+        .iter()
+        .any(|(_, seq, batch)| config.includes_any(&[seq, batch]))
+    {
         return Ok(());
     }
     if config.records > 65_536 {
         return Err("FTS matched-put scenarios are capped at 65,536 documents".into());
     }
-    let documents: Vec<_> = (0..config.records)
-        .map(|number| {
-            let id = DocumentId::new(format!("doc-{number:016x}"))?;
-            let text = if number == 0 {
-                format!("common shared rareterm payload-{number}")
-            } else {
-                format!("common shared payload-{number}")
-            };
-            Ok((id, text.into_bytes()))
-        })
-        .collect::<Result<_, ceredb::error::DBError>>()?;
+    let documents = fts_documents(config, false)?;
     let input_bytes = documents
         .iter()
         .map(|(_, text)| text.len() as u64)
         .sum::<u64>();
 
-    for size in sizes {
-        for batch in [false, true] {
-            let scenario = match (batch, size) {
-                (false, 1) => "fts/put_sequential_1",
-                (false, 16) => "fts/put_sequential_16",
-                (false, 64) => "fts/put_sequential_64",
-                (false, _) => "fts/put_sequential_256",
-                (true, 1) => "fts/put_batch_1",
-                (true, 16) => "fts/put_batch_16",
-                (true, 64) => "fts/put_batch_64",
-                (true, _) => "fts/put_batch_256",
-            };
+    for (size, seq_scenario, batch_scenario) in fts_put_table {
+        for (batch, scenario) in [(false, seq_scenario), (true, batch_scenario)] {
             if !config.includes(scenario) {
                 continue;
             }
@@ -105,24 +94,16 @@ async fn fts_put_workloads(
                 }
             }
             let elapsed = started.elapsed();
-            for (id, document) in &documents {
-                require(
-                    index.get_document(id).await?.as_ref() == Some(document),
-                    "FTS put benchmark document mismatch",
-                )?;
-            }
+            verify_fts_documents(&index, &documents).await?;
             let expected = documents.len().min(1000);
             let hits = index
                 .search(FtsQuery::And(vec!["common".into()]), expected)
                 .await?;
-            require(
-                hits.len() == expected,
-                "FTS put benchmark search count mismatch",
-            )?;
-            require(
-                hits.first()
-                    .is_none_or(|hit| hit.id.as_str() == "doc-0000000000000000"),
-                "FTS put benchmark search ordering mismatch",
+            verify_fts_search_hits(
+                &hits,
+                expected,
+                true,
+                "FTS put benchmark search count or ordering mismatch",
             )?;
             let ranked = index
                 .search_ranked(
@@ -131,16 +112,9 @@ async fn fts_put_workloads(
                     Bm25Config::default(),
                 )
                 .await?;
-            require(
-                ranked.len() == expected
-                    && ranked
-                        .iter()
-                        .all(|hit| hit.score.is_finite() && hit.score > 0.0)
-                    && ranked.windows(2).all(|pair| {
-                        pair[0].score > pair[1].score
-                            || (pair[0].score == pair[1].score
-                                && pair[0].id.as_str() < pair[1].id.as_str())
-                    }),
+            verify_fts_ranked_hits(
+                &ranked,
+                expected,
                 "FTS put benchmark ranked search mismatch",
             )?;
             measurements.push(Measurement::new(
@@ -176,7 +150,7 @@ async fn fts(
         "fts/search_ranked_limit_10",
         "fts/search_ranked_limit_100",
     ];
-    if !scenarios.iter().any(|name| config.includes(name)) {
+    if !config.includes_any(&scenarios) {
         return Ok(());
     }
 
@@ -184,191 +158,58 @@ async fn fts(
     let settings = storage_config(config);
     let engine = KV2::open(directory.path(), settings).await?;
     let mut index = FtsIndex::open(engine).await?;
-    let documents: Vec<_> = (0..config.records)
-        .map(|number| {
-            let id = DocumentId::new(format!("doc-{number:016x}"))?;
-            let text = if number == 0 {
-                format!("common shared rareterm payload-{number}")
-            } else if number + 1 == config.records && config.records > 1 {
-                format!("common shared deleteterm payload-{number}")
-            } else {
-                format!("common shared payload-{number}")
-            };
-            Ok((id, text.into_bytes()))
-        })
-        .collect::<Result<_, ceredb::error::DBError>>()?;
-    let replacement = (config.records > 2)
-        .then(|| (documents[1].0.clone(), b"common revised payload-1".to_vec()));
-    let deleted = (config.records > 1).then(|| documents.last().unwrap().0.clone());
-    let live_documents: Vec<_> = documents
-        .iter()
-        .filter(|(id, _)| deleted.as_ref() != Some(id))
-        .map(|(id, text)| {
-            replacement
-                .as_ref()
-                .filter(|(replace_id, _)| replace_id == id)
-                .cloned()
-                .unwrap_or_else(|| (id.clone(), text.clone()))
-        })
-        .collect();
+    let corpus = FtsCorpus::build(config)?;
 
+    let started = Instant::now();
+    let (mutations, bytes) = corpus.apply_to(&mut index).await?;
+    let elapsed = started.elapsed();
     if config.includes("fts/index_put_documents") {
-        let started = Instant::now();
-        for (id, document) in &documents {
-            index.put_document(id.clone(), document.clone()).await?;
-        }
-        if let Some((id, document)) = &replacement {
-            index.put_document(id.clone(), document.clone()).await?;
-        }
-        if let Some(id) = &deleted {
-            index.delete_document(id).await?;
-        }
-        let elapsed = started.elapsed();
-        for (id, document) in &live_documents {
-            require(
-                index.get_document(id).await?.as_ref() == Some(document),
-                "FTS indexed document did not round-trip",
-            )?;
-        }
-        if let Some(id) = &deleted {
+        verify_fts_documents(&index, &corpus.live_documents).await?;
+        if let Some(id) = &corpus.deleted {
             require(
                 index.get_document(id).await?.is_none(),
                 "FTS deleted document remained present",
             )?;
         }
-        let mutations =
-            config.records + u64::from(replacement.is_some()) + u64::from(deleted.is_some());
         measurements.push(Measurement::new(
             "fts/index_put_documents",
             sample,
             mutations,
-            documents
-                .iter()
-                .map(|(_, document)| document.len() as u64)
-                .sum::<u64>()
-                + replacement
-                    .as_ref()
-                    .map_or(0, |(_, document)| document.len() as u64),
+            bytes,
             elapsed,
         ));
-    } else {
-        for (id, document) in &documents {
-            index.put_document(id.clone(), document.clone()).await?;
-        }
-        if let Some((id, document)) = &replacement {
-            index.put_document(id.clone(), document.clone()).await?;
-        }
-        if let Some(id) = &deleted {
-            index.delete_document(id).await?;
-        }
     }
 
-    for (scenario, query, expected_ids) in [
-        (
+    let limit = corpus.live_documents.len().min(1000);
+    bench_fts_query_suite(
+        &index,
+        config,
+        sample,
+        measurements,
+        limit,
+        [
             "fts/search_common",
-            FtsQuery::And(vec!["common".into()]),
-            live_documents.len().min(1000),
-        ),
-        ("fts/search_rare", FtsQuery::And(vec!["rareterm".into()]), 1),
-        (
+            "fts/search_rare",
             "fts/search_missing",
-            FtsQuery::And(vec!["notindexed".into()]),
-            0,
-        ),
-        (
             "fts/search_and",
-            FtsQuery::And(vec!["common".into(), "rareterm".into()]),
-            1,
-        ),
-        (
             "fts/search_or",
-            FtsQuery::Or(vec!["common".into(), "rareterm".into()]),
-            live_documents.len().min(1000),
-        ),
-    ] {
-        if !config.includes(scenario) {
-            continue;
-        }
-        let started = Instant::now();
-        let hits = black_box(index.search(query, expected_ids).await?);
-        let elapsed = started.elapsed();
-        require(
-            hits.len() == expected_ids,
-            "FTS query returned unexpected hit count",
-        )?;
-        require(
-            hits.windows(2)
-                .all(|pair| pair[0].id.as_str() < pair[1].id.as_str()),
-            "FTS results are not in ascending ID order",
-        )?;
-        require(
-            hits.first()
-                .is_none_or(|hit| hit.id.as_str() == "doc-0000000000000000"),
-            "FTS results do not begin with the expected document ID",
-        )?;
-        measurements.push(Measurement::new(scenario, sample, 1, 0, elapsed));
-    }
-    for (scenario, query, expected_count) in [
-        (
+        ],
+        [
             "fts/search_ranked_common",
-            FtsQuery::And(vec!["common".into()]),
-            live_documents.len().min(1000),
-        ),
-        (
             "fts/search_ranked_rare",
-            FtsQuery::And(vec!["rareterm".into()]),
-            1,
-        ),
-        (
             "fts/search_ranked_missing",
-            FtsQuery::And(vec!["notindexed".into()]),
-            0,
-        ),
-        (
             "fts/search_ranked_and",
-            FtsQuery::And(vec!["common".into(), "rareterm".into()]),
-            1,
-        ),
-        (
             "fts/search_ranked_or",
-            FtsQuery::Or(vec!["common".into(), "rareterm".into()]),
-            live_documents.len().min(1000),
-        ),
+        ],
+        true,
+        Some(1000),
+    )
+    .await?;
+    for (limit, scenario) in [
+        (1usize, "fts/search_ranked_limit_1"),
+        (10, "fts/search_ranked_limit_10"),
+        (100, "fts/search_ranked_limit_100"),
     ] {
-        if !config.includes(scenario) {
-            continue;
-        }
-        let started = Instant::now();
-        let hits = black_box(
-            index
-                .search_ranked(query, 1000, Bm25Config::default())
-                .await?,
-        );
-        let elapsed = started.elapsed();
-        require(
-            hits.len() == expected_count,
-            "ranked FTS query returned unexpected hit count",
-        )?;
-        require(
-            hits.iter()
-                .all(|hit| hit.score.is_finite() && hit.score > 0.0),
-            "ranked FTS query returned an invalid score",
-        )?;
-        require(
-            hits.windows(2).all(|pair| {
-                pair[0].score > pair[1].score
-                    || (pair[0].score == pair[1].score && pair[0].id.as_str() < pair[1].id.as_str())
-            }),
-            "ranked FTS results are not ordered by score and ID",
-        )?;
-        measurements.push(Measurement::new(scenario, sample, 1, 0, elapsed));
-    }
-    for limit in [1, 10, 100] {
-        let scenario = match limit {
-            1 => "fts/search_ranked_limit_1",
-            10 => "fts/search_ranked_limit_10",
-            _ => "fts/search_ranked_limit_100",
-        };
         if !config.includes(scenario) {
             continue;
         }
@@ -384,7 +225,7 @@ async fn fts(
         );
         let elapsed = started.elapsed();
         require(
-            hits.len() == live_documents.len().min(limit),
+            hits.len() == corpus.live_documents.len().min(limit),
             "ranked FTS limit was not applied after scoring",
         )?;
         require(
@@ -394,25 +235,7 @@ async fn fts(
         )?;
         measurements.push(Measurement::new(scenario, sample, 1, 0, elapsed));
     }
-    let stale_hits = index
-        .search(FtsQuery::And(vec!["revised".into(), "rareterm".into()]), 10)
-        .await?;
-    require(
-        stale_hits.is_empty(),
-        "FTS overwrite retained a stale posting",
-    )?;
-    let deleted_hits = index
-        .search(FtsQuery::And(vec!["deleteterm".into()]), 10)
-        .await?;
-    require(deleted_hits.is_empty(), "FTS delete retained a posting")?;
-    Ok(())
-}
-
-fn require(valid: bool, message: &str) -> BenchResult<()> {
-    if !valid {
-        return Err(message.into());
-    }
-    Ok(())
+    verify_fts_postings(&index).await
 }
 
 fn storage_config(config: &BenchConfig) -> StorageConfig {
@@ -985,12 +808,11 @@ async fn writer(
     {
         return Ok(());
     }
-    for writers in [1usize, 4, 16] {
-        let scenario = match writers {
-            1 => "writer/concurrent_1",
-            4 => "writer/concurrent_4",
-            _ => "writer/concurrent_16",
-        };
+    for (writers, scenario) in [
+        (1usize, "writer/concurrent_1"),
+        (4, "writer/concurrent_4"),
+        (16, "writer/concurrent_16"),
+    ] {
         if !config.includes(scenario) {
             continue;
         }
@@ -1051,13 +873,12 @@ async fn writer(
             .with_disk(DiskUsage::inspect(directory.path())?),
         );
     }
-    for batch_size in [1u64, 16, 64, 256] {
-        let scenario = match batch_size {
-            1 => "writer/batch_1",
-            16 => "writer/batch_16",
-            64 => "writer/batch_64",
-            _ => "writer/batch_256",
-        };
+    for (batch_size, scenario) in [
+        (1u64, "writer/batch_1"),
+        (16, "writer/batch_16"),
+        (64, "writer/batch_64"),
+        (256, "writer/batch_256"),
+    ] {
         if !config.includes(scenario) {
             continue;
         }

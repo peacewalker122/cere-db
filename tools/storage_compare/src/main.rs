@@ -96,15 +96,20 @@ fn record(
     });
 }
 
+fn kv_config() -> StorageConfig {
+    StorageConfig {
+        memtable_size_threshold: FLUSH_BYTES,
+        wal_segment_size: FLUSH_BYTES,
+        ..StorageConfig::default()
+    }
+}
+
 async fn run_kv(
     path: &Path,
     batch: usize,
     data: &[(Vec<u8>, Vec<u8>)],
 ) -> anyhow::Result<Duration> {
-    let mut config = StorageConfig::default();
-    config.memtable_size_threshold = FLUSH_BYTES;
-    config.wal_segment_size = FLUSH_BYTES;
-    let mut db = KV2::open(path, config).await?;
+    let mut db = KV2::open(path, kv_config()).await?;
     let start = Instant::now();
     for group in data.chunks(batch) {
         if batch == 1 {
@@ -126,13 +131,7 @@ async fn run_kv(
     let elapsed = start.elapsed();
     verify_kv(&db, data).await?;
     drop(db);
-    let db = KV2::open(path, {
-        let mut c = StorageConfig::default();
-        c.memtable_size_threshold = FLUSH_BYTES;
-        c.wal_segment_size = FLUSH_BYTES;
-        c
-    })
-    .await?;
+    let db = KV2::open(path, kv_config()).await?;
     verify_kv(&db, data).await?;
     drop(db);
     Ok(elapsed)

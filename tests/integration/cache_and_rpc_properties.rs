@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::ops::Bound;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,35 +15,24 @@ use ceredb::storage::cf_lsm::{
 use ceredb::storage::raft_wal::{DurabilityMode, RaftWalConfig};
 use ceredb::storage::record::{MemtableRecord, RecordType};
 use ceredb::{
-    BinaryAppendBatch, BinaryBatchConfig, BinaryIndexFetch, BinaryRow, BinaryRpcConfig,
-    FaultInjectingRaftTransport, QueryResult, RaftRpcTransport, RaftSqlConfig, RaftSqlDatabase,
-    ReadConsistency, RpcOp, SecondaryIndexConfig, SingleWalApplyConfig, SqlValue,
-    TcpBinaryRaftTransport, decode_frame, encode_frame,
+    BinaryBatchConfig, BinaryRpcConfig, FaultInjectingRaftTransport, RaftRpcTransport,
+    RaftSqlConfig, RaftSqlDatabase, ReadConsistency, RpcOp, SecondaryIndexConfig,
+    SingleWalApplyConfig, TcpBinaryRaftTransport, decode_frame, encode_frame,
 };
 use hegel::generators as gs;
-use hegel::{HealthCheck, Settings, TestCase};
+use hegel::TestCase;
 use tempfile::TempDir;
 
-fn prop_settings(cases: u64) -> Settings {
-    let settings = Settings::new().suppress_health_check([HealthCheck::TooSlow]);
-    match std::env::var("HEGEL_TEST_CASES") {
-        Ok(value) if !value.trim().is_empty() => settings,
-        _ => settings.test_cases(cases),
-    }
-}
+use crate::common::{
+    OUTBOX_SELECT_SQL, OutboxRow, fetch_all_binary_pages_raft, find_first_file_with_ext,
+    open_raft_cluster, outbox_batch, outbox_fetch, outbox_query_result, prop_settings,
+    setup_raft_outbox, shutdown_raft_nodes, wait_for_leader_all,
+};
 
 fn tight_lsm_config() -> CfLsmConfig {
     CfLsmConfig {
-        memtable_size_threshold: 64,
-        max_level0_files: 2,
-        target_sstable_bytes: 128,
-        level_base_bytes: 256,
-        level_size_multiplier: 2,
-        wal_segment_size: 256,
-        max_retained_wal_segments: 2,
-        bloom_false_positive_rate: 0.01,
         block_cache: BlockCacheConfig::enabled(8192),
-        ..CfLsmConfig::default()
+        ..crate::common::tight_lsm_config()
     }
 }
 
@@ -87,49 +75,6 @@ fn make_records(key: &[u8], value: &[u8]) -> Arc<[MemtableRecord]> {
     }])
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct OutboxRow {
-    id: i64,
-    shard_key: i32,
-    txid: i64,
-    payload: String,
-}
-
-impl OutboxRow {
-    fn to_binary_row(&self) -> BinaryRow {
-        BinaryRow {
-            values: vec![
-                SqlValue::BigInt(self.id),
-                SqlValue::Int(self.shard_key),
-                SqlValue::BigInt(self.txid),
-                SqlValue::Text(self.payload.clone()),
-            ],
-        }
-    }
-
-    fn to_sql_row(&self) -> Vec<SqlValue> {
-        vec![
-            SqlValue::BigInt(self.id),
-            SqlValue::Int(self.shard_key),
-            SqlValue::BigInt(self.txid),
-            SqlValue::Text(self.payload.clone()),
-        ]
-    }
-}
-
-async fn setup_raft_outbox(leader: &RaftSqlDatabase) {
-    leader
-        .execute_async(
-            "CREATE TABLE outbox (id BIGINT PRIMARY KEY, shard_key INT NOT NULL, txid BIGINT NOT NULL, payload TEXT NOT NULL)",
-        )
-        .await
-        .expect("create outbox");
-    leader
-        .execute_async("CREATE INDEX idx_outbox_poll ON outbox (shard_key, txid, id)")
-        .await
-        .expect("create idx_outbox_poll");
-}
-
 #[test]
 fn block_cache_and_binary_rpc_flags_fail_closed() {
     assert!(!BlockCacheConfig::default().enabled);
@@ -161,19 +106,14 @@ fn block_cache_and_binary_rpc_flags_fail_closed() {
         .expect("huge meminfo");
     assert_eq!(huge, MAX_AUTO_CACHE_BYTES);
 
-    assert_eq!(resolve_auto_cache_bytes_from_meminfo(""), None);
-    assert_eq!(
-        resolve_auto_cache_bytes_from_meminfo("MemFree:       16384000 kB\n"),
-        None
-    );
-    assert_eq!(
-        resolve_auto_cache_bytes_from_meminfo("MemTotal:       notanumber kB\n"),
-        None
-    );
-    assert_eq!(
-        resolve_auto_cache_bytes_from_meminfo("MemTotal:       16384000 MB\n"),
-        None
-    );
+    for invalid in [
+        "",
+        "MemFree:       16384000 kB\n",
+        "MemTotal:       notanumber kB\n",
+        "MemTotal:       16384000 MB\n",
+    ] {
+        assert_eq!(resolve_auto_cache_bytes_from_meminfo(invalid), None);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -242,6 +182,21 @@ fn clock_ring_block_cache_invariants(tc: TestCase) {
     let mut model: BTreeMap<BlockCacheKey, Vec<u8>> = BTreeMap::new();
     let mut invalidated: BTreeMap<BlockCacheKey, ()> = BTreeMap::new();
 
+    let remove_matching = |model: &mut BTreeMap<BlockCacheKey, Vec<u8>>,
+                           invalidated: &mut BTreeMap<BlockCacheKey, ()>,
+                           predicate: &dyn Fn(&BlockCacheKey) -> bool| {
+        let matching: Vec<BlockCacheKey> = model
+            .keys()
+            .copied()
+            .filter(|k| predicate(k))
+            .collect();
+        for key in matching {
+            model.remove(&key);
+            invalidated.insert(key, ());
+            assert!(cache.get_block(key).is_none());
+        }
+    };
+
     for op in ops {
         match op {
             CacheOp::Insert {
@@ -295,29 +250,13 @@ fn clock_ring_block_cache_invariants(tc: TestCase) {
             }
             CacheOp::InvalidateSstable { cf_id, file_id } => {
                 cache.invalidate_sstable(cf_id, file_id);
-                let matching: Vec<BlockCacheKey> = model
-                    .keys()
-                    .copied()
-                    .filter(|k| k.cf_id == cf_id && k.file_id == file_id)
-                    .collect();
-                for key in matching {
-                    model.remove(&key);
-                    invalidated.insert(key, ());
-                    assert!(cache.get_block(key).is_none());
-                }
+                remove_matching(&mut model, &mut invalidated, &|k| {
+                    k.cf_id == cf_id && k.file_id == file_id
+                });
             }
             CacheOp::InvalidateCf { cf_id } => {
                 cache.invalidate_cf(cf_id);
-                let matching: Vec<BlockCacheKey> = model
-                    .keys()
-                    .copied()
-                    .filter(|k| k.cf_id == cf_id)
-                    .collect();
-                for key in matching {
-                    model.remove(&key);
-                    invalidated.insert(key, ());
-                    assert!(cache.get_block(key).is_none());
-                }
+                remove_matching(&mut model, &mut invalidated, &|k| k.cf_id == cf_id);
             }
         }
         let metrics = cache.metrics();
@@ -414,21 +353,6 @@ fn store_op_gen() -> impl hegel::PrintableGenerator<StoreOp> {
             _ => StoreOp::Reopen,
         }
     })
-}
-
-fn find_first_sst_file(dir: &Path) -> Option<std::path::PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(found) = find_first_sst_file(&path) {
-                return Some(found);
-            }
-        } else if path.extension().and_then(|e| e.to_str()) == Some("dat") {
-            return Some(path);
-        }
-    }
-    None
 }
 
 #[hegel::test(prop_settings(24))]
@@ -601,7 +525,7 @@ fn cf_lsm_block_cache_differential_and_fault_invariants(tc: TestCase) {
     corrupt_store.commit(txn).expect("commit corrupt seed");
     corrupt_store.flush_cf(1).expect("flush corrupt seed");
 
-    let sst_path = find_first_sst_file(&corrupt_dir.path().join("sstable"))
+    let sst_path = find_first_file_with_ext(&corrupt_dir.path().join("sstable"), "dat")
         .expect("sstable file must exist after flush");
     let mut file = OpenOptions::new()
         .read(true)
@@ -703,39 +627,20 @@ async fn raft_binary_rpc_deterministic_fault_injection_resilience() {
         .initialize_cluster(members.clone())
         .await
         .expect("init cluster");
-    for node in &nodes {
-        node.wait_for_leader(Duration::from_secs(5))
-            .await
-            .expect("wait leader");
-    }
-
-    let leader_id = nodes[0].current_leader().await.expect("leader id");
+    let leader_id = wait_for_leader_all(&nodes).await;
     let leader_idx = (leader_id - 1) as usize;
     let follower_idx = (leader_idx + 1) % 3;
     let other_follower_idx = (leader_idx + 2) % 3;
 
-    setup_raft_outbox(&nodes[leader_idx]).await;
+    setup_raft_outbox(&nodes[leader_idx], false).await;
 
     let initial_rows = vec![
-        OutboxRow {
-            id: 1,
-            shard_key: 0,
-            txid: 1,
-            payload: "init-1".to_string(),
-        },
-        OutboxRow {
-            id: 2,
-            shard_key: 0,
-            txid: 2,
-            payload: "init-2".to_string(),
-        },
+        OutboxRow::new(1, 0, 1, "init-1"),
+        OutboxRow::new(2, 0, 2, "init-2"),
     ];
     assert_eq!(
         nodes[leader_idx]
-            .append_binary_batch_async(BinaryAppendBatch {
-                table: "outbox".to_string(),
-                rows: initial_rows.iter().map(OutboxRow::to_binary_row).collect(),
-            })
+            .append_binary_batch_async(outbox_batch(&initial_rows))
             .await
             .expect("initial batch"),
         2
@@ -754,19 +659,11 @@ async fn raft_binary_rpc_deterministic_fault_injection_resilience() {
     assert!(faults[leader_idx].corrupted_frames() > 0);
 
     faults[leader_idx].fail_disconnect_next(2);
-    let reconnect_row = OutboxRow {
-        id: 3,
-        shard_key: 0,
-        txid: 3,
-        payload: "after-disconnect".to_string(),
-    };
+    let reconnect_row = OutboxRow::new(3, 0, 3, "after-disconnect");
     let mut wrote_after_disconnect = false;
     for _ in 0..10 {
         if nodes[leader_idx]
-            .append_binary_batch_async(BinaryAppendBatch {
-                table: "outbox".to_string(),
-                rows: vec![reconnect_row.to_binary_row()],
-            })
+            .append_binary_batch_async(outbox_batch(std::slice::from_ref(&reconnect_row)))
             .await
             .is_ok()
         {
@@ -784,25 +681,12 @@ async fn raft_binary_rpc_deterministic_fault_injection_resilience() {
     faults[other_follower_idx].partition_peer(nodes[follower_idx].http_addr().to_string());
 
     let quorum_rows = vec![
-        OutboxRow {
-            id: 4,
-            shard_key: 0,
-            txid: 4,
-            payload: "quorum-1".to_string(),
-        },
-        OutboxRow {
-            id: 5,
-            shard_key: 0,
-            txid: 5,
-            payload: "quorum-2".to_string(),
-        },
+        OutboxRow::new(4, 0, 4, "quorum-1"),
+        OutboxRow::new(5, 0, 5, "quorum-2"),
     ];
     assert_eq!(
         nodes[leader_idx]
-            .append_binary_batch_async(BinaryAppendBatch {
-                table: "outbox".to_string(),
-                rows: quorum_rows.iter().map(OutboxRow::to_binary_row).collect(),
-            })
+            .append_binary_batch_async(outbox_batch(&quorum_rows))
             .await
             .expect("quorum batch during partition"),
         2
@@ -815,23 +699,9 @@ async fn raft_binary_rpc_deterministic_fault_injection_resilience() {
     let mut all_rows = initial_rows;
     all_rows.push(reconnect_row);
     all_rows.extend(quorum_rows);
-    let expected_binary: Vec<BinaryRow> = all_rows.iter().map(OutboxRow::to_binary_row).collect();
-    let expected_sql = QueryResult::Rows {
-        columns: vec![
-            "id".to_string(),
-            "shard_key".to_string(),
-            "txid".to_string(),
-            "payload".to_string(),
-        ],
-        rows: all_rows.iter().map(OutboxRow::to_sql_row).collect(),
-    };
-    let fetch = BinaryIndexFetch {
-        table: "outbox".to_string(),
-        index_name: "idx_outbox_poll".to_string(),
-        prefix_values: vec![SqlValue::Int(0)],
-        after_cursor: Vec::new(),
-        limit: 20,
-    };
+    let expected_binary: Vec<_> = all_rows.iter().map(OutboxRow::to_binary_row).collect();
+    let expected_sql = outbox_query_result(&all_rows);
+    let fetch = outbox_fetch(0, Vec::new(), 20);
 
     for node in &nodes {
         node.wait_for_leader(Duration::from_secs(5))
@@ -843,10 +713,7 @@ async fn raft_binary_rpc_deterministic_fault_injection_resilience() {
                 .fetch_binary_indexed_async(fetch.clone(), ReadConsistency::Linearizable)
                 .await;
             let sql = node
-                .execute_with_consistency(
-                    "SELECT id, shard_key, txid, payload FROM outbox ORDER BY id ASC",
-                    ReadConsistency::Linearizable,
-                )
+                .execute_with_consistency(OUTBOX_SELECT_SQL, ReadConsistency::Linearizable)
                 .await;
             if matches!(bin, Ok(ref rows) if rows == &expected_binary)
                 && matches!(sql, Ok(ref res) if res == &expected_sql)
@@ -860,127 +727,49 @@ async fn raft_binary_rpc_deterministic_fault_injection_resilience() {
         node.verify_local_storage().expect("verify local storage");
     }
 
-    for node in nodes {
-        node.shutdown().await.expect("shutdown node");
-    }
+    shutdown_raft_nodes(nodes).await;
     drop(dirs);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn raft_binary_tcp_mux_and_metrics_e2e() {
-    let mut dirs = Vec::new();
-    let mut nodes = Vec::new();
-    let mut members = BTreeMap::new();
-
-    for node_id in 1u64..=3 {
-        let dir = TempDir::new().expect("node tempdir");
-        let cfg = binary_raft_config(node_id, SocketAddr::from(([127, 0, 0, 1], 0)), 5000);
-        let node = RaftSqlDatabase::open(dir.path(), cfg)
-            .await
-            .expect("open raft node");
-        members.insert(node_id, node.http_addr().to_string());
-        dirs.push(dir);
-        nodes.push(node);
-    }
-
-    nodes[0]
-        .initialize_cluster(members.clone())
-        .await
-        .expect("init cluster");
-    for node in &nodes {
-        node.wait_for_leader(Duration::from_secs(5))
-            .await
-            .expect("wait leader");
-    }
+    let (dirs, nodes, _members) = open_raft_cluster(3, |node_id| {
+        binary_raft_config(node_id, SocketAddr::from(([127, 0, 0, 1], 0)), 5000)
+    })
+    .await;
 
     let leader_id = nodes[0].current_leader().await.expect("leader id");
     let leader_idx = (leader_id - 1) as usize;
     let follower_idx = (leader_idx + 1) % 3;
 
-    setup_raft_outbox(&nodes[leader_idx]).await;
+    setup_raft_outbox(&nodes[leader_idx], false).await;
 
     let leader_rows: Vec<OutboxRow> = (1i64..=6)
-        .map(|i| OutboxRow {
-            id: i,
-            shard_key: 0,
-            txid: i * 10,
-            payload: format!("leader-{i}"),
-        })
+        .map(|i| OutboxRow::new(i, 0, i * 10, format!("leader-{i}")))
         .collect();
     let follower_rows: Vec<OutboxRow> = (7i64..=12)
-        .map(|i| OutboxRow {
-            id: i,
-            shard_key: 0,
-            txid: i * 10,
-            payload: format!("follower-{i}"),
-        })
+        .map(|i| OutboxRow::new(i, 0, i * 10, format!("follower-{i}")))
         .collect();
 
     let (lead_res, foll_res) = tokio::join!(
-        nodes[leader_idx].append_binary_batch_async(BinaryAppendBatch {
-            table: "outbox".to_string(),
-            rows: leader_rows.iter().map(OutboxRow::to_binary_row).collect(),
-        }),
-        nodes[follower_idx].append_binary_batch_async(BinaryAppendBatch {
-            table: "outbox".to_string(),
-            rows: follower_rows.iter().map(OutboxRow::to_binary_row).collect(),
-        }),
+        nodes[leader_idx].append_binary_batch_async(outbox_batch(&leader_rows)),
+        nodes[follower_idx].append_binary_batch_async(outbox_batch(&follower_rows)),
     );
     assert_eq!(lead_res.expect("leader concurrent batch"), 6);
     assert_eq!(foll_res.expect("follower concurrent batch"), 6);
 
     let mut expected_rows = leader_rows;
     expected_rows.extend(follower_rows);
-    let expected_binary: Vec<BinaryRow> = expected_rows
-        .iter()
-        .map(OutboxRow::to_binary_row)
-        .collect();
-    let expected_sql = QueryResult::Rows {
-        columns: vec![
-            "id".to_string(),
-            "shard_key".to_string(),
-            "txid".to_string(),
-            "payload".to_string(),
-        ],
-        rows: expected_rows.iter().map(OutboxRow::to_sql_row).collect(),
-    };
+    let expected_binary: Vec<_> = expected_rows.iter().map(OutboxRow::to_binary_row).collect();
+    let expected_sql = outbox_query_result(&expected_rows);
 
     let client = reqwest::Client::new();
     for node in &nodes {
-        let mut paged = Vec::new();
-        let mut cursor = Vec::new();
-        loop {
-            let page = node
-                .fetch_binary_indexed_async(
-                    BinaryIndexFetch {
-                        table: "outbox".to_string(),
-                        index_name: "idx_outbox_poll".to_string(),
-                        prefix_values: vec![SqlValue::Int(0)],
-                        after_cursor: cursor.clone(),
-                        limit: 4,
-                    },
-                    ReadConsistency::Linearizable,
-                )
-                .await
-                .expect("fetch page");
-            if page.is_empty() {
-                break;
-            }
-            let last = page.last().expect("non-empty page");
-            cursor = vec![last.values[2].clone(), last.values[0].clone()];
-            let len = page.len();
-            paged.extend(page);
-            if len < 4 {
-                break;
-            }
-        }
+        let paged = fetch_all_binary_pages_raft(node, 0, 4).await;
         assert_eq!(paged, expected_binary);
 
         let sql = node
-            .execute_with_consistency(
-                "SELECT id, shard_key, txid, payload FROM outbox ORDER BY id ASC",
-                ReadConsistency::Linearizable,
-            )
+            .execute_with_consistency(OUTBOX_SELECT_SQL, ReadConsistency::Linearizable)
             .await
             .expect("sql select");
         assert_eq!(sql, expected_sql);
@@ -1005,7 +794,8 @@ async fn raft_binary_tcp_mux_and_metrics_e2e() {
     let http_only_node = RaftSqlDatabase::open(http_only_dir.path(), http_only_cfg)
         .await
         .expect("open http only node");
-    let bin_transport = TcpBinaryRaftTransport::new(BinaryRpcConfig::enabled().with_rpc_timeout_ms(1000));
+    let bin_transport =
+        TcpBinaryRaftTransport::new(BinaryRpcConfig::enabled().with_rpc_timeout_ms(1000));
     let dial_res = bin_transport
         .send_frame(
             &http_only_node.http_addr().to_string(),
@@ -1016,8 +806,6 @@ async fn raft_binary_tcp_mux_and_metrics_e2e() {
     assert!(dial_res.is_err());
 
     http_only_node.shutdown().await.expect("shutdown http only");
-    for node in nodes {
-        node.shutdown().await.expect("shutdown node");
-    }
+    shutdown_raft_nodes(nodes).await;
     drop(dirs);
 }

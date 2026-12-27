@@ -1,5 +1,7 @@
+#[path = "common/mod.rs"]
+mod common;
+
 use std::error::Error;
-use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,26 +9,24 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use ceredb::{
-    AsyncCheckpointConfig, BackgroundMaintenanceConfig, BinaryAppendBatch, BinaryBatchConfig,
-    BinaryIndexFetch, BinaryRow, BinaryRpcConfig, BlockCacheConfig, CfLsmConfig,
-    CommitDelayConfig, DurabilityMode, GroupCommitConfig, MultiRaftCluster, MultiRaftConfig,
-    QueryResult, RaftSqlConfig, RaftSqlDatabase, RaftWalConfig, SecondaryIndexConfig,
-    SingleWalApplyConfig, SqlConfig, SqlDatabase, SqlValue, WalPreallocateConfig,
+    AsyncCheckpointConfig, BinaryAppendBatch, BinaryBatchConfig, BinaryIndexFetch, BinaryRow,
+    BinaryRpcConfig, CfLsmConfig, CommitDelayConfig, DurabilityMode, GroupCommitConfig,
+    MultiRaftCluster, MultiRaftConfig, QueryResult, RaftSqlConfig, RaftSqlDatabase, RaftWalConfig,
+    SecondaryIndexConfig, SingleWalApplyConfig, SqlConfig, SqlDatabase, SqlValue,
 };
 use chrono::Utc;
+use common::{
+    LARGE_HEX_BYTES, OUTBOX_TABLE_DDL, PG_WRITE_SMALL_TPS, PG_WRITE_TPS, XorShift64,
+    latency_avg_p99, parse_arg, rate_per_sec, split_work, tuned_lsm_config,
+};
+use serde::Serialize;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::task::JoinSet;
 
-const LARGE_HEX_BYTES: usize = 6400;
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-
-const CREATE_OUTBOX_SQL: &str = "CREATE TABLE outbox (id BIGINT NOT NULL, shard_key INT NOT NULL, txid BIGINT NOT NULL, event_type TEXT NOT NULL, record_key TEXT NULL, headers TEXT NULL, payload TEXT NOT NULL, created_at TIMESTAMP NOT NULL, PRIMARY KEY (id)) PARTITION BY RANGE (id)";
 const CREATE_PART_SQL: &str = "CREATE TABLE outbox_p_0 PARTITION OF outbox FOR VALUES FROM (0) TO (10000000)";
 const CREATE_INDEX_SQL: &str = "CREATE INDEX idx_outbox_poll ON outbox (shard_key, txid, id)";
 
-const PG_WRITE_TPS: f64 = 582.18;
-const PG_WRITE_SMALL_TPS: f64 = 543.53;
 const CF_LSM_OPT_WRITE_TPS: f64 = 794.43;
 const CF_LSM_OPT_WRITE_SMALL_TPS: f64 = 887.59;
 const RAFT_SQL_V1_WRITE_TPS: f64 = 507.93;
@@ -83,20 +83,20 @@ fn parse_args() -> Result<CliOptions, Box<dyn Error>> {
                     args.next().ok_or("missing value for --work-dir")?,
                 ));
             }
-            "--poll-rows" => opts.poll_rows = parse_usize(&mut args, "--poll-rows")?,
-            "--polls" => opts.polls = parse_usize(&mut args, "--polls")?,
-            "--poll-limit" => opts.poll_limit = parse_usize(&mut args, "--poll-limit")?,
-            "--write-tx" => opts.write_tx = parse_usize(&mut args, "--write-tx")?,
-            "--write-small-tx" => opts.write_small_tx = parse_usize(&mut args, "--write-small-tx")?,
+            "--poll-rows" => opts.poll_rows = parse_arg(&mut args, "--poll-rows")?,
+            "--polls" => opts.polls = parse_arg(&mut args, "--polls")?,
+            "--poll-limit" => opts.poll_limit = parse_arg(&mut args, "--poll-limit")?,
+            "--write-tx" => opts.write_tx = parse_arg(&mut args, "--write-tx")?,
+            "--write-small-tx" => opts.write_small_tx = parse_arg(&mut args, "--write-small-tx")?,
             "--bulk-batch-size" => {
-                opts.bulk_batch_size = parse_usize(&mut args, "--bulk-batch-size")?;
+                opts.bulk_batch_size = parse_arg(&mut args, "--bulk-batch-size")?;
             }
-            "--bulk-batches" => opts.bulk_batches = parse_usize(&mut args, "--bulk-batches")?,
-            "--clients" => opts.clients = parse_usize(&mut args, "--clients")?,
-            "--shards" => opts.shards = parse_usize(&mut args, "--shards")?,
+            "--bulk-batches" => opts.bulk_batches = parse_arg(&mut args, "--bulk-batches")?,
+            "--clients" => opts.clients = parse_arg(&mut args, "--clients")?,
+            "--shards" => opts.shards = parse_arg(&mut args, "--shards")?,
             "--async-checkpoint" => opts.async_checkpoint = true,
             "--binary-rpc" => opts.binary_rpc = true,
-            "--block-cache-mb" => opts.block_cache_mb = parse_usize(&mut args, "--block-cache-mb")?,
+            "--block-cache-mb" => opts.block_cache_mb = parse_arg(&mut args, "--block-cache-mb")?,
             "--skip-poll" => opts.skip_poll = true,
             "--skip-write" => opts.skip_write = true,
             "--smoke" => {
@@ -122,63 +122,8 @@ fn parse_args() -> Result<CliOptions, Box<dyn Error>> {
     Ok(opts)
 }
 
-fn parse_usize(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<usize, Box<dyn Error>> {
-    Ok(args
-        .next()
-        .ok_or_else(|| format!("missing value for {flag}"))?
-        .parse::<usize>()?)
-}
-
 fn create_temp_dir(work_dir: Option<&Path>) -> Result<TempDir, Box<dyn Error>> {
-    match work_dir {
-        Some(dir) => {
-            fs::create_dir_all(dir)?;
-            Ok(TempDir::new_in(dir)?)
-        }
-        None => Ok(TempDir::new()?),
-    }
-}
-
-struct XorShift64 {
-    state: u64,
-}
-
-impl XorShift64 {
-    fn new(seed: u64) -> Self {
-        Self {
-            state: if seed == 0 {
-                0x9e37_79b9_7f4a_7c15
-            } else {
-                seed
-            },
-        }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.state = x;
-        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    fn fill_json_blob(&mut self, buf: &mut String) {
-        buf.clear();
-        buf.push_str("{\"blob\":\"");
-        let mut raw = Vec::with_capacity(LARGE_HEX_BYTES * 2);
-        for _ in 0..(LARGE_HEX_BYTES / 8) {
-            let mut val = self.next_u64();
-            for _ in 0..16 {
-                raw.push(HEX_DIGITS[(val & 0x0f) as usize]);
-                val >>= 4;
-            }
-        }
-        if let Ok(text) = std::str::from_utf8(&raw) {
-            buf.push_str(text);
-        }
-        buf.push_str("\"}");
-    }
+    common::create_temp_dir(work_dir, None)
 }
 
 fn make_row(id: i64, shard_key: i32, payload: &str, created_micros: i64) -> BinaryRow {
@@ -196,30 +141,13 @@ fn make_row(id: i64, shard_key: i32, payload: &str, created_micros: i64) -> Bina
     }
 }
 
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
-    sorted[idx]
-}
-
 fn tuned_lsm(block_cache_mb: Option<usize>) -> CfLsmConfig {
     CfLsmConfig {
-        memtable_size_threshold: 16 * 1024 * 1024,
         max_level0_files: 4,
-        target_sstable_bytes: 16 * 1024 * 1024,
-        level_base_bytes: 64 * 1024 * 1024,
         level_size_multiplier: 10,
-        wal_segment_size: 16 * 1024 * 1024,
         max_retained_wal_segments: 4,
         bloom_false_positive_rate: 0.01,
-        background_maintenance: BackgroundMaintenanceConfig::enabled(),
-        wal_preallocate: WalPreallocateConfig::enabled(),
-        block_cache: block_cache_mb
-            .map(|mb| BlockCacheConfig::enabled(mb * 1024 * 1024))
-            .unwrap_or_default(),
-        ..CfLsmConfig::default()
+        ..tuned_lsm_config(16, 16, true, true, block_cache_mb)
     }
 }
 
@@ -257,7 +185,7 @@ fn tuned_raft_cfg(
     cfg
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct PollStats {
     mode: &'static str,
     polls: usize,
@@ -270,7 +198,7 @@ struct PollStats {
     cache_bytes_used: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct WriteStats {
     label: String,
     msgs: usize,
@@ -282,6 +210,42 @@ struct WriteStats {
     p99_ms: f64,
 }
 
+fn open_poll_db(
+    dir: &Path,
+    lsm: CfLsmConfig,
+    with_index: bool,
+) -> Result<SqlDatabase, Box<dyn Error>> {
+    let mut cfg = SqlConfig::column_family_lsm_with(lsm)
+        .with_group_commit(GroupCommitConfig::enabled())
+        .with_binary_batch(BinaryBatchConfig::enabled());
+    if with_index {
+        cfg = cfg.with_secondary_indexes(SecondaryIndexConfig::enabled());
+    }
+    Ok(SqlDatabase::open(dir, cfg)?)
+}
+
+fn finalize_poll_stats(
+    db: &SqlDatabase,
+    mode: &'static str,
+    mut lats: Vec<f64>,
+    total_events: usize,
+    wall_secs: f64,
+) -> Result<PollStats, Box<dyn Error>> {
+    let (avg_ms, p99_ms) = latency_avg_p99(&mut lats);
+    let cache = db.block_cache_metrics()?;
+    Ok(PollStats {
+        mode,
+        polls: lats.len(),
+        total_events,
+        avg_ms,
+        p99_ms,
+        events_per_sec: rate_per_sec(total_events, wall_secs),
+        cache_hits: cache.hits,
+        cache_misses: cache.misses,
+        cache_bytes_used: cache.bytes_used,
+    })
+}
+
 fn bench_poll_comparison(opts: &CliOptions) -> Result<Vec<PollStats>, Box<dyn Error>> {
     let mut results = Vec::new();
     let created_micros = Utc::now().timestamp_micros();
@@ -289,58 +253,47 @@ fn bench_poll_comparison(opts: &CliOptions) -> Result<Vec<PollStats>, Box<dyn Er
     let load_chunk = 256usize;
 
     let full_scan_dir = create_temp_dir(opts.work_dir.as_deref())?;
-    let full_db = SqlDatabase::open(
-        full_scan_dir.path(),
-        SqlConfig::column_family_lsm_with(tuned_lsm(None))
-            .with_group_commit(GroupCommitConfig::enabled())
-            .with_binary_batch(BinaryBatchConfig::enabled()),
-    )?;
-    full_db.execute(CREATE_OUTBOX_SQL)?;
+    let full_db = open_poll_db(full_scan_dir.path(), tuned_lsm(None), false)?;
+    full_db.execute(OUTBOX_TABLE_DDL)?;
     full_db.execute(CREATE_PART_SQL)?;
     load_poll_rows(&full_db, opts.poll_rows, load_chunk, target_shard, created_micros)?;
-    let full_stats =
-        run_sql_poll_loop(&full_db, "sql_full_scan", target_shard, opts.polls, opts.poll_limit)?;
-    results.push(full_stats);
+    results.push(run_sql_poll_loop(
+        &full_db,
+        "sql_full_scan",
+        target_shard,
+        opts.polls,
+        opts.poll_limit,
+    )?);
     drop(full_db);
 
     let idx_dir = create_temp_dir(opts.work_dir.as_deref())?;
     let mut flushed_lsm = tuned_lsm(None);
     flushed_lsm.memtable_size_threshold = 1024 * 1024;
-    let idx_db = SqlDatabase::open(
-        idx_dir.path(),
-        SqlConfig::column_family_lsm_with(flushed_lsm)
-            .with_group_commit(GroupCommitConfig::enabled())
-            .with_secondary_indexes(SecondaryIndexConfig::enabled())
-            .with_binary_batch(BinaryBatchConfig::enabled()),
-    )?;
-    idx_db.execute(CREATE_OUTBOX_SQL)?;
+    let idx_db = open_poll_db(idx_dir.path(), flushed_lsm, true)?;
+    idx_db.execute(OUTBOX_TABLE_DDL)?;
     idx_db.execute(CREATE_PART_SQL)?;
     idx_db.execute(CREATE_INDEX_SQL)?;
     load_poll_rows(&idx_db, opts.poll_rows, load_chunk, target_shard, created_micros)?;
 
-    let sql_idx_stats =
-        run_sql_poll_loop(&idx_db, "sql_index_scan", target_shard, opts.polls, opts.poll_limit)?;
-    results.push(sql_idx_stats);
-
-    let bin_idx_stats = run_binary_poll_loop(
+    results.push(run_sql_poll_loop(
+        &idx_db,
+        "sql_index_scan",
+        target_shard,
+        opts.polls,
+        opts.poll_limit,
+    )?);
+    results.push(run_binary_poll_loop(
         &idx_db,
         "binary_index_fetch",
         target_shard,
         opts.polls,
         opts.poll_limit,
-    )?;
-    results.push(bin_idx_stats);
+    )?);
     drop(idx_db);
 
     let mut cached_lsm = tuned_lsm(Some(opts.block_cache_mb));
     cached_lsm.memtable_size_threshold = 1024 * 1024;
-    let cached_db = SqlDatabase::open(
-        idx_dir.path(),
-        SqlConfig::column_family_lsm_with(cached_lsm)
-            .with_group_commit(GroupCommitConfig::enabled())
-            .with_secondary_indexes(SecondaryIndexConfig::enabled())
-            .with_binary_batch(BinaryBatchConfig::enabled()),
-    )?;
+    let cached_db = open_poll_db(idx_dir.path(), cached_lsm, true)?;
 
     let _ = run_sql_poll_loop(
         &cached_db,
@@ -349,15 +302,13 @@ fn bench_poll_comparison(opts: &CliOptions) -> Result<Vec<PollStats>, Box<dyn Er
         opts.polls,
         opts.poll_limit,
     )?;
-    let sql_cached_stats = run_sql_poll_loop(
+    results.push(run_sql_poll_loop(
         &cached_db,
         "sql_index_scan_cached",
         target_shard,
         opts.polls,
         opts.poll_limit,
-    )?;
-    results.push(sql_cached_stats);
-
+    )?);
     let _ = run_binary_poll_loop(
         &cached_db,
         "binary_index_fetch_cached",
@@ -365,14 +316,13 @@ fn bench_poll_comparison(opts: &CliOptions) -> Result<Vec<PollStats>, Box<dyn Er
         opts.polls,
         opts.poll_limit,
     )?;
-    let bin_cached_stats = run_binary_poll_loop(
+    results.push(run_binary_poll_loop(
         &cached_db,
         "binary_index_fetch_cached",
         target_shard,
         opts.polls,
         opts.poll_limit,
-    )?;
-    results.push(bin_cached_stats);
+    )?);
     Ok(results)
 }
 
@@ -416,23 +366,7 @@ fn run_binary_poll_loop(
         }
     }
     let wall_secs = wall_start.elapsed().as_secs_f64();
-    lats.sort_by(|a, b| a.total_cmp(b));
-    let cache = db.block_cache_metrics()?;
-    Ok(PollStats {
-        mode,
-        polls: lats.len(),
-        total_events,
-        avg_ms: lats.iter().sum::<f64>() / lats.len().max(1) as f64,
-        p99_ms: percentile(&lats, 0.99),
-        events_per_sec: if wall_secs > 0.0 {
-            total_events as f64 / wall_secs
-        } else {
-            0.0
-        },
-        cache_hits: cache.hits,
-        cache_misses: cache.misses,
-        cache_bytes_used: cache.bytes_used,
-    })
+    finalize_poll_stats(db, mode, lats, total_events, wall_secs)
 }
 
 fn load_poll_rows(
@@ -497,28 +431,11 @@ fn run_sql_poll_loop(
         }
     }
     let wall_secs = wall_start.elapsed().as_secs_f64();
-    lats.sort_by(|a, b| a.total_cmp(b));
-    let cache = db.block_cache_metrics()?;
-    Ok(PollStats {
-        mode,
-        polls: lats.len(),
-        total_events,
-        avg_ms: lats.iter().sum::<f64>() / lats.len().max(1) as f64,
-        p99_ms: percentile(&lats, 0.99),
-        events_per_sec: if wall_secs > 0.0 {
-            total_events as f64 / wall_secs
-        } else {
-            0.0
-        },
-        cache_hits: cache.hits,
-        cache_misses: cache.misses,
-        cache_bytes_used: cache.bytes_used,
-    })
+    finalize_poll_stats(db, mode, lats, total_events, wall_secs)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn bench_single_raft(
-    opts: &CliOptions,
+struct WriteScenario {
+    multi_raft: bool,
     durability: DurabilityMode,
     large_payload: bool,
     async_checkpoint: bool,
@@ -527,56 +444,39 @@ async fn bench_single_raft(
     batch_rows: usize,
     total_batches: usize,
     label: String,
-) -> Result<WriteStats, Box<dyn Error>> {
-    let mut dirs = Vec::new();
-    let mut nodes = Vec::new();
-    let mut members = std::collections::BTreeMap::new();
-    for node_id in 1u64..=3 {
-        let dir = create_temp_dir(opts.work_dir.as_deref())?;
-        let mut cfg = tuned_raft_cfg(
-            node_id,
-            durability,
-            500,
-            async_checkpoint,
-            binary_rpc,
-            block_cache_mb,
-        );
-        cfg.election_timeout_min_ms = if node_id == 1 { 120 } else { 240 };
-        cfg.election_timeout_max_ms = if node_id == 1 { 200 } else { 360 };
-        let db = Arc::new(RaftSqlDatabase::open(dir.path(), cfg).await?);
-        members.insert(node_id, db.http_addr().to_string());
-        dirs.push(dir);
-        nodes.push(db);
-    }
-    nodes[0].initialize_cluster(members).await?;
-    let leader_id = nodes[0].wait_for_leader(Duration::from_secs(10)).await?;
-    for node in &nodes {
-        node.wait_for_leader(Duration::from_secs(10)).await?;
-    }
-    let leader = nodes
-        .iter()
-        .find(|n| n.node_id() == leader_id)
-        .cloned()
-        .ok_or("missing leader node")?;
+}
 
-    leader.execute_async(CREATE_OUTBOX_SQL).await?;
-    leader.execute_async(CREATE_PART_SQL).await?;
-    leader.execute_async(CREATE_INDEX_SQL).await?;
-
+async fn run_write_clients<F, Fut>(
+    clients: usize,
+    large_payload: bool,
+    batch_rows: usize,
+    total_batches: usize,
+    seed_base: u64,
+    label: String,
+    shard_fn: impl Fn(usize) -> i32,
+    append_fn: F,
+) -> Result<WriteStats, Box<dyn Error>>
+where
+    F: Fn(i32, BinaryAppendBatch) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
+{
+    let append_fn = Arc::new(append_fn);
     let next_id = Arc::new(AtomicI64::new(1));
     let created_micros = Utc::now().timestamp_micros();
-    let payload_len = if large_payload { LARGE_HEX_BYTES * 2 + 12 } else { 2 };
-    let base = total_batches / opts.clients;
-    let rem = total_batches % opts.clients;
+    let payload_len = if large_payload {
+        LARGE_HEX_BYTES * 2 + 12
+    } else {
+        2
+    };
     let mut join_set = JoinSet::new();
     let wall_start = Instant::now();
-    for client_idx in 0..opts.clients {
-        let count = base + usize::from(client_idx < rem);
-        let leader_ref = Arc::clone(&leader);
+    for client_idx in 0..clients {
+        let count = split_work(total_batches, clients, client_idx);
         let id_gen = Arc::clone(&next_id);
-        let shard = ((client_idx % 8) + 1) as i32;
+        let append = Arc::clone(&append_fn);
+        let shard = shard_fn(client_idx);
         join_set.spawn(async move {
-            let mut rng = XorShift64::new(0xfeed_face_0000_0000u64 ^ (client_idx as u64 + 1));
+            let mut rng = XorShift64::new(seed_base ^ (client_idx as u64 + 1));
             let mut payload = if large_payload {
                 String::with_capacity(payload_len)
             } else {
@@ -593,13 +493,14 @@ async fn bench_single_raft(
                     rows.push(make_row(id, shard, &payload, created_micros));
                 }
                 let t0 = Instant::now();
-                leader_ref
-                    .append_binary_batch_async(BinaryAppendBatch {
+                append(
+                    shard,
+                    BinaryAppendBatch {
                         table: "outbox".to_string(),
                         rows,
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
+                    },
+                )
+                .await?;
                 lats.push(t0.elapsed().as_secs_f64() * 1000.0);
             }
             Ok::<Vec<f64>, String>(lats)
@@ -611,11 +512,7 @@ async fn bench_single_raft(
         all_lats.extend(res??);
     }
     let wall_secs = wall_start.elapsed().as_secs_f64();
-    for node in nodes {
-        node.shutdown().await?;
-    }
-    drop(dirs);
-    all_lats.sort_by(|a, b| a.total_cmp(b));
+    let (avg_ms, p99_ms) = latency_avg_p99(&mut all_lats);
     let msgs = total_batches * batch_rows;
     let payload_bytes = msgs * payload_len;
     Ok(WriteStats {
@@ -623,125 +520,277 @@ async fn bench_single_raft(
         msgs,
         payload_bytes,
         wall_secs,
-        msg_per_sec: if wall_secs > 0.0 {
-            msgs as f64 / wall_secs
-        } else {
-            0.0
-        },
+        msg_per_sec: rate_per_sec(msgs, wall_secs),
         mb_per_sec: if wall_secs > 0.0 {
             payload_bytes as f64 / (1024.0 * 1024.0) / wall_secs
         } else {
             0.0
         },
-        avg_ms: all_lats.iter().sum::<f64>() / all_lats.len().max(1) as f64,
-        p99_ms: percentile(&all_lats, 0.99),
+        avg_ms,
+        p99_ms,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn bench_multi_raft(
+async fn run_write_scenario(
     opts: &CliOptions,
-    durability: DurabilityMode,
-    large_payload: bool,
-    async_checkpoint: bool,
-    binary_rpc: bool,
-    block_cache_mb: Option<usize>,
-    batch_rows: usize,
-    total_batches: usize,
-    label: String,
+    scenario: WriteScenario,
 ) -> Result<WriteStats, Box<dyn Error>> {
-    let dir = create_temp_dir(opts.work_dir.as_deref())?;
-    let cfg = MultiRaftConfig::enabled(
-        opts.shards,
-        3,
-        tuned_raft_cfg(
-            1,
-            durability,
-            500,
-            async_checkpoint,
-            binary_rpc,
-            block_cache_mb,
-        ),
-    );
-    let cluster = Arc::new(MultiRaftCluster::start(dir.path(), cfg).await?);
-    cluster.execute_ddl_all_shards(CREATE_OUTBOX_SQL).await?;
-    cluster.execute_ddl_all_shards(CREATE_PART_SQL).await?;
-    cluster.execute_ddl_all_shards(CREATE_INDEX_SQL).await?;
-
-    let next_id = Arc::new(AtomicI64::new(1));
-    let created_micros = Utc::now().timestamp_micros();
-    let payload_len = if large_payload { LARGE_HEX_BYTES * 2 + 12 } else { 2 };
-    let base = total_batches / opts.clients;
-    let rem = total_batches % opts.clients;
-    let mut join_set = JoinSet::new();
-    let wall_start = Instant::now();
-    for client_idx in 0..opts.clients {
-        let count = base + usize::from(client_idx < rem);
-        let cluster_ref = Arc::clone(&cluster);
-        let id_gen = Arc::clone(&next_id);
-        let shard_key = client_idx as i64;
-        join_set.spawn(async move {
-            let mut rng = XorShift64::new(0xdead_beef_0000_0000u64 ^ (client_idx as u64 + 1));
-            let mut payload = if large_payload {
-                String::with_capacity(payload_len)
-            } else {
-                "{}".to_string()
-            };
-            let mut lats = Vec::with_capacity(count);
-            for _ in 0..count {
-                let mut rows = Vec::with_capacity(batch_rows);
-                for _ in 0..batch_rows {
-                    if large_payload {
-                        rng.fill_json_blob(&mut payload);
-                    }
-                    let id = id_gen.fetch_add(1, Ordering::Relaxed);
-                    rows.push(make_row(id, shard_key as i32, &payload, created_micros));
+    if !scenario.multi_raft {
+        let mut dirs = Vec::new();
+        let mut nodes = Vec::new();
+        let mut members = std::collections::BTreeMap::new();
+        for node_id in 1u64..=3 {
+            let dir = create_temp_dir(opts.work_dir.as_deref())?;
+            let mut cfg = tuned_raft_cfg(
+                node_id,
+                scenario.durability,
+                500,
+                scenario.async_checkpoint,
+                scenario.binary_rpc,
+                scenario.block_cache_mb,
+            );
+            cfg.election_timeout_min_ms = if node_id == 1 { 120 } else { 240 };
+            cfg.election_timeout_max_ms = if node_id == 1 { 200 } else { 360 };
+            let db = Arc::new(RaftSqlDatabase::open(dir.path(), cfg).await?);
+            members.insert(node_id, db.http_addr().to_string());
+            dirs.push(dir);
+            nodes.push(db);
+        }
+        nodes[0].initialize_cluster(members).await?;
+        let leader_id = nodes[0].wait_for_leader(Duration::from_secs(10)).await?;
+        for node in &nodes {
+            node.wait_for_leader(Duration::from_secs(10)).await?;
+        }
+        let leader = nodes
+            .iter()
+            .find(|n| n.node_id() == leader_id)
+            .cloned()
+            .ok_or("missing leader node")?;
+        leader.execute_async(OUTBOX_TABLE_DDL).await?;
+        leader.execute_async(CREATE_PART_SQL).await?;
+        leader.execute_async(CREATE_INDEX_SQL).await?;
+        let leader_ref = Arc::clone(&leader);
+        let stats = run_write_clients(
+            opts.clients,
+            scenario.large_payload,
+            scenario.batch_rows,
+            scenario.total_batches,
+            0xfeed_face_0000_0000u64,
+            scenario.label,
+            |client_idx| ((client_idx % 8) + 1) as i32,
+            move |_shard, batch| {
+                let db = Arc::clone(&leader_ref);
+                async move {
+                    db.append_binary_batch_async(batch)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
                 }
-                let t0 = Instant::now();
-                cluster_ref
-                    .append_binary_batch(
-                        shard_key,
-                        BinaryAppendBatch {
-                            table: "outbox".to_string(),
-                            rows,
-                        },
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                lats.push(t0.elapsed().as_secs_f64() * 1000.0);
-            }
-            Ok::<Vec<f64>, String>(lats)
-        });
+            },
+        )
+        .await?;
+        drop(leader);
+        for node in nodes {
+            node.shutdown().await?;
+        }
+        drop(dirs);
+        Ok(stats)
+    } else {
+        let dir = create_temp_dir(opts.work_dir.as_deref())?;
+        let cfg = MultiRaftConfig::enabled(
+            opts.shards,
+            3,
+            tuned_raft_cfg(
+                1,
+                scenario.durability,
+                500,
+                scenario.async_checkpoint,
+                scenario.binary_rpc,
+                scenario.block_cache_mb,
+            ),
+        );
+        let cluster = Arc::new(MultiRaftCluster::start(dir.path(), cfg).await?);
+        cluster.execute_ddl_all_shards(OUTBOX_TABLE_DDL).await?;
+        cluster.execute_ddl_all_shards(CREATE_PART_SQL).await?;
+        cluster.execute_ddl_all_shards(CREATE_INDEX_SQL).await?;
+        let cluster_ref = Arc::clone(&cluster);
+        let stats = run_write_clients(
+            opts.clients,
+            scenario.large_payload,
+            scenario.batch_rows,
+            scenario.total_batches,
+            0xdead_beef_0000_0000u64,
+            scenario.label,
+            |client_idx| client_idx as i32,
+            move |shard, batch| {
+                let c = Arc::clone(&cluster_ref);
+                async move {
+                    c.append_binary_batch(shard as i64, batch)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+            },
+        )
+        .await?;
+        let cluster = Arc::try_unwrap(cluster).map_err(|_| "cluster Arc still shared")?;
+        cluster.shutdown().await?;
+        Ok(stats)
     }
+}
 
-    let mut all_lats = Vec::with_capacity(total_batches);
-    while let Some(res) = join_set.join_next().await {
-        all_lats.extend(res??);
-    }
-    let wall_secs = wall_start.elapsed().as_secs_f64();
-    let cluster = Arc::try_unwrap(cluster).map_err(|_| "cluster Arc still shared")?;
-    cluster.shutdown().await?;
-    all_lats.sort_by(|a, b| a.total_cmp(b));
-    let msgs = total_batches * batch_rows;
-    let payload_bytes = msgs * payload_len;
-    Ok(WriteStats {
-        label,
-        msgs,
-        payload_bytes,
-        wall_secs,
-        msg_per_sec: if wall_secs > 0.0 {
-            msgs as f64 / wall_secs
-        } else {
-            0.0
+fn write_scenarios(opts: &CliOptions) -> Vec<WriteScenario> {
+    let s = opts.shards;
+    let b = opts.bulk_batch_size;
+    let n = opts.bulk_batches;
+    let ac = opts.async_checkpoint;
+    let br = opts.binary_rpc;
+    let cache = Some(opts.block_cache_mb);
+    vec![
+        WriteScenario {
+            multi_raft: false,
+            durability: DurabilityMode::Fsync,
+            large_payload: false,
+            async_checkpoint: ac,
+            binary_rpc: br,
+            block_cache_mb: None,
+            batch_rows: 1,
+            total_batches: opts.write_small_tx,
+            label: "1-raft single-wal fsync small 1r".to_string(),
         },
-        mb_per_sec: if wall_secs > 0.0 {
-            payload_bytes as f64 / (1024.0 * 1024.0) / wall_secs
-        } else {
-            0.0
+        WriteScenario {
+            multi_raft: false,
+            durability: DurabilityMode::QuorumMemory,
+            large_payload: false,
+            async_checkpoint: ac,
+            binary_rpc: br,
+            block_cache_mb: None,
+            batch_rows: 1,
+            total_batches: opts.write_small_tx,
+            label: "1-raft single-wal qmem small 1r".to_string(),
         },
-        avg_ms: all_lats.iter().sum::<f64>() / all_lats.len().max(1) as f64,
-        p99_ms: percentile(&all_lats, 0.99),
-    })
+        WriteScenario {
+            multi_raft: false,
+            durability: DurabilityMode::Fsync,
+            large_payload: true,
+            async_checkpoint: ac,
+            binary_rpc: br,
+            block_cache_mb: None,
+            batch_rows: 1,
+            total_batches: opts.write_tx,
+            label: "1-raft single-wal fsync 12.8k 1r".to_string(),
+        },
+        WriteScenario {
+            multi_raft: true,
+            durability: DurabilityMode::Fsync,
+            large_payload: false,
+            async_checkpoint: ac,
+            binary_rpc: br,
+            block_cache_mb: None,
+            batch_rows: 1,
+            total_batches: opts.write_small_tx,
+            label: format!("{s}-raft single-wal fsync small 1r"),
+        },
+        WriteScenario {
+            multi_raft: true,
+            durability: DurabilityMode::QuorumMemory,
+            large_payload: false,
+            async_checkpoint: ac,
+            binary_rpc: br,
+            block_cache_mb: None,
+            batch_rows: 1,
+            total_batches: opts.write_small_tx,
+            label: format!("{s}-raft single-wal qmem small 1r"),
+        },
+        WriteScenario {
+            multi_raft: true,
+            durability: DurabilityMode::QuorumMemory,
+            large_payload: false,
+            async_checkpoint: false,
+            binary_rpc: br,
+            block_cache_mb: None,
+            batch_rows: b,
+            total_batches: n,
+            label: format!("{s}-raft single-wal qmem small {b}r"),
+        },
+        WriteScenario {
+            multi_raft: true,
+            durability: DurabilityMode::QuorumMemory,
+            large_payload: true,
+            async_checkpoint: false,
+            binary_rpc: br,
+            block_cache_mb: None,
+            batch_rows: b,
+            total_batches: n / 4,
+            label: format!("{s}-raft single-wal qmem 12.8k {b}r"),
+        },
+        WriteScenario {
+            multi_raft: true,
+            durability: DurabilityMode::QuorumMemory,
+            large_payload: false,
+            async_checkpoint: true,
+            binary_rpc: br,
+            block_cache_mb: None,
+            batch_rows: b,
+            total_batches: n,
+            label: format!("{s}-raft qmem small {b}r async-ckpt"),
+        },
+        WriteScenario {
+            multi_raft: true,
+            durability: DurabilityMode::QuorumMemory,
+            large_payload: true,
+            async_checkpoint: true,
+            binary_rpc: br,
+            block_cache_mb: None,
+            batch_rows: b,
+            total_batches: n / 4,
+            label: format!("{s}-raft qmem 12.8k {b}r async-ckpt"),
+        },
+        WriteScenario {
+            multi_raft: false,
+            durability: DurabilityMode::QuorumMemory,
+            large_payload: false,
+            async_checkpoint: true,
+            binary_rpc: true,
+            block_cache_mb: cache,
+            batch_rows: 1,
+            total_batches: opts.write_small_tx,
+            label: "1-raft qmem small 1r bin+cache".to_string(),
+        },
+        WriteScenario {
+            multi_raft: true,
+            durability: DurabilityMode::QuorumMemory,
+            large_payload: false,
+            async_checkpoint: true,
+            binary_rpc: true,
+            block_cache_mb: cache,
+            batch_rows: 1,
+            total_batches: opts.write_small_tx,
+            label: format!("{s}-raft qmem small 1r bin+cache"),
+        },
+        WriteScenario {
+            multi_raft: true,
+            durability: DurabilityMode::QuorumMemory,
+            large_payload: false,
+            async_checkpoint: true,
+            binary_rpc: true,
+            block_cache_mb: cache,
+            batch_rows: b,
+            total_batches: n,
+            label: format!("{s}-raft qmem small {b}r bin+cache"),
+        },
+        WriteScenario {
+            multi_raft: true,
+            durability: DurabilityMode::QuorumMemory,
+            large_payload: true,
+            async_checkpoint: true,
+            binary_rpc: true,
+            block_cache_mb: cache,
+            batch_rows: b,
+            total_batches: n / 4,
+            label: format!("{s}-raft qmem 12.8k {b}r bin+cache"),
+        },
+    ]
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -780,206 +829,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             opts.clients, opts.shards
         );
         rt.block_on(async {
-            write_results.push(
-                bench_single_raft(
-                    &opts,
-                    DurabilityMode::Fsync,
-                    false,
-                    opts.async_checkpoint,
-                    opts.binary_rpc,
-                    None,
-                    1,
-                    opts.write_small_tx,
-                    "1-raft single-wal fsync small 1r".to_string(),
-                )
-                .await?,
-            );
-            write_results.push(
-                bench_single_raft(
-                    &opts,
-                    DurabilityMode::QuorumMemory,
-                    false,
-                    opts.async_checkpoint,
-                    opts.binary_rpc,
-                    None,
-                    1,
-                    opts.write_small_tx,
-                    "1-raft single-wal qmem small 1r".to_string(),
-                )
-                .await?,
-            );
-            write_results.push(
-                bench_single_raft(
-                    &opts,
-                    DurabilityMode::Fsync,
-                    true,
-                    opts.async_checkpoint,
-                    opts.binary_rpc,
-                    None,
-                    1,
-                    opts.write_tx,
-                    "1-raft single-wal fsync 12.8k 1r".to_string(),
-                )
-                .await?,
-            );
-            write_results.push(
-                bench_multi_raft(
-                    &opts,
-                    DurabilityMode::Fsync,
-                    false,
-                    opts.async_checkpoint,
-                    opts.binary_rpc,
-                    None,
-                    1,
-                    opts.write_small_tx,
-                    format!("{}-raft single-wal fsync small 1r", opts.shards),
-                )
-                .await?,
-            );
-            write_results.push(
-                bench_multi_raft(
-                    &opts,
-                    DurabilityMode::QuorumMemory,
-                    false,
-                    opts.async_checkpoint,
-                    opts.binary_rpc,
-                    None,
-                    1,
-                    opts.write_small_tx,
-                    format!("{}-raft single-wal qmem small 1r", opts.shards),
-                )
-                .await?,
-            );
-            write_results.push(
-                bench_multi_raft(
-                    &opts,
-                    DurabilityMode::QuorumMemory,
-                    false,
-                    false,
-                    opts.binary_rpc,
-                    None,
-                    opts.bulk_batch_size,
-                    opts.bulk_batches,
-                    format!(
-                        "{}-raft single-wal qmem small {}r",
-                        opts.shards, opts.bulk_batch_size
-                    ),
-                )
-                .await?,
-            );
-            write_results.push(
-                bench_multi_raft(
-                    &opts,
-                    DurabilityMode::QuorumMemory,
-                    true,
-                    false,
-                    opts.binary_rpc,
-                    None,
-                    opts.bulk_batch_size,
-                    opts.bulk_batches / 4,
-                    format!(
-                        "{}-raft single-wal qmem 12.8k {}r",
-                        opts.shards, opts.bulk_batch_size
-                    ),
-                )
-                .await?,
-            );
-            write_results.push(
-                bench_multi_raft(
-                    &opts,
-                    DurabilityMode::QuorumMemory,
-                    false,
-                    true,
-                    opts.binary_rpc,
-                    None,
-                    opts.bulk_batch_size,
-                    opts.bulk_batches,
-                    format!(
-                        "{}-raft qmem small {}r async-ckpt",
-                        opts.shards, opts.bulk_batch_size
-                    ),
-                )
-                .await?,
-            );
-            write_results.push(
-                bench_multi_raft(
-                    &opts,
-                    DurabilityMode::QuorumMemory,
-                    true,
-                    true,
-                    opts.binary_rpc,
-                    None,
-                    opts.bulk_batch_size,
-                    opts.bulk_batches / 4,
-                    format!(
-                        "{}-raft qmem 12.8k {}r async-ckpt",
-                        opts.shards, opts.bulk_batch_size
-                    ),
-                )
-                .await?,
-            );
-            write_results.push(
-                bench_single_raft(
-                    &opts,
-                    DurabilityMode::QuorumMemory,
-                    false,
-                    true,
-                    true,
-                    Some(opts.block_cache_mb),
-                    1,
-                    opts.write_small_tx,
-                    "1-raft qmem small 1r bin+cache".to_string(),
-                )
-                .await?,
-            );
-            write_results.push(
-                bench_multi_raft(
-                    &opts,
-                    DurabilityMode::QuorumMemory,
-                    false,
-                    true,
-                    true,
-                    Some(opts.block_cache_mb),
-                    1,
-                    opts.write_small_tx,
-                    format!("{}-raft qmem small 1r bin+cache", opts.shards),
-                )
-                .await?,
-            );
-            write_results.push(
-                bench_multi_raft(
-                    &opts,
-                    DurabilityMode::QuorumMemory,
-                    false,
-                    true,
-                    true,
-                    Some(opts.block_cache_mb),
-                    opts.bulk_batch_size,
-                    opts.bulk_batches,
-                    format!(
-                        "{}-raft qmem small {}r bin+cache",
-                        opts.shards, opts.bulk_batch_size
-                    ),
-                )
-                .await?,
-            );
-            write_results.push(
-                bench_multi_raft(
-                    &opts,
-                    DurabilityMode::QuorumMemory,
-                    true,
-                    true,
-                    true,
-                    Some(opts.block_cache_mb),
-                    opts.bulk_batch_size,
-                    opts.bulk_batches / 4,
-                    format!(
-                        "{}-raft qmem 12.8k {}r bin+cache",
-                        opts.shards, opts.bulk_batch_size
-                    ),
-                )
-                .await?,
-            );
+            for scenario in write_scenarios(&opts) {
+                write_results.push(run_write_scenario(&opts, scenario).await?);
+            }
             Ok::<(), Box<dyn Error>>(())
         })?;
 
@@ -1003,27 +855,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!(
         "JSON_OUTPUT={}",
         json!({
-            "poll_results": poll_results.iter().map(|s| json!({
-                "mode": s.mode,
-                "polls": s.polls,
-                "total_events": s.total_events,
-                "avg_ms": s.avg_ms,
-                "p99_ms": s.p99_ms,
-                "events_per_sec": s.events_per_sec,
-                "cache_hits": s.cache_hits,
-                "cache_misses": s.cache_misses,
-                "cache_bytes_used": s.cache_bytes_used,
-            })).collect::<Vec<_>>(),
-            "write_results": write_results.iter().map(|s| json!({
-                "label": s.label,
-                "msgs": s.msgs,
-                "payload_bytes": s.payload_bytes,
-                "wall_secs": s.wall_secs,
-                "msg_per_sec": s.msg_per_sec,
-                "mb_per_sec": s.mb_per_sec,
-                "avg_ms": s.avg_ms,
-                "p99_ms": s.p99_ms,
-            })).collect::<Vec<_>>(),
+            "poll_results": poll_results,
+            "write_results": write_results,
         })
     );
     Ok(())

@@ -1,22 +1,37 @@
-use std::{borrow::Cow, ops::RangeBounds};
+use std::{borrow::Cow, future::Future, ops::RangeBounds, path::Path, task::Poll};
 
 use ceredb::{
-    DocumentId, FtsIndex, FtsQuery, KV2,
+    Bm25Config, FtsIndex, FtsQuery, KV2,
     api::api::{AsyncKVEngine, BatchOperation},
     error::DBError,
     storage::{config::StorageConfig, manifest_codec::ManifestManager},
 };
-use tempfile::TempDir;
 use tokio::sync::oneshot;
 
-async fn open() -> (FtsIndex<KV2>, TempDir) {
-    let directory = tempfile::tempdir().unwrap();
-    let engine = KV2::open_with_defaults(directory.path()).await.unwrap();
-    (FtsIndex::open(engine).await.unwrap(), directory)
+use crate::common::{doc_id as id, open_temp_fts as open};
+
+async fn reopen_fts(path: &Path, config: StorageConfig) -> FtsIndex<KV2> {
+    let engine = KV2::open(path, config).await.unwrap();
+    FtsIndex::open(engine).await.unwrap()
 }
 
-fn id(value: &str) -> DocumentId {
-    DocumentId::new(value).unwrap()
+async fn search_ids<E: AsyncKVEngine>(index: &FtsIndex<E>, query: FtsQuery, limit: usize) -> Vec<String> {
+    index
+        .search(query, limit)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|hit| hit.id.as_str().to_string())
+        .collect()
+}
+
+async fn poll_once_pending<F: Future>(future: F) {
+    let mut pinned = Box::pin(future);
+    std::future::poll_fn(|cx| {
+        assert!(matches!(pinned.as_mut().poll(cx), Poll::Pending));
+        Poll::Ready(())
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -72,23 +87,17 @@ async fn and_or_sort_limit_overwrite_delete_and_reopen() {
         .put_document(id("m"), b"blue green".to_vec())
         .await
         .unwrap();
-    let and = index
-        .search(FtsQuery::And(vec!["red".into(), "blue".into()]), 10)
-        .await
-        .unwrap();
     assert_eq!(
-        and.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
+        search_ids(&index, FtsQuery::And(vec!["red".into(), "blue".into()]), 10).await,
         vec!["z"]
     );
-    let or = index
-        .search(
+    assert_eq!(
+        search_ids(
+            &index,
             FtsQuery::Or(vec!["red".into(), "blue".into(), "red".into()]),
             2,
         )
-        .await
-        .unwrap();
-    assert_eq!(
-        or.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
+        .await,
         vec!["a", "m"]
     );
     assert!(
@@ -110,29 +119,20 @@ async fn and_or_sort_limit_overwrite_delete_and_reopen() {
         .put_document(id("z"), b"amber".to_vec())
         .await
         .unwrap();
-    let blue = index
-        .search(FtsQuery::And(vec!["blue".into()]), 10)
-        .await
-        .unwrap();
     assert_eq!(
-        blue.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
+        search_ids(&index, FtsQuery::And(vec!["blue".into()]), 10).await,
         vec!["m"]
     );
     drop(index);
-    let engine = KV2::open_with_defaults(directory.path()).await.unwrap();
-    let mut reopened = FtsIndex::open(engine).await.unwrap();
+    let mut reopened = reopen_fts(directory.path(), StorageConfig::default()).await;
     assert_eq!(
         reopened.get_document(&id("z")).await.unwrap(),
         Some(b"amber".to_vec())
     );
     assert!(reopened.delete_document(&id("a")).await.unwrap());
     assert!(!reopened.delete_document(&id("a")).await.unwrap());
-    let green = reopened
-        .search(FtsQuery::Or(vec!["green".into()]), 10)
-        .await
-        .unwrap();
     assert_eq!(
-        green.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
+        search_ids(&reopened, FtsQuery::Or(vec!["green".into()]), 10).await,
         vec!["m"]
     );
 }
@@ -507,30 +507,15 @@ impl AsyncKVEngine for CommittedBatchGate {
 
 #[tokio::test(flavor = "current_thread")]
 async fn canceled_admitted_insert_is_settled_before_followup_reads_and_writes() {
-    use std::future::poll_fn;
-    use std::task::Poll;
-
-    let directory = tempfile::tempdir().unwrap();
-    let engine = KV2::open_with_defaults(directory.path()).await.unwrap();
-    let mut index = FtsIndex::open(engine).await.unwrap();
-    let mut canceled = Box::pin(index.put_document(id("a"), b"common".to_vec()));
-    poll_fn(|cx| {
-        assert!(matches!(canceled.as_mut().poll(cx), Poll::Pending));
-        Poll::Ready(())
-    })
-    .await;
-    drop(canceled);
+    let (mut index, _) = open().await;
+    poll_once_pending(index.put_document(id("a"), b"common".to_vec())).await;
 
     index
         .put_document(id("b"), b"common".to_vec())
         .await
         .unwrap();
     let hits = index
-        .search_ranked(
-            FtsQuery::Or(vec!["common".into()]),
-            10,
-            ceredb::Bm25Config::default(),
-        )
+        .search_ranked(FtsQuery::Or(vec!["common".into()]), 10, Bm25Config::default())
         .await
         .unwrap();
     assert_eq!(
@@ -544,14 +529,9 @@ async fn canceled_admitted_insert_is_settled_before_followup_reads_and_writes() 
         Some(b"common".to_vec())
     );
 
-    let engine = index.into_inner();
-    let index = FtsIndex::open(engine).await.unwrap();
+    let mut index = FtsIndex::open(index.into_inner()).await.unwrap();
     let reopened = index
-        .search_ranked(
-            FtsQuery::Or(vec!["common".into()]),
-            10,
-            ceredb::Bm25Config::default(),
-        )
+        .search_ranked(FtsQuery::Or(vec!["common".into()]), 10, Bm25Config::default())
         .await
         .unwrap();
     assert_eq!(reopened.len(), 2);
@@ -561,25 +541,14 @@ async fn canceled_admitted_insert_is_settled_before_followup_reads_and_writes() 
             .all(|hit| (hit.score - expected).abs() < 1e-12)
     );
 
-    let mut index = index;
     let deleted_id = id("a");
-    let mut canceled_delete = Box::pin(index.delete_document(&deleted_id));
-    poll_fn(|cx| {
-        assert!(matches!(canceled_delete.as_mut().poll(cx), Poll::Pending));
-        Poll::Ready(())
-    })
-    .await;
-    drop(canceled_delete);
+    poll_once_pending(index.delete_document(&deleted_id)).await;
     index
         .put_document(id("c"), b"common".to_vec())
         .await
         .unwrap();
     let after_delete = index
-        .search_ranked(
-            FtsQuery::Or(vec!["common".into()]),
-            10,
-            ceredb::Bm25Config::default(),
-        )
+        .search_ranked(FtsQuery::Or(vec!["common".into()]), 10, Bm25Config::default())
         .await
         .unwrap();
     assert_eq!(
@@ -595,22 +564,9 @@ async fn canceled_admitted_insert_is_settled_before_followup_reads_and_writes() 
             .all(|hit| (hit.score - expected).abs() < 1e-12)
     );
 
-    let mut canceled_query_write = Box::pin(index.put_document(id("d"), b"common".to_vec()));
-    poll_fn(|cx| {
-        assert!(matches!(
-            canceled_query_write.as_mut().poll(cx),
-            Poll::Pending
-        ));
-        Poll::Ready(())
-    })
-    .await;
-    drop(canceled_query_write);
+    poll_once_pending(index.put_document(id("d"), b"common".to_vec())).await;
     let after_query = index
-        .search_ranked(
-            FtsQuery::Or(vec!["common".into()]),
-            10,
-            ceredb::Bm25Config::default(),
-        )
+        .search_ranked(FtsQuery::Or(vec!["common".into()]), 10, Bm25Config::default())
         .await
         .unwrap();
     assert_eq!(

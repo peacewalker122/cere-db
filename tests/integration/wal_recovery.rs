@@ -1,14 +1,23 @@
 use ceredb::{KV2, api::api::AsyncKVEngine, storage::config::StorageConfig};
 
-#[tokio::test]
-async fn flush_and_rotation_preserve_updates_and_tombstones_after_repeated_restarts() {
-    let directory = tempfile::tempdir().unwrap();
-    let config = StorageConfig {
-        memtable_size_threshold: 32,
-        wal_segment_size: 180,
+use crate::common::assert_kv_get;
+
+fn flush_config(memtable_size_threshold: u64, wal_segment_size: Option<u64>) -> StorageConfig {
+    let mut cfg = StorageConfig {
+        memtable_size_threshold,
         max_level0_files: usize::MAX,
         ..StorageConfig::default()
     };
+    if let Some(size) = wal_segment_size {
+        cfg.wal_segment_size = size;
+    }
+    cfg
+}
+
+#[tokio::test]
+async fn flush_and_rotation_preserve_updates_and_tombstones_after_repeated_restarts() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = flush_config(32, Some(180));
     {
         let mut database = KV2::open(directory.path(), config.clone()).await.unwrap();
         database.put(b"keep".to_vec(), vec![1; 40]).await.unwrap();
@@ -18,22 +27,16 @@ async fn flush_and_rotation_preserve_updates_and_tombstones_after_repeated_resta
     }
     for value in 4..=6 {
         let mut database = KV2::open(directory.path(), config.clone()).await.unwrap();
-        assert_eq!(
-            database.get(b"keep").await.unwrap().unwrap().as_ref(),
-            &vec![value - 1; 40]
-        );
-        assert!(database.get(b"remove").await.unwrap().is_none());
+        assert_kv_get(&database, b"keep", Some(&vec![value - 1; 40])).await;
+        assert_kv_get(&database, b"remove", None).await;
         database
             .put(b"keep".to_vec(), vec![value; 40])
             .await
             .unwrap();
     }
     let database = KV2::open(directory.path(), config).await.unwrap();
-    assert_eq!(
-        database.get(b"keep").await.unwrap().unwrap().as_ref(),
-        &vec![6; 40]
-    );
-    assert!(database.get(b"remove").await.unwrap().is_none());
+    assert_kv_get(&database, b"keep", Some(&vec![6; 40])).await;
+    assert_kv_get(&database, b"remove", None).await;
     assert!(
         !directory
             .path()
@@ -92,11 +95,7 @@ async fn engine_reopens_after_torn_final_commit_and_can_write_again() {
 #[tokio::test]
 async fn failed_flush_keeps_values_and_tombstones_visible_through_retry_and_restart() {
     let directory = tempfile::tempdir().unwrap();
-    let config = StorageConfig {
-        memtable_size_threshold: 32,
-        max_level0_files: usize::MAX,
-        ..StorageConfig::default()
-    };
+    let config = flush_config(32, None);
     let mut database = KV2::open(directory.path(), config.clone()).await.unwrap();
     database
         .put(b"deleted".to_vec(), vec![7; 40])
@@ -115,11 +114,8 @@ async fn failed_flush_keeps_values_and_tombstones_visible_through_retry_and_rest
         .await
         .unwrap();
     database.delete(b"deleted".to_vec()).await.unwrap();
-    assert_eq!(
-        database.get(b"old").await.unwrap().unwrap().as_ref(),
-        b"yes"
-    );
-    assert!(database.get(b"deleted").await.unwrap().is_none());
+    assert_kv_get(&database, b"old", Some(b"yes")).await;
+    assert_kv_get(&database, b"deleted", None).await;
     tokio::fs::remove_file(&level0).await.unwrap();
     tokio::fs::rename(&parked, &level0).await.unwrap();
     database
@@ -127,20 +123,17 @@ async fn failed_flush_keeps_values_and_tombstones_visible_through_retry_and_rest
         .await
         .unwrap();
     for key in [b"old", b"new"] {
-        assert_eq!(database.get(key).await.unwrap().unwrap().as_ref(), b"yes");
+        assert_kv_get(&database, key, Some(b"yes")).await;
     }
-    assert!(database.get(b"deleted").await.unwrap().is_none());
+    assert_kv_get(&database, b"deleted", None).await;
     database.put(b"next".to_vec(), vec![2; 40]).await.unwrap();
     drop(database);
     let database = KV2::open(directory.path(), config).await.unwrap();
     for key in [b"old", b"new"] {
-        assert_eq!(database.get(key).await.unwrap().unwrap().as_ref(), b"yes");
+        assert_kv_get(&database, key, Some(b"yes")).await;
     }
-    assert!(database.get(b"deleted").await.unwrap().is_none());
-    assert_eq!(
-        database.get(b"trigger").await.unwrap().unwrap().as_ref(),
-        &vec![1; 40]
-    );
+    assert_kv_get(&database, b"deleted", None).await;
+    assert_kv_get(&database, b"trigger", Some(&vec![1; 40])).await;
     assert_eq!(database.scan(..).await.unwrap().len(), 4);
 }
 

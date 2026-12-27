@@ -7,7 +7,9 @@ use ceredb::{
     StorageConfig, api::api::AsyncKVEngine,
 };
 use hegel::generators as gs;
-use hegel::{HealthCheck, Settings, TestCase};
+use hegel::TestCase;
+
+use crate::common::{draw_byte_range, prop_settings};
 
 const INTERESTING_KEYS: [&[u8]; 8] = [
     b"",
@@ -28,12 +30,8 @@ const FTS_DOC_IDS: [&str; 5] = ["doc-1", "doc-2", "doc-3", "doc-4", "doc-5"];
 
 const FTS_SEPARATORS: [&str; 5] = [" ", ", ", "---", "\n", " / "];
 
-fn storage_settings() -> Settings {
-    let settings = Settings::new().suppress_health_check([HealthCheck::TooSlow]);
-    match std::env::var("HEGEL_TEST_CASES") {
-        Ok(value) if !value.trim().is_empty() => settings,
-        _ => settings.test_cases(25),
-    }
+fn storage_settings() -> hegel::Settings {
+    prop_settings(25)
 }
 
 #[derive(Debug, Clone)]
@@ -180,46 +178,33 @@ fn experimental_op_gen() -> impl hegel::PrintableGenerator<ExperimentalOp> {
 
 fn key_range_gen() -> impl hegel::PrintableGenerator<KeyRange> {
     hegel::compose!(|tc| {
-        let first = draw_key(tc);
-        let second = draw_key(tc);
-        let (low, high) = if first <= second {
-            (first, second)
-        } else {
-            (second, first)
-        };
-        if low < high {
-            let start = match tc.draw(gs::integers::<u8>().max_value(2)) {
-                0 => Bound::Unbounded,
-                1 => Bound::Included(low),
-                _ => Bound::Excluded(low),
-            };
-            let end = match tc.draw(gs::integers::<u8>().max_value(2)) {
-                0 => Bound::Unbounded,
-                1 => Bound::Included(high),
-                _ => Bound::Excluded(high),
-            };
-            KeyRange { start, end }
-        } else {
-            match tc.draw(gs::integers::<u8>().max_value(3)) {
-                0 => KeyRange {
-                    start: Bound::Unbounded,
-                    end: Bound::Unbounded,
-                },
-                1 => KeyRange {
-                    start: Bound::Included(low),
-                    end: Bound::Unbounded,
-                },
-                2 => KeyRange {
-                    start: Bound::Unbounded,
-                    end: Bound::Included(high),
-                },
-                _ => KeyRange {
-                    start: Bound::Included(low),
-                    end: Bound::Included(high),
-                },
-            }
-        }
+        let (start, end) = draw_byte_range(tc, draw_key(tc), draw_key(tc));
+        KeyRange { start, end }
     })
+}
+
+async fn apply_batch_op<E: AsyncKVEngine>(
+    engine: &mut E,
+    batch_ops: Vec<BatchOp>,
+    model: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+    seen_keys: &mut BTreeSet<Vec<u8>>,
+) {
+    let engine_ops = batch_ops.iter().map(BatchOp::to_engine_op).collect();
+    engine.write_batch(engine_ops).await.unwrap();
+    for inner in &batch_ops {
+        inner.apply_to_model(model, seen_keys);
+    }
+}
+
+async fn verify_and_shutdown<E: AsyncKVEngine>(
+    engine: E,
+    model: &BTreeMap<Vec<u8>, Vec<u8>>,
+    seen_keys: &BTreeSet<Vec<u8>>,
+    ranges: &[KeyRange],
+    shutdown: impl AsyncFnOnce(E),
+) {
+    verify_kv_state(&engine, model, seen_keys, ranges).await;
+    shutdown(engine).await;
 }
 
 async fn verify_kv_state<E: AsyncKVEngine>(
@@ -273,11 +258,7 @@ async fn kv2_matches_model_across_batches_scans_and_reopens(tc: TestCase) {
                 model.remove(&key);
             }
             KvOp::Batch(batch_ops) => {
-                let engine_ops = batch_ops.iter().map(BatchOp::to_engine_op).collect();
-                engine.write_batch(engine_ops).await.unwrap();
-                for inner in &batch_ops {
-                    inner.apply_to_model(&mut model, &mut seen_keys);
-                }
+                apply_batch_op(&mut engine, batch_ops, &mut model, &mut seen_keys).await;
             }
             KvOp::Reopen => {
                 engine.shutdown().await.unwrap();
@@ -287,18 +268,17 @@ async fn kv2_matches_model_across_batches_scans_and_reopens(tc: TestCase) {
         }
     }
 
-    verify_kv_state(&engine, &model, &seen_keys, &ranges).await;
-    engine.shutdown().await.unwrap();
-    drop(engine);
-
-    let mut reopened = KV2::open(dir.path(), config.clone()).await.unwrap();
-    verify_kv_state(&reopened, &model, &seen_keys, &ranges).await;
-    reopened.shutdown().await.unwrap();
-    drop(reopened);
-
-    let mut reopened_again = KV2::open(dir.path(), config).await.unwrap();
-    verify_kv_state(&reopened_again, &model, &seen_keys, &ranges).await;
-    reopened_again.shutdown().await.unwrap();
+    verify_and_shutdown(engine, &model, &seen_keys, &ranges, async |mut e| {
+        e.shutdown().await.unwrap();
+    })
+    .await;
+    for _ in 0..2 {
+        let reopened = KV2::open(dir.path(), config.clone()).await.unwrap();
+        verify_and_shutdown(reopened, &model, &seen_keys, &ranges, async |mut e| {
+            e.shutdown().await.unwrap();
+        })
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -324,11 +304,7 @@ async fn experimental_matches_model_across_clean_and_reopens(tc: TestCase) {
                 model.remove(&key);
             }
             ExperimentalOp::Batch(batch_ops) => {
-                let engine_ops = batch_ops.iter().map(BatchOp::to_engine_op).collect();
-                engine.write_batch(engine_ops).await.unwrap();
-                for inner in &batch_ops {
-                    inner.apply_to_model(&mut model, &mut seen_keys);
-                }
+                apply_batch_op(&mut engine, batch_ops, &mut model, &mut seen_keys).await;
             }
             ExperimentalOp::Clean => {
                 engine.clean().await.unwrap();
@@ -341,18 +317,17 @@ async fn experimental_matches_model_across_clean_and_reopens(tc: TestCase) {
         }
     }
 
-    verify_kv_state(&engine, &model, &seen_keys, &ranges).await;
-    engine.shutdown().await.unwrap();
-    drop(engine);
-
-    let mut reopened = ExperimentalEngine::open(dir.path()).await.unwrap();
-    verify_kv_state(&reopened, &model, &seen_keys, &ranges).await;
-    reopened.shutdown().await.unwrap();
-    drop(reopened);
-
-    let mut reopened_again = ExperimentalEngine::open(dir.path()).await.unwrap();
-    verify_kv_state(&reopened_again, &model, &seen_keys, &ranges).await;
-    reopened_again.shutdown().await.unwrap();
+    verify_and_shutdown(engine, &model, &seen_keys, &ranges, async |mut e| {
+        e.shutdown().await.unwrap();
+    })
+    .await;
+    for _ in 0..2 {
+        let reopened = ExperimentalEngine::open(dir.path()).await.unwrap();
+        verify_and_shutdown(reopened, &model, &seen_keys, &ranges, async |mut e| {
+            e.shutdown().await.unwrap();
+        })
+        .await;
+    }
 }
 
 fn tokenize_reference(text: &str) -> BTreeMap<String, u64> {
@@ -679,7 +654,7 @@ fn parse_command_roundtrips_quoted_commands(tc: TestCase) {
                 Command::DocumentDelete { id },
             )
         }
-        7 => {
+        op @ (7 | 8) => {
             let is_and = tc.draw(gs::booleans());
             let query_text = draw_cmd_text(&tc);
             let mode = if is_and { "AND" } else { "OR" };
@@ -688,25 +663,19 @@ fn parse_command_roundtrips_quoted_commands(tc: TestCase) {
             } else {
                 FtsQuery::Or(vec![query_text.clone()])
             };
-            (
-                format!("FTS {} {}", mode, quote_arg(&query_text)),
-                Command::Search { query },
-            )
-        }
-        _ => {
-            let is_and = tc.draw(gs::booleans());
-            let query_text = draw_cmd_text(&tc);
-            let mode = if is_and { "AND" } else { "OR" };
-            let query = if is_and {
-                FtsQuery::And(vec![query_text.clone()])
+            if op == 7 {
+                (
+                    format!("FTS {} {}", mode, quote_arg(&query_text)),
+                    Command::Search { query },
+                )
             } else {
-                FtsQuery::Or(vec![query_text.clone()])
-            };
-            (
-                format!("FTS RANK {} {}", mode, quote_arg(&query_text)),
-                Command::RankedSearch { query },
-            )
+                (
+                    format!("FTS RANK {} {}", mode, quote_arg(&query_text)),
+                    Command::RankedSearch { query },
+                )
+            }
         }
+        _ => unreachable!(),
     };
 
     assert_eq!(parse_command(&input), Ok(expected));

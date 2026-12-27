@@ -4,44 +4,28 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use ceredb::error::DBError;
+use ceredb::server::StepOutcome;
 use ceredb::storage::cf_lsm::{BackgroundMaintenanceConfig, CfLsmConfig, WalPreallocateConfig};
 use ceredb::storage::config::StorageConfig;
-use ceredb::server::StepOutcome;
 use ceredb::{
     ClientResponse, CommitDelayConfig, DeterministicSpawner, ExperimentalEngine, FtsIndex,
-    GroupCommitConfig, InProcessTransport, KvBackend, KvEntrypoint, MultiClientServer,
-    QueryResult, ResponseStatus, ServerConfig, ServerMetricsSnapshot, SqlConfig, SqlDatabase,
-    SqlEntrypoint, SqlStorageBackend, SqlValue, TaskSpawner, TcpClient, TcpTransport, TokioSpawner,
+    GroupCommitConfig, InProcessConnector, InProcessTransport, KvBackend, KvEntrypoint,
+    MultiClientServer, QueryResult, ResponseStatus, ServerConfig, ServerMetricsSnapshot, SqlConfig,
+    SqlDatabase, SqlEntrypoint, SqlStorageBackend, SqlValue, TaskSpawner, TcpClient,
 };
 use hegel::generators as gs;
-use hegel::{HealthCheck, Settings, TestCase};
+use hegel::TestCase;
 use tokio_util::sync::CancellationToken;
+
+use crate::common::{prop_settings, start_tcp_server, tight_lsm_config_scaled};
 
 const BACKENDS: [SqlStorageBackend; 2] = [
     SqlStorageBackend::ColumnFamilyLsm,
     SqlStorageBackend::PagedBTree,
 ];
 
-fn prop_settings(cases: u64) -> Settings {
-    let settings = Settings::new().suppress_health_check([HealthCheck::TooSlow]);
-    match std::env::var("HEGEL_TEST_CASES") {
-        Ok(value) if !value.trim().is_empty() => settings,
-        _ => settings.test_cases(cases),
-    }
-}
-
 fn tight_lsm_config() -> CfLsmConfig {
-    CfLsmConfig {
-        memtable_size_threshold: 256,
-        max_level0_files: 2,
-        target_sstable_bytes: 512,
-        level_base_bytes: 1024,
-        level_size_multiplier: 2,
-        wal_segment_size: 1024,
-        max_retained_wal_segments: 2,
-        bloom_false_positive_rate: 0.01,
-        ..CfLsmConfig::default()
-    }
+    tight_lsm_config_scaled(4)
 }
 
 fn sql_config_for(backend: SqlStorageBackend, group_commit: bool) -> SqlConfig {
@@ -165,30 +149,71 @@ fn group_commit_default_disabled_uses_direct_commit_path() {
     assert_eq!(select_all_rows(&db), vec![(1, 10), (2, 20)]);
 }
 
-#[test]
-fn deterministic_spawner_group_commit_coalesces_concurrent_writes_and_isolates_errors() {
-    let dir = tempfile::tempdir().unwrap();
+type ServerResultSlot = Arc<Mutex<Option<Result<ServerMetricsSnapshot, DBError>>>>;
+
+fn open_in_process_sql_server(
+    dir: &std::path::Path,
+    backend: SqlStorageBackend,
+    max_clients: usize,
+    partitioned: bool,
+) -> (Arc<SqlDatabase>, Arc<DeterministicSpawner>, InProcessConnector, ServerResultSlot) {
     let spawner = DeterministicSpawner::new();
     let db = Arc::new(
         SqlDatabase::open_with_spawner(
-            dir.path(),
-            sql_config_for(SqlStorageBackend::ColumnFamilyLsm, true),
+            dir,
+            sql_config_for(backend, true),
             Arc::clone(&spawner) as Arc<dyn TaskSpawner>,
         )
         .unwrap(),
     );
-    db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)")
-        .unwrap();
-    let before_metrics = db.commit_metrics();
-
+    if partitioned {
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL) PARTITION BY RANGE (id)")
+            .unwrap();
+        db.execute("CREATE TABLE t_low PARTITION OF t FOR VALUES FROM (0) TO (4)")
+            .unwrap();
+        db.execute("CREATE TABLE t_high PARTITION OF t FOR VALUES FROM (4) TO (10)")
+            .unwrap();
+    } else {
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)")
+            .unwrap();
+    }
     let (transport, connector) = InProcessTransport::new(8);
     let server = MultiClientServer::new(
-        ServerConfig::enabled("in-process"),
+        ServerConfig {
+            enabled: true,
+            listen_addr: "in-process".to_string(),
+            max_clients,
+            max_line_bytes: 1024 * 1024,
+        },
         Arc::new(SqlEntrypoint::new(Arc::clone(&db))),
         Arc::clone(&spawner),
     )
     .unwrap();
     let server_out = run_server_task(server, transport, &spawner);
+    (db, spawner, connector, server_out)
+}
+
+async fn open_experimental_fts(path: &std::path::Path) -> Arc<KvEntrypoint> {
+    let engine = ExperimentalEngine::open_with_config(path, StorageConfig::default())
+        .await
+        .unwrap();
+    let index = FtsIndex::open(engine).await.unwrap();
+    Arc::new(KvEntrypoint::new(KvBackend::Experimental(index)))
+}
+
+async fn shutdown_experimental_fts(entrypoint: &Arc<KvEntrypoint>) {
+    if let Some(KvBackend::Experimental(index)) = entrypoint.take_backend().await {
+        let mut engine = index.into_inner();
+        engine.shutdown().await.unwrap();
+    }
+}
+
+#[test]
+fn deterministic_spawner_group_commit_coalesces_concurrent_writes_and_isolates_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, spawner, connector, server_out) =
+        open_in_process_sql_server(dir.path(), SqlStorageBackend::ColumnFamilyLsm, 64, false);
+    let before_metrics = db.commit_metrics();
 
     let statements = [
         "INSERT INTO t VALUES (1, 10)",
@@ -244,25 +269,8 @@ fn deterministic_spawner_group_commit_coalesces_concurrent_writes_and_isolates_e
 #[test]
 fn group_commit_batch_survives_torn_tail_and_reopen() {
     let dir = tempfile::tempdir().unwrap();
-    let spawner = DeterministicSpawner::new();
-    let db = Arc::new(
-        SqlDatabase::open_with_spawner(
-            dir.path(),
-            sql_config_for(SqlStorageBackend::ColumnFamilyLsm, true),
-            Arc::clone(&spawner) as Arc<dyn TaskSpawner>,
-        )
-        .unwrap(),
-    );
-    db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)")
-        .unwrap();
-    let (transport, connector) = InProcessTransport::new(8);
-    let server = MultiClientServer::new(
-        ServerConfig::enabled("in-process"),
-        Arc::new(SqlEntrypoint::new(Arc::clone(&db))),
-        Arc::clone(&spawner),
-    )
-    .unwrap();
-    let _server_out = run_server_task(server, transport, &spawner);
+    let (db, spawner, connector, _server_out) =
+        open_in_process_sql_server(dir.path(), SqlStorageBackend::ColumnFamilyLsm, 64, false);
 
     let mut clients = Vec::new();
     for id in 1..=3 {
@@ -360,37 +368,8 @@ fn deterministic_multi_client_sql_group_commit_is_serializable(tc: TestCase) {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let spawner = DeterministicSpawner::new();
-    let db = Arc::new(
-        SqlDatabase::open_with_spawner(
-            dir.path(),
-            sql_config_for(backend, true),
-            Arc::clone(&spawner) as Arc<dyn TaskSpawner>,
-        )
-            .unwrap(),
-    );
-    db.execute(
-        "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL) PARTITION BY RANGE (id)",
-    )
-    .unwrap();
-    db.execute("CREATE TABLE t_low PARTITION OF t FOR VALUES FROM (0) TO (4)")
-        .unwrap();
-    db.execute("CREATE TABLE t_high PARTITION OF t FOR VALUES FROM (4) TO (10)")
-        .unwrap();
-
-    let (transport, connector) = InProcessTransport::new(8);
-    let server = MultiClientServer::new(
-        ServerConfig {
-            enabled: true,
-            listen_addr: "in-process".to_string(),
-            max_clients,
-            max_line_bytes: 1024 * 1024,
-        },
-        Arc::new(SqlEntrypoint::new(Arc::clone(&db))),
-        Arc::clone(&spawner),
-    )
-    .unwrap();
-    let server_out = run_server_task(server, transport, &spawner);
+    let (db, spawner, connector, server_out) =
+        open_in_process_sql_server(dir.path(), backend, max_clients, true);
 
     let mut clients = Vec::new();
     for ops in &client_ops {
@@ -485,11 +464,7 @@ async fn deterministic_multi_client_kv_fts_respects_cap_and_persists(tc: TestCas
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let engine = ExperimentalEngine::open_with_config(dir.path(), StorageConfig::default())
-        .await
-        .unwrap();
-    let index = FtsIndex::open(engine).await.unwrap();
-    let entrypoint = Arc::new(KvEntrypoint::new(KvBackend::Experimental(index)));
+    let entrypoint = open_experimental_fts(dir.path()).await;
     let spawner = DeterministicSpawner::new();
     let (transport, connector) = InProcessTransport::new(8);
     let server = MultiClientServer::new(
@@ -530,10 +505,7 @@ async fn deterministic_multi_client_kv_fts_respects_cap_and_persists(tc: TestCas
     assert_eq!(metrics.active_clients, 0);
     assert!(metrics.peak_active_clients <= 2);
 
-    if let Some(KvBackend::Experimental(index)) = entrypoint.take_backend().await {
-        let mut engine = index.into_inner();
-        engine.shutdown().await.unwrap();
-    }
+    shutdown_experimental_fts(&entrypoint).await;
 
     let reopened_engine = ExperimentalEngine::open_with_config(dir.path(), StorageConfig::default())
         .await
@@ -563,22 +535,8 @@ async fn tcp_multi_client_server_serves_sql_and_kv_concurrently() {
     );
     db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)")
         .unwrap();
-    let sql_transport = TcpTransport::bind("127.0.0.1:0", 1024 * 1024).await.unwrap();
-    let sql_addr = sql_transport.local_addr().unwrap();
-    let sql_server = Arc::new(
-        MultiClientServer::new(
-            ServerConfig::enabled(sql_addr.to_string()),
-            Arc::new(SqlEntrypoint::new(Arc::clone(&db))),
-            Arc::new(TokioSpawner),
-        )
-        .unwrap(),
-    );
-    let sql_shutdown = CancellationToken::new();
-    let sql_task = {
-        let server = Arc::clone(&sql_server);
-        let cancel = sql_shutdown.clone();
-        tokio::spawn(async move { server.serve(sql_transport, cancel).await })
-    };
+    let (sql_addr, sql_shutdown, sql_task, _sql_server) =
+        start_tcp_server(Arc::new(SqlEntrypoint::new(Arc::clone(&db)))).await;
 
     let mut handles = Vec::new();
     for idx in 0..8i32 {
@@ -621,27 +579,9 @@ async fn tcp_multi_client_server_serves_sql_and_kv_concurrently() {
     db.verify_storage().unwrap();
 
     let kv_dir = tempfile::tempdir().unwrap();
-    let kv_engine = ExperimentalEngine::open_with_config(kv_dir.path(), StorageConfig::default())
-        .await
-        .unwrap();
-    let kv_index = FtsIndex::open(kv_engine).await.unwrap();
-    let kv_entrypoint = Arc::new(KvEntrypoint::new(KvBackend::Experimental(kv_index)));
-    let kv_transport = TcpTransport::bind("127.0.0.1:0", 1024 * 1024).await.unwrap();
-    let kv_addr = kv_transport.local_addr().unwrap();
-    let kv_server = Arc::new(
-        MultiClientServer::new(
-            ServerConfig::enabled(kv_addr.to_string()),
-            Arc::clone(&kv_entrypoint),
-            Arc::new(TokioSpawner),
-        )
-        .unwrap(),
-    );
-    let kv_shutdown = CancellationToken::new();
-    let kv_task = {
-        let server = Arc::clone(&kv_server);
-        let cancel = kv_shutdown.clone();
-        tokio::spawn(async move { server.serve(kv_transport, cancel).await })
-    };
+    let kv_entrypoint = open_experimental_fts(kv_dir.path()).await;
+    let (kv_addr, kv_shutdown, kv_task, _kv_server) =
+        start_tcp_server(Arc::clone(&kv_entrypoint)).await;
 
     let mut kv_client = TcpClient::connect(kv_addr, 1024 * 1024).await.unwrap();
     assert_eq!(kv_client.send("SET greeting hello").await.unwrap().status, ResponseStatus::Ok);
@@ -659,10 +599,7 @@ async fn tcp_multi_client_server_serves_sql_and_kv_concurrently() {
     let kv_metrics = kv_task.await.unwrap().unwrap();
     assert_eq!(kv_metrics.accepted_clients, 1);
     assert_eq!(kv_metrics.active_clients, 0);
-    if let Some(KvBackend::Experimental(index)) = kv_entrypoint.take_backend().await {
-        let mut engine = index.into_inner();
-        engine.shutdown().await.unwrap();
-    }
+    shutdown_experimental_fts(&kv_entrypoint).await;
 }
 
 #[tokio::test]
@@ -691,22 +628,8 @@ async fn group_commit_delay_fails_closed_and_coalesces_concurrent_writers() {
         .unwrap();
     let before = db.commit_metrics();
 
-    let transport = TcpTransport::bind("127.0.0.1:0", 1024 * 1024).await.unwrap();
-    let addr = transport.local_addr().unwrap();
-    let server = Arc::new(
-        MultiClientServer::new(
-            ServerConfig::enabled(addr.to_string()),
-            Arc::new(SqlEntrypoint::new(Arc::clone(&db))),
-            Arc::new(TokioSpawner),
-        )
-        .unwrap(),
-    );
-    let shutdown = CancellationToken::new();
-    let server_task = {
-        let server_ref = Arc::clone(&server);
-        let cancel = shutdown.clone();
-        tokio::spawn(async move { server_ref.serve(transport, cancel).await })
-    };
+    let (addr, shutdown, server_task, server) =
+        start_tcp_server(Arc::new(SqlEntrypoint::new(Arc::clone(&db)))).await;
 
     let barrier = Arc::new(tokio::sync::Barrier::new(6));
     let mut handles = Vec::new();

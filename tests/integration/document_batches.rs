@@ -1,44 +1,34 @@
+use ceredb::storage::config::StorageConfig;
 use ceredb::{
-    Bm25Config, DocumentId, FtsIndex, FtsQuery, KV2, MAX_DOCUMENT_BATCH_DOCUMENTS,
+    Bm25Config, FtsIndex, FtsQuery, KV2, MAX_DOCUMENT_BATCH_DOCUMENTS,
     MAX_DOCUMENT_BATCH_INPUT_BYTES,
 };
 use std::path::Path;
 use tempfile::TempDir;
 
-async fn open() -> (FtsIndex<KV2>, TempDir) {
-    let directory = tempfile::tempdir().unwrap();
-    let engine = KV2::open_with_defaults(directory.path()).await.unwrap();
-    (FtsIndex::open(engine).await.unwrap(), directory)
-}
+use crate::common::{doc_id as id, list_files_with_ext, open_temp_fts as open};
 
-fn id(value: &str) -> DocumentId {
-    DocumentId::new(value).unwrap()
+fn no_flush_storage(wal_segment_size: u64) -> StorageConfig {
+    StorageConfig {
+        wal_segment_size,
+        memtable_size_threshold: usize::MAX as u64,
+        max_level0_files: usize::MAX,
+        ..StorageConfig::default()
+    }
 }
 
 async fn wal_bytes(directory: &Path) -> u64 {
-    let mut entries = tokio::fs::read_dir(directory.join("wal")).await.unwrap();
-    let mut total = 0;
-    while let Some(entry) = entries.next_entry().await.unwrap() {
-        if entry.file_name().to_string_lossy().ends_with(".log") {
-            total += entry.metadata().await.unwrap().len();
-        }
-    }
-    total
+    list_files_with_ext(&directory.join("wal"), "log")
+        .into_iter()
+        .map(|path| std::fs::metadata(path).unwrap().len())
+        .sum()
 }
 
-async fn open_for_batch_boundary() -> (FtsIndex<KV2>, TempDir) {
+async fn open_with_wal_size(wal_segment_size: u64) -> (FtsIndex<KV2>, TempDir) {
     let directory = tempfile::tempdir().unwrap();
-    let engine = KV2::open(
-        directory.path(),
-        ceredb::storage::config::StorageConfig {
-            wal_segment_size: 16 * 1024 * 1024,
-            memtable_size_threshold: usize::MAX as u64,
-            max_level0_files: usize::MAX,
-            ..ceredb::storage::config::StorageConfig::default()
-        },
-    )
-    .await
-    .unwrap();
+    let engine = KV2::open(directory.path(), no_flush_storage(wal_segment_size))
+        .await
+        .unwrap();
     (FtsIndex::open(engine).await.unwrap(), directory)
 }
 
@@ -174,19 +164,7 @@ async fn empty_invalid_and_oversized_batches_do_not_change_index() {
 
 #[tokio::test]
 async fn put_document_keeps_existing_large_document_behavior() {
-    let directory = tempfile::tempdir().unwrap();
-    let engine = KV2::open(
-        directory.path(),
-        ceredb::storage::config::StorageConfig {
-            wal_segment_size: 2 * 1024 * 1024,
-            memtable_size_threshold: usize::MAX as u64,
-            max_level0_files: usize::MAX,
-            ..ceredb::storage::config::StorageConfig::default()
-        },
-    )
-    .await
-    .unwrap();
-    let mut index = FtsIndex::open(engine).await.unwrap();
+    let (mut index, _directory) = open_with_wal_size(2 * 1024 * 1024).await;
     let document = vec![b'x'; 300 * 1024];
     index
         .put_document(id("large"), document.clone())
@@ -200,15 +178,7 @@ async fn put_document_keeps_existing_large_document_behavior() {
 
 #[tokio::test]
 async fn failed_wal_publication_keeps_batch_state_unchanged() {
-    let directory = tempfile::tempdir().unwrap();
-    let storage = ceredb::storage::config::StorageConfig {
-        wal_segment_size: 256 * 1024,
-        memtable_size_threshold: usize::MAX as u64,
-        max_level0_files: usize::MAX,
-        ..ceredb::storage::config::StorageConfig::default()
-    };
-    let engine = KV2::open(directory.path(), storage).await.unwrap();
-    let mut index = FtsIndex::open(engine).await.unwrap();
+    let (mut index, directory) = open_with_wal_size(256 * 1024).await;
     index
         .put_documents(vec![(id("stable"), b"oldword shared".to_vec())])
         .await
@@ -247,7 +217,7 @@ async fn document_batch_wal_mutations_stay_bounded_and_atomic_at_boundary() {
     const WAL_LIMIT: u64 = 8 * 1024 * 1024;
     const ACCEPTED_BYTES: usize = 2_097_000;
 
-    let (mut index, directory) = open_for_batch_boundary().await;
+    let (mut index, directory) = open_with_wal_size(16 * 1024 * 1024).await;
     index
         .put_documents(vec![(id("seed"), b"seedterm shared".to_vec())])
         .await

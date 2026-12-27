@@ -1,59 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
 use ceredb::error::DBError;
 use ceredb::{
-    AsyncCheckpointConfig, BackgroundMaintenanceConfig, BinaryAppendBatch, BinaryIndexFetch,
-    BinaryRow, BlockCacheMetrics, CrashFault, QueryResult, RaftWalConfig, ReadConsistency,
-    SimCluster, SimClusterConfig, SimConfig, SimFaultConfig, SimWorld, SqlValue,
+    AsyncCheckpointConfig, BackgroundMaintenanceConfig, BinaryAppendBatch, BinaryRow,
+    BlockCacheMetrics, CrashFault, QueryResult, RaftWalConfig, ReadConsistency, SimCluster,
+    SimClusterConfig, SimConfig, SimFaultConfig, SimWorld,
 };
 use hegel::generators as gs;
-use hegel::{HealthCheck, Settings, TestCase};
+use hegel::TestCase;
 use tempfile::TempDir;
 
-const OUTBOX_DDL: &str = "CREATE TABLE outbox (id BIGINT PRIMARY KEY, shard_key INT NOT NULL, txid BIGINT NOT NULL, payload TEXT NOT NULL)";
-const OUTBOX_INDEX_DDL: &str = "CREATE INDEX idx_outbox_poll ON outbox (shard_key, txid, id)";
-const OUTBOX_SELECT_SQL: &str =
-    "SELECT id, shard_key, txid, payload FROM outbox ORDER BY id ASC";
-
-fn prop_settings(cases: u64) -> Settings {
-    let settings = Settings::new().suppress_health_check([HealthCheck::TooSlow]);
-    match std::env::var("HEGEL_TEST_CASES") {
-        Ok(value) if !value.trim().is_empty() => settings,
-        _ => settings.test_cases(cases),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct OutboxRow {
-    id: i64,
-    shard_key: i32,
-    txid: i64,
-    payload: String,
-}
-
-impl OutboxRow {
-    fn to_binary_row(&self) -> BinaryRow {
-        BinaryRow {
-            values: vec![
-                SqlValue::BigInt(self.id),
-                SqlValue::Int(self.shard_key),
-                SqlValue::BigInt(self.txid),
-                SqlValue::Text(self.payload.clone()),
-            ],
-        }
-    }
-
-    fn to_sql_row(&self) -> Vec<SqlValue> {
-        vec![
-            SqlValue::BigInt(self.id),
-            SqlValue::Int(self.shard_key),
-            SqlValue::BigInt(self.txid),
-            SqlValue::Text(self.payload.clone()),
-        ]
-    }
-}
+use crate::common::{
+    OUTBOX_DDL, OUTBOX_INDEX_DDL, OUTBOX_SELECT_SQL, OutboxRow, assert_binary_matches_sql,
+    find_first_file_with_ext, outbox_batch, outbox_fetch, prop_settings, sql_rows_to_map,
+};
 
 fn fetch_all_for_shard(
     cluster: &mut SimCluster,
@@ -61,102 +22,61 @@ fn fetch_all_for_shard(
     shard_key: i32,
     consistency: ReadConsistency,
 ) -> Result<Vec<BinaryRow>, DBError> {
-    cluster.fetch_binary_indexed(
-        node_id,
-        BinaryIndexFetch {
-            table: "outbox".to_string(),
-            index_name: "idx_outbox_poll".to_string(),
-            prefix_values: vec![SqlValue::Int(shard_key)],
-            after_cursor: Vec::new(),
-            limit: 10_000,
-        },
-        consistency,
-    )
+    cluster.fetch_binary_indexed(node_id, outbox_fetch(shard_key, Vec::new(), 10_000), consistency)
 }
 
-fn sql_rows_to_map(res: &QueryResult) -> BTreeMap<i64, Vec<SqlValue>> {
-    match res {
-        QueryResult::Rows { columns, rows } => {
-            assert_eq!(
-                columns,
-                &vec![
-                    "id".to_string(),
-                    "shard_key".to_string(),
-                    "txid".to_string(),
-                    "payload".to_string(),
-                ]
-            );
-            let mut map = BTreeMap::new();
-            for row in rows {
-                let id = match row.first() {
-                    Some(SqlValue::BigInt(v)) => *v,
-                    other => panic!("expected BigInt id column, got {other:?}"),
-                };
-                assert!(
-                    map.insert(id, row.clone()).is_none(),
-                    "duplicate primary key {id} in SQL scan"
-                );
-            }
-            map
-        }
-        other => panic!("expected QueryResult::Rows, got {other:?}"),
-    }
+fn fetch_both_shards(
+    cluster: &mut SimCluster,
+    node_id: u64,
+    consistency: ReadConsistency,
+) -> Vec<(i32, Vec<BinaryRow>)> {
+    [0i32, 1i32]
+        .into_iter()
+        .map(|shard_key| {
+            let rows = fetch_all_for_shard(cluster, node_id, shard_key, consistency)
+                .expect("fetch shard");
+            (shard_key, rows)
+        })
+        .collect()
 }
 
-fn assert_binary_matches_sql(sql_map: &BTreeMap<i64, Vec<SqlValue>>, shard_rows: &[(i32, Vec<BinaryRow>)]) {
-    let mut from_index = BTreeMap::new();
-    for (shard_key, rows) in shard_rows {
-        let mut prev_order: Option<(i64, i64)> = None;
-        for row in rows {
-            assert_eq!(row.values.len(), 4);
-            let id = match &row.values[0] {
-                SqlValue::BigInt(v) => *v,
-                other => panic!("expected BigInt id in binary row, got {other:?}"),
-            };
-            let sk = match &row.values[1] {
-                SqlValue::Int(v) => *v,
-                other => panic!("expected Int shard_key in binary row, got {other:?}"),
-            };
-            let txid = match &row.values[2] {
-                SqlValue::BigInt(v) => *v,
-                other => panic!("expected BigInt txid in binary row, got {other:?}"),
-            };
-            assert_eq!(sk, *shard_key);
-            if let Some(prev) = prev_order {
-                assert!(
-                    (txid, id) > prev,
-                    "secondary index order violated: {:?} <= {:?}",
-                    (txid, id),
-                    prev
-                );
-            }
-            prev_order = Some((txid, id));
-            assert!(
-                from_index.insert(id, row.values.clone()).is_none(),
-                "duplicate primary key {id} in binary index fetch"
-            );
-        }
-    }
-    assert_eq!(&from_index, sql_map);
-}
-
-fn has_sstable_files(dir: &Path) -> bool {
-    if !dir.exists() {
-        return false;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
+fn start_sim_cluster(
+    dir: &Path,
+    seed: u64,
+    max_steps: usize,
+    max_virtual_time_ms: u64,
+    snapshot_logs_since_last: u64,
+    op_timeout_ms: u64,
+) -> SimCluster {
+    let sim_cfg = SimConfig::enabled(seed)
+        .with_max_steps(max_steps)
+        .with_max_virtual_time_ms(max_virtual_time_ms);
+    let mut cluster_cfg = SimClusterConfig {
+        node_count: 3,
+        faults: SimFaultConfig::reliable(),
+        memtable_size_threshold: 256,
+        ..SimClusterConfig::default()
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() && has_sstable_files(&path) {
-            return true;
-        }
-        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("dat") {
-            return true;
-        }
+    if snapshot_logs_since_last > 0 {
+        cluster_cfg.snapshot_logs_since_last = snapshot_logs_since_last;
     }
-    false
+    if op_timeout_ms > 0 {
+        cluster_cfg.op_timeout_ms = op_timeout_ms;
+    }
+    SimCluster::start(dir, sim_cfg, cluster_cfg).expect("start")
+}
+
+fn pick_unambiguous_id(
+    confirmed: &BTreeMap<i64, OutboxRow>,
+    ambiguous_ids: &BTreeSet<i64>,
+    pick_idx: usize,
+) -> Option<i64> {
+    let candidates: Vec<i64> = confirmed
+        .keys()
+        .copied()
+        .filter(|id| !ambiguous_ids.contains(id))
+        .collect();
+    candidates.get(pick_idx % candidates.len().max(1)).copied()
 }
 
 fn step_background_until_idle(cluster: &SimCluster, max_rounds: usize) {
@@ -327,16 +247,7 @@ fn run_fixed_chaos_scenario(
     seed: u64,
 ) -> (u64, u64, QueryResult, Vec<BinaryRow>, BlockCacheMetrics) {
     let dir = TempDir::new().expect("tempdir");
-    let sim_cfg = SimConfig::enabled(seed)
-        .with_max_steps(400_000)
-        .with_max_virtual_time_ms(300_000);
-    let cluster_cfg = SimClusterConfig {
-        node_count: 3,
-        faults: SimFaultConfig::reliable(),
-        memtable_size_threshold: 256,
-        ..SimClusterConfig::default()
-    };
-    let mut cluster = SimCluster::start(dir.path(), sim_cfg, cluster_cfg).expect("start");
+    let mut cluster = start_sim_cluster(dir.path(), seed, 400_000, 300_000, 0, 0);
     let leader = cluster.wait_for_leader(2_000).expect("leader");
     setup_outbox_schema(&mut cluster, leader);
 
@@ -489,18 +400,7 @@ fn dst_three_node_chaos_linearizability_and_convergence(tc: TestCase) {
     let schedule = tc.draw(gs::vecs(chaos_step_gen()).min_size(10).max_size(24));
 
     let dir = TempDir::new().expect("tempdir");
-    let sim_cfg = SimConfig::enabled(seed)
-        .with_max_steps(800_000)
-        .with_max_virtual_time_ms(600_000);
-    let cluster_cfg = SimClusterConfig {
-        node_count: 3,
-        faults: SimFaultConfig::reliable(),
-        memtable_size_threshold: 256,
-        snapshot_logs_since_last: 12,
-        op_timeout_ms: 1_000,
-        ..SimClusterConfig::default()
-    };
-    let mut cluster = SimCluster::start(dir.path(), sim_cfg, cluster_cfg).expect("start");
+    let mut cluster = start_sim_cluster(dir.path(), seed, 800_000, 600_000, 12, 1_000);
     let leader = cluster.wait_for_leader(3_000).expect("initial leader");
     setup_outbox_schema(&mut cluster, leader);
 
@@ -534,7 +434,6 @@ fn dst_three_node_chaos_linearizability_and_convergence(tc: TestCase) {
             } => {
                 let target = live_vec[target_idx % live_vec.len()];
                 let mut model_rows = Vec::with_capacity(count);
-                let mut bin_rows = Vec::with_capacity(count);
                 let mut touched_ids = Vec::with_capacity(count);
                 for i in 0..count {
                     let id = next_id;
@@ -542,21 +441,10 @@ fn dst_three_node_chaos_linearizability_and_convergence(tc: TestCase) {
                     let txid = next_txid;
                     next_txid += txid_step;
                     let shard_key = ((shard_seed as usize + i) % 2) as i32;
-                    let row = OutboxRow {
-                        id,
-                        shard_key,
-                        txid,
-                        payload: format!("b{id}"),
-                    };
                     touched_ids.push(id);
-                    bin_rows.push(row.to_binary_row());
-                    model_rows.push(row);
+                    model_rows.push(OutboxRow::new(id, shard_key, txid, format!("b{id}")));
                 }
-                let batch = BinaryAppendBatch {
-                    table: "outbox".to_string(),
-                    rows: bin_rows,
-                };
-                match cluster.append_binary_batch(target, batch) {
+                match cluster.append_binary_batch(target, outbox_batch(&model_rows)) {
                     Ok(_) => {
                         for row in model_rows {
                             confirmed.insert(row.id, row);
@@ -606,12 +494,7 @@ fn dst_three_node_chaos_linearizability_and_convergence(tc: TestCase) {
                 shard_key,
                 txid_step,
             } => {
-                let candidates: Vec<i64> = confirmed
-                    .keys()
-                    .copied()
-                    .filter(|id| !ambiguous_ids.contains(id))
-                    .collect();
-                if let Some(&id) = candidates.get(pick_idx % candidates.len().max(1)) {
+                if let Some(id) = pick_unambiguous_id(&confirmed, &ambiguous_ids, pick_idx) {
                     let target = live_vec[target_idx % live_vec.len()];
                     let txid = next_txid;
                     next_txid += txid_step;
@@ -641,12 +524,7 @@ fn dst_three_node_chaos_linearizability_and_convergence(tc: TestCase) {
                 target_idx,
                 pick_idx,
             } => {
-                let candidates: Vec<i64> = confirmed
-                    .keys()
-                    .copied()
-                    .filter(|id| !ambiguous_ids.contains(id))
-                    .collect();
-                if let Some(&id) = candidates.get(pick_idx % candidates.len().max(1)) {
+                if let Some(id) = pick_unambiguous_id(&confirmed, &ambiguous_ids, pick_idx) {
                     let target = live_vec[target_idx % live_vec.len()];
                     let sql = format!("DELETE FROM outbox WHERE id = {id}");
                     match cluster.execute_sql(target, &sql, ReadConsistency::Linearizable) {
@@ -735,12 +613,7 @@ fn dst_three_node_chaos_linearizability_and_convergence(tc: TestCase) {
     let canonical_sql = wait_for_convergence(&mut cluster, 80);
     let canonical_map = sql_rows_to_map(&canonical_sql);
 
-    let mut canonical_shards = Vec::new();
-    for shard_key in [0i32, 1i32] {
-        let rows = fetch_all_for_shard(&mut cluster, 1, shard_key, ReadConsistency::Linearizable)
-            .expect("canonical index fetch");
-        canonical_shards.push((shard_key, rows));
-    }
+    let canonical_shards = fetch_both_shards(&mut cluster, 1, ReadConsistency::Linearizable);
     assert_binary_matches_sql(&canonical_map, &canonical_shards);
 
     for &id in &all_ids {
@@ -749,12 +622,7 @@ fn dst_three_node_chaos_linearizability_and_convergence(tc: TestCase) {
             .expect("final sql read");
         assert_eq!(sql_res, canonical_sql);
 
-        let mut node_shards = Vec::new();
-        for shard_key in [0i32, 1i32] {
-            let rows = fetch_all_for_shard(&mut cluster, id, shard_key, ReadConsistency::Linearizable)
-                .expect("node index fetch");
-            node_shards.push((shard_key, rows));
-        }
+        let node_shards = fetch_both_shards(&mut cluster, id, ReadConsistency::Linearizable);
         assert_eq!(node_shards, canonical_shards);
         assert_binary_matches_sql(&sql_rows_to_map(&sql_res), &node_shards);
 
@@ -779,17 +647,7 @@ fn dst_three_node_chaos_linearizability_and_convergence(tc: TestCase) {
 fn dst_snapshot_catchup_and_corrupt_sstable_fail_closed() {
     {
         let dir = TempDir::new().expect("tempdir snap");
-        let sim_cfg = SimConfig::enabled(919_293)
-            .with_max_steps(800_000)
-            .with_max_virtual_time_ms(300_000);
-        let cluster_cfg = SimClusterConfig {
-            node_count: 3,
-            faults: SimFaultConfig::reliable(),
-            snapshot_logs_since_last: 5,
-            memtable_size_threshold: 256,
-            ..SimClusterConfig::default()
-        };
-        let mut cluster = SimCluster::start(dir.path(), sim_cfg, cluster_cfg).expect("start");
+        let mut cluster = start_sim_cluster(dir.path(), 919_293, 800_000, 300_000, 5, 0);
         let initial_leader = cluster.wait_for_leader(3_000).expect("leader");
         setup_outbox_schema(&mut cluster, initial_leader);
 
@@ -839,14 +697,7 @@ fn dst_snapshot_catchup_and_corrupt_sstable_fail_closed() {
         let sql_map = sql_rows_to_map(&converged_sql);
         assert_eq!(sql_map.len(), 30);
 
-        let mut canonical_shards = Vec::new();
-        for shard_key in [0i32, 1i32] {
-            canonical_shards.push((
-                shard_key,
-                fetch_all_for_shard(&mut cluster, 1, shard_key, ReadConsistency::Linearizable)
-                    .expect("fetch shard"),
-            ));
-        }
+        let canonical_shards = fetch_both_shards(&mut cluster, 1, ReadConsistency::Linearizable);
         assert_binary_matches_sql(&sql_map, &canonical_shards);
 
         for id in cluster.node_ids() {
@@ -856,13 +707,10 @@ fn dst_snapshot_catchup_and_corrupt_sstable_fail_closed() {
                     .expect("sql read"),
                 converged_sql
             );
-            for (shard_key, expected_rows) in &canonical_shards {
-                assert_eq!(
-                    fetch_all_for_shard(&mut cluster, id, *shard_key, ReadConsistency::Linearizable)
-                        .expect("index read"),
-                    *expected_rows
-                );
-            }
+            assert_eq!(
+                fetch_both_shards(&mut cluster, id, ReadConsistency::Linearizable),
+                canonical_shards
+            );
             cluster.verify_node_storage(id).expect("verify storage");
         }
         cluster.shutdown_all().expect("shutdown");
@@ -870,16 +718,7 @@ fn dst_snapshot_catchup_and_corrupt_sstable_fail_closed() {
 
     {
         let dir = TempDir::new().expect("tempdir corrupt");
-        let sim_cfg = SimConfig::enabled(777_888)
-            .with_max_steps(400_000)
-            .with_max_virtual_time_ms(300_000);
-        let cluster_cfg = SimClusterConfig {
-            node_count: 3,
-            faults: SimFaultConfig::reliable(),
-            memtable_size_threshold: 256,
-            ..SimClusterConfig::default()
-        };
-        let mut cluster = SimCluster::start(dir.path(), sim_cfg, cluster_cfg).expect("start");
+        let mut cluster = start_sim_cluster(dir.path(), 777_888, 400_000, 300_000, 0, 0);
         let leader = cluster.wait_for_leader(3_000).expect("leader");
         cluster
             .execute_sql(leader, OUTBOX_DDL, ReadConsistency::Linearizable)
@@ -902,7 +741,10 @@ fn dst_snapshot_catchup_and_corrupt_sstable_fail_closed() {
         }
 
         let sst_dir = dir.path().join("node-3").join("state").join("sstable");
-        assert!(has_sstable_files(&sst_dir), "expected SSTable files on node 3");
+        assert!(
+            find_first_file_with_ext(&sst_dir, "dat").is_some(),
+            "expected SSTable files on node 3"
+        );
 
         cluster
             .crash_node(3, CrashFault::CorruptSstableByte)

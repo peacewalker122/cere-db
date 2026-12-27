@@ -1,20 +1,29 @@
 use ceredb::api::api::AsyncKVEngine;
-use ceredb::{Bm25Config, DocumentId, FtsIndex, FtsQuery, KV2};
-use tempfile::TempDir;
+use ceredb::{Bm25Config, FtsIndex, FtsQuery, KV2, RankedSearchHit};
 
-async fn index() -> (FtsIndex<KV2>, TempDir) {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = KV2::open_with_defaults(dir.path()).await.unwrap();
-    (FtsIndex::open(engine).await.unwrap(), dir)
-}
-
-fn id(value: &str) -> DocumentId {
-    DocumentId::new(value).unwrap()
-}
+use crate::common::{assert_kv_get, doc_id as id, open_temp_fts as index};
 
 fn expected_score(n: f64, df: f64, tf: f64, dl: f64, average: f64) -> f64 {
     let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
     idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * dl / average))
+}
+
+fn score_of(hits: &[RankedSearchHit], target: &str) -> f64 {
+    hits.iter().find(|hit| hit.id.as_str() == target).unwrap().score
+}
+
+fn assert_score_near(actual: f64, expected: f64) {
+    assert!((actual - expected).abs() < 1e-12);
+}
+
+async fn ranked_pairs(index: &FtsIndex<KV2>, query: FtsQuery, config: Bm25Config) -> Vec<(ceredb::DocumentId, f64)> {
+    index
+        .search_ranked(query, 10, config)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|hit| (hit.id, hit.score))
+        .collect()
 }
 
 #[tokio::test]
@@ -37,28 +46,8 @@ async fn computes_bm25_and_sorts_before_limit_with_deterministic_ties() {
         .search_ranked(FtsQuery::Or(vec!["rare".into(), "rare".into()]), 10, config)
         .await
         .unwrap();
-    let expected = expected_score(5.0, 4.0, 2.0, 3.0, 2.4);
-    assert!(
-        (ranked
-            .iter()
-            .find(|hit| hit.id.as_str() == "z")
-            .unwrap()
-            .score
-            - expected)
-            .abs()
-            < 1e-12
-    );
-    let expected_b = expected_score(5.0, 4.0, 1.0, 2.0, 2.4);
-    assert!(
-        (ranked
-            .iter()
-            .find(|hit| hit.id.as_str() == "a")
-            .unwrap()
-            .score
-            - expected_b)
-            .abs()
-            < 1e-12
-    );
+    assert_score_near(score_of(&ranked, "z"), expected_score(5.0, 4.0, 2.0, 3.0, 2.4));
+    assert_score_near(score_of(&ranked, "a"), expected_score(5.0, 4.0, 1.0, 2.0, 2.4));
     assert_eq!(ranked[0].id.as_str(), "z");
     assert_eq!(ranked[1].id.as_str(), "a");
     assert_eq!(ranked[2].id.as_str(), "b");
@@ -100,30 +89,16 @@ async fn bm25_remains_finite_for_extreme_finite_k1_values() {
             .search_ranked(query.clone(), 10, Bm25Config::new(k1, 1.0).unwrap())
             .await
             .unwrap();
-        let score = hits
-            .iter()
-            .find(|hit| hit.id.as_str() == "long")
-            .unwrap()
-            .score;
+        let score = score_of(&hits, "long");
         assert!(score.is_finite());
-        assert!((score - expected_long).abs() < 1e-12);
+        assert_score_near(score, expected_long);
     }
 
     let hits = index
         .search_ranked(query, 10, Bm25Config::new(f64::MAX, 0.0).unwrap())
         .await
         .unwrap();
-    let expected = 1.2f64.ln();
-    assert!(
-        (hits
-            .iter()
-            .find(|hit| hit.id.as_str() == "long")
-            .unwrap()
-            .score
-            - expected)
-            .abs()
-            < 1e-12
-    );
+    assert_score_near(score_of(&hits, "long"), 1.2f64.ln());
 }
 
 #[tokio::test]
@@ -304,14 +279,8 @@ async fn format_one_is_rejected_without_mutating_its_namespace() {
     let engine = KV2::open_with_defaults(dir.path()).await.unwrap();
     assert!(FtsIndex::open(engine).await.is_err());
     let engine = KV2::open_with_defaults(dir.path()).await.unwrap();
-    assert_eq!(
-        engine.get(&meta).await.unwrap().unwrap().as_ref(),
-        &vec![1, 1]
-    );
-    assert_eq!(
-        engine.get(&record).await.unwrap().unwrap().as_ref(),
-        b"preserve"
-    );
+    assert_kv_get(&engine, &meta, Some(&[1, 1])).await;
+    assert_kv_get(&engine, &record, Some(b"preserve")).await;
 }
 
 #[tokio::test]
@@ -337,19 +306,11 @@ async fn wal_rotation_failure_preserves_ranked_scores_through_reopen_and_retry()
     }
     let query = FtsQuery::Or(vec!["rare".into()]);
     let config = Bm25Config::default();
-    let before = index
-        .search_ranked(query.clone(), 10, config)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|hit| (hit.id, hit.score))
-        .collect::<Vec<_>>();
-    let expected_a = expected_score(3.0, 2.0, 2.0, 3.0, 7.0 / 3.0);
-    let expected_b = expected_score(3.0, 2.0, 1.0, 2.0, 7.0 / 3.0);
+    let before = ranked_pairs(&index, query.clone(), config).await;
     assert_eq!(before[0].0.as_str(), "a");
     assert_eq!(before[1].0.as_str(), "b");
-    assert!((before[0].1 - expected_a).abs() < 1e-12);
-    assert!((before[1].1 - expected_b).abs() < 1e-12);
+    assert_score_near(before[0].1, expected_score(3.0, 2.0, 2.0, 3.0, 7.0 / 3.0));
+    assert_score_near(before[1].1, expected_score(3.0, 2.0, 1.0, 2.0, 7.0 / 3.0));
 
     let obstruction = directory.path().join("wal/00000000000000000001.log");
     tokio::fs::create_dir(&obstruction).await.unwrap();
@@ -359,27 +320,13 @@ async fn wal_rotation_failure_preserves_ranked_scores_through_reopen_and_retry()
             .await
             .is_err()
     );
-    let after_failure = index
-        .search_ranked(query.clone(), 10, config)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|hit| (hit.id, hit.score))
-        .collect::<Vec<_>>();
-    assert_eq!(after_failure, before);
+    assert_eq!(ranked_pairs(&index, query.clone(), config).await, before);
     drop(index);
 
     tokio::fs::remove_dir(&obstruction).await.unwrap();
     let engine = KV2::open(directory.path(), storage.clone()).await.unwrap();
     let mut index = FtsIndex::open(engine).await.unwrap();
-    let after_reopen = index
-        .search_ranked(query.clone(), 10, config)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|hit| (hit.id, hit.score))
-        .collect::<Vec<_>>();
-    assert_eq!(after_reopen, before);
+    assert_eq!(ranked_pairs(&index, query.clone(), config).await, before);
 
     index
         .put_document(id("a"), b"rare common common common".to_vec())
@@ -389,17 +336,11 @@ async fn wal_rotation_failure_preserves_ranked_scores_through_reopen_and_retry()
         .search_ranked(query.clone(), 10, config)
         .await
         .unwrap();
-    let updated_a = after_update
-        .iter()
-        .find(|hit| hit.id.as_str() == "a")
-        .unwrap();
-    let updated_b = after_update
-        .iter()
-        .find(|hit| hit.id.as_str() == "b")
-        .unwrap();
-    assert!((updated_a.score - expected_score(3.0, 2.0, 1.0, 4.0, 8.0 / 3.0)).abs() < 1e-12);
-    assert!((updated_b.score - expected_score(3.0, 2.0, 1.0, 2.0, 8.0 / 3.0)).abs() < 1e-12);
-    assert!(updated_a.score < updated_b.score);
+    let updated_a = score_of(&after_update, "a");
+    let updated_b = score_of(&after_update, "b");
+    assert_score_near(updated_a, expected_score(3.0, 2.0, 1.0, 4.0, 8.0 / 3.0));
+    assert_score_near(updated_b, expected_score(3.0, 2.0, 1.0, 2.0, 8.0 / 3.0));
+    assert!(updated_a < updated_b);
 
     assert!(index.delete_document(&id("a")).await.unwrap());
     let after_delete = index
@@ -408,7 +349,7 @@ async fn wal_rotation_failure_preserves_ranked_scores_through_reopen_and_retry()
         .unwrap();
     assert_eq!(after_delete.len(), 1);
     assert_eq!(after_delete[0].id.as_str(), "b");
-    assert!((after_delete[0].score - expected_score(2.0, 1.0, 1.0, 2.0, 2.0)).abs() < 1e-12);
+    assert_score_near(after_delete[0].score, expected_score(2.0, 1.0, 1.0, 2.0, 2.0));
 
     index
         .put_document(id("a"), b"rare rare common".to_vec())
@@ -416,14 +357,6 @@ async fn wal_rotation_failure_preserves_ranked_scores_through_reopen_and_retry()
         .unwrap();
     let after_reinsert = index.search_ranked(query, 10, config).await.unwrap();
     assert_eq!(after_reinsert.len(), 2);
-    let reinserted_a = after_reinsert
-        .iter()
-        .find(|hit| hit.id.as_str() == "a")
-        .unwrap();
-    let reinserted_b = after_reinsert
-        .iter()
-        .find(|hit| hit.id.as_str() == "b")
-        .unwrap();
-    assert!((reinserted_a.score - expected_score(3.0, 2.0, 2.0, 3.0, 7.0 / 3.0)).abs() < 1e-12);
-    assert!((reinserted_b.score - expected_score(3.0, 2.0, 1.0, 2.0, 7.0 / 3.0)).abs() < 1e-12);
+    assert_score_near(score_of(&after_reinsert, "a"), expected_score(3.0, 2.0, 2.0, 3.0, 7.0 / 3.0));
+    assert_score_near(score_of(&after_reinsert, "b"), expected_score(3.0, 2.0, 1.0, 2.0, 7.0 / 3.0));
 }

@@ -15,6 +15,8 @@ use ceredb::KV2;
 use ceredb::api::api::AsyncKVEngine;
 use ceredb::storage::config::StorageConfig;
 
+use crate::common::assert_kv_get;
+
 #[tokio::test]
 async fn mixed_memtable_mutations_survive_older_sstable_values_and_reopen() {
     let directory = tempfile::tempdir().unwrap();
@@ -81,6 +83,49 @@ async fn mixed_memtable_mutations_survive_older_sstable_values_and_reopen() {
 
 fn fixture_record(key: &[u8], value: &[u8], record_type: RecordType, lsn: u64) -> MemtableRecord {
     MemtableRecord::new(value.to_vec(), record_type, lsn).with_key(key.to_vec())
+}
+
+fn put_rec(key: &[u8], value: &[u8], lsn: u64) -> MemtableRecord {
+    fixture_record(key, value, RecordType::Put, lsn)
+}
+
+fn del_rec(key: &[u8], lsn: u64) -> MemtableRecord {
+    fixture_record(key, b"", RecordType::Delete, lsn)
+}
+
+async fn setup_disk_manifest(root: &Path) -> Arc<ManifestManager> {
+    initialize_disk_fixture(root).await;
+    Arc::new(
+        ManifestManager::load_or_create(root.join("MANIFEST"))
+            .await
+            .unwrap(),
+    )
+}
+
+async fn run_compaction(
+    manifest: &Arc<ManifestManager>,
+    level: u32,
+    config: StorageConfig,
+) -> Vec<MemtableRecord> {
+    let merged = compaction(
+        manifest.clone(),
+        level,
+        Arc::new(config),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    merged
+        .blocks
+        .iter()
+        .flat_map(|block| block.data.iter().flatten().cloned())
+        .collect()
+}
+
+async fn open_disk_only(root: &Path) -> KV2 {
+    let database = KV2::open(root, fixture_config()).await.unwrap();
+    assert_target_is_disk_only(&database).await;
+    database
 }
 
 fn fixture_config() -> StorageConfig {
@@ -168,47 +213,12 @@ async fn assert_target_is_disk_only(database: &KV2) {
 async fn compacted_tombstone_hides_deeper_value_until_persisted_reinsert() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    initialize_disk_fixture(root).await;
-    let manifest = Arc::new(
-        ManifestManager::load_or_create(root.join("MANIFEST"))
-            .await
-            .unwrap(),
-    );
-    let deep = persist_table(
-        root,
-        &manifest,
-        2,
-        vec![fixture_record(b"item-a", b"old", RecordType::Put, 1)],
-    )
-    .await;
-    persist_table(
-        root,
-        &manifest,
-        0,
-        vec![fixture_record(b"item-a", b"", RecordType::Delete, 3)],
-    )
-    .await;
-    persist_table(
-        root,
-        &manifest,
-        0,
-        vec![fixture_record(b"item-z", b"anchor", RecordType::Put, 4)],
-    )
-    .await;
-    let merged = compaction(
-        manifest.clone(),
-        0,
-        Arc::new(fixture_config()),
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    let target = merged
-        .blocks
-        .iter()
-        .flat_map(|block| block.data.iter().flatten())
-        .find(|record| record.key == b"item-a")
-        .unwrap();
+    let manifest = setup_disk_manifest(root).await;
+    let deep = persist_table(root, &manifest, 2, vec![put_rec(b"item-a", b"old", 1)]).await;
+    persist_table(root, &manifest, 0, vec![del_rec(b"item-a", 3)]).await;
+    persist_table(root, &manifest, 0, vec![put_rec(b"item-z", b"anchor", 4)]).await;
+    let records = run_compaction(&manifest, 0, fixture_config()).await;
+    let target = records.iter().find(|record| record.key == b"item-a").unwrap();
     assert_eq!(target.record_type, RecordType::Delete);
     assert_eq!(target.lsn, 3);
     let snapshot = manifest.snapshot().await;
@@ -218,9 +228,8 @@ async fn compacted_tombstone_hides_deeper_value_until_persisted_reinsert() {
     assert!(Path::new(&deep.path).exists());
     drop(manifest);
 
-    let database = KV2::open(root, fixture_config()).await.unwrap();
-    assert_target_is_disk_only(&database).await;
-    assert!(database.get(b"item-a").await.unwrap().is_none());
+    let database = open_disk_only(root).await;
+    assert_kv_get(&database, b"item-a", None).await;
     assert!(
         database
             .scan(b"item-a".to_vec()..=b"item-a".to_vec())
@@ -235,46 +244,18 @@ async fn compacted_tombstone_hides_deeper_value_until_persisted_reinsert() {
             .await
             .unwrap(),
     );
-    persist_table(
-        root,
-        &manifest,
-        0,
-        vec![fixture_record(b"item-a", b"latest", RecordType::Put, 5)],
-    )
-    .await;
-    persist_table(
-        root,
-        &manifest,
-        0,
-        vec![fixture_record(b"item-z", b"anchor", RecordType::Put, 6)],
-    )
-    .await;
-    let merged = compaction(
-        manifest.clone(),
-        0,
-        Arc::new(fixture_config()),
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    let target = merged
-        .blocks
-        .iter()
-        .flat_map(|block| block.data.iter().flatten())
-        .find(|record| record.key == b"item-a")
-        .unwrap();
+    persist_table(root, &manifest, 0, vec![put_rec(b"item-a", b"latest", 5)]).await;
+    persist_table(root, &manifest, 0, vec![put_rec(b"item-z", b"anchor", 6)]).await;
+    let records = run_compaction(&manifest, 0, fixture_config()).await;
+    let target = records.iter().find(|record| record.key == b"item-a").unwrap();
     assert_eq!(target.record_type, RecordType::Put);
     assert_eq!(target.value, b"latest");
     assert_eq!(target.lsn, 5);
     assert_eq!(manifest.snapshot().await.levels[&2], vec![deep]);
     drop(manifest);
 
-    let database = KV2::open(root, fixture_config()).await.unwrap();
-    assert_target_is_disk_only(&database).await;
-    assert_eq!(
-        database.get(b"item-a").await.unwrap().unwrap().as_ref(),
-        b"latest"
-    );
+    let database = open_disk_only(root).await;
+    assert_kv_get(&database, b"item-a", Some(b"latest")).await;
     assert_eq!(
         database
             .scan(b"item-a".to_vec()..=b"item-a".to_vec())
@@ -288,18 +269,15 @@ async fn compacted_tombstone_hides_deeper_value_until_persisted_reinsert() {
 async fn disk_only_scans_merge_lsn_order_across_files_and_levels() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    initialize_disk_fixture(root).await;
-    let manifest = ManifestManager::load_or_create(root.join("MANIFEST"))
-        .await
-        .unwrap();
+    let manifest = setup_disk_manifest(root).await;
     persist_table(
         root,
         &manifest,
         2,
         vec![
-            fixture_record(b"item-a", b"old", RecordType::Put, 1),
-            fixture_record(b"item-b", b"", RecordType::Delete, 2),
-            fixture_record(b"item-c", b"steady", RecordType::Put, 3),
+            put_rec(b"item-a", b"old", 1),
+            del_rec(b"item-b", 2),
+            put_rec(b"item-c", b"steady", 3),
         ],
     )
     .await;
@@ -307,31 +285,21 @@ async fn disk_only_scans_merge_lsn_order_across_files_and_levels() {
         root,
         &manifest,
         0,
-        vec![
-            fixture_record(b"item-a", b"", RecordType::Delete, 6),
-            fixture_record(b"item-b", b"new", RecordType::Put, 7),
-        ],
+        vec![del_rec(b"item-a", 6), put_rec(b"item-b", b"new", 7)],
     )
     .await;
     persist_table(
         root,
         &manifest,
         0,
-        vec![
-            fixture_record(b"item-a", b"older", RecordType::Put, 2),
-            fixture_record(b"item-b", b"", RecordType::Delete, 1),
-        ],
+        vec![put_rec(b"item-a", b"older", 2), del_rec(b"item-b", 1)],
     )
     .await;
     drop(manifest);
     for _ in 0..2 {
-        let database = KV2::open(root, fixture_config()).await.unwrap();
-        assert_target_is_disk_only(&database).await;
-        assert!(database.get(b"item-a").await.unwrap().is_none());
-        assert_eq!(
-            database.get(b"item-b").await.unwrap().unwrap().as_ref(),
-            b"new"
-        );
+        let database = open_disk_only(root).await;
+        assert_kv_get(&database, b"item-a", None).await;
+        assert_kv_get(&database, b"item-b", Some(b"new")).await;
         assert_eq!(
             database
                 .scan(b"item-a".to_vec()..b"item-c".to_vec())
@@ -363,56 +331,18 @@ async fn disk_only_scans_merge_lsn_order_across_files_and_levels() {
 async fn reclaim_unprotected_tombstones_but_keep_overlapping_deeper_ranges() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    initialize_disk_fixture(root).await;
-    let manifest = Arc::new(
-        ManifestManager::load_or_create(root.join("MANIFEST"))
-            .await
-            .unwrap(),
-    );
-    let deep = persist_table(
-        root,
-        &manifest,
-        2,
-        vec![fixture_record(b"protected", b"old", RecordType::Put, 1)],
-    )
-    .await;
-    let old = persist_table(
-        root,
-        &manifest,
-        1,
-        vec![fixture_record(b"free", b"old", RecordType::Put, 1)],
-    )
-    .await;
+    let manifest = setup_disk_manifest(root).await;
+    let deep = persist_table(root, &manifest, 2, vec![put_rec(b"protected", b"old", 1)]).await;
+    let old = persist_table(root, &manifest, 1, vec![put_rec(b"free", b"old", 1)]).await;
     let deletes = persist_table(
         root,
         &manifest,
         0,
-        vec![
-            fixture_record(b"free", b"", RecordType::Delete, 3),
-            fixture_record(b"protected", b"", RecordType::Delete, 4),
-        ],
+        vec![del_rec(b"free", 3), del_rec(b"protected", 4)],
     )
     .await;
-    let anchor = persist_table(
-        root,
-        &manifest,
-        0,
-        vec![fixture_record(b"z", b"live", RecordType::Put, 5)],
-    )
-    .await;
-    let merged = compaction(
-        manifest.clone(),
-        0,
-        Arc::new(fixture_config()),
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    let records: Vec<_> = merged
-        .blocks
-        .iter()
-        .flat_map(|block| block.data.iter().flatten())
-        .collect();
+    let anchor = persist_table(root, &manifest, 0, vec![put_rec(b"z", b"live", 5)]).await;
+    let records = run_compaction(&manifest, 0, fixture_config()).await;
     assert!(!records.iter().any(|record| record.key == b"free"));
     assert!(
         records
@@ -424,10 +354,9 @@ async fn reclaim_unprotected_tombstones_but_keep_overlapping_deeper_ranges() {
     }
     assert!(Path::new(&deep.path).exists());
     drop(manifest);
-    let mut database = KV2::open(root, fixture_config()).await.unwrap();
-    assert_target_is_disk_only(&database).await;
-    assert!(database.get(b"free").await.unwrap().is_none());
-    assert!(database.get(b"protected").await.unwrap().is_none());
+    let mut database = open_disk_only(root).await;
+    assert_kv_get(&database, b"free", None).await;
+    assert_kv_get(&database, b"protected", None).await;
     assert_eq!(
         database
             .scan(b"free".to_vec()..=b"z".to_vec())
@@ -441,60 +370,26 @@ async fn reclaim_unprotected_tombstones_but_keep_overlapping_deeper_ranges() {
         .unwrap();
     drop(database);
     let database = KV2::open(root, fixture_config()).await.unwrap();
-    assert_eq!(
-        database.get(b"free").await.unwrap().unwrap().as_ref(),
-        b"new"
-    );
+    assert_kv_get(&database, b"free", Some(b"new")).await;
 }
 
 #[tokio::test]
 async fn all_deleted_compaction_removes_inputs_without_creating_an_output() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    initialize_disk_fixture(root).await;
-    let manifest = Arc::new(
-        ManifestManager::load_or_create(root.join("MANIFEST"))
-            .await
-            .unwrap(),
-    );
-    let old = persist_table(
-        root,
-        &manifest,
-        1,
-        vec![fixture_record(b"key", b"old", RecordType::Put, 1)],
-    )
-    .await;
-    let delete = persist_table(
-        root,
-        &manifest,
-        0,
-        vec![fixture_record(b"key", b"", RecordType::Delete, 2)],
-    )
-    .await;
-    let absent = persist_table(
-        root,
-        &manifest,
-        0,
-        vec![fixture_record(b"other", b"", RecordType::Delete, 3)],
-    )
-    .await;
-    let merged = compaction(
-        manifest.clone(),
-        0,
-        Arc::new(fixture_config()),
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    assert!(merged.blocks.is_empty());
+    let manifest = setup_disk_manifest(root).await;
+    let old = persist_table(root, &manifest, 1, vec![put_rec(b"key", b"old", 1)]).await;
+    let delete = persist_table(root, &manifest, 0, vec![del_rec(b"key", 2)]).await;
+    let absent = persist_table(root, &manifest, 0, vec![del_rec(b"other", 3)]).await;
+    let records = run_compaction(&manifest, 0, fixture_config()).await;
+    assert!(records.is_empty());
     assert!(manifest.snapshot().await.levels.is_empty());
     for input in [old, delete, absent] {
         assert!(!Path::new(&input.path).exists());
     }
     drop(manifest);
-    let database = KV2::open(root, fixture_config()).await.unwrap();
-    assert_target_is_disk_only(&database).await;
-    assert!(database.get(b"key").await.unwrap().is_none());
+    let database = open_disk_only(root).await;
+    assert_kv_get(&database, b"key", None).await;
     assert!(
         database
             .scan(b"key".to_vec()..=b"other".to_vec())
@@ -508,30 +403,19 @@ async fn all_deleted_compaction_removes_inputs_without_creating_an_output() {
 async fn selective_compaction_partitions_outputs_and_keeps_unrelated_files() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    initialize_disk_fixture(root).await;
-    let manifest = Arc::new(
-        ManifestManager::load_or_create(root.join("MANIFEST"))
-            .await
-            .unwrap(),
-    );
+    let manifest = setup_disk_manifest(root).await;
     let old = persist_table(
         root,
         &manifest,
         1,
-        vec![
-            fixture_record(b"a", b"old-a", RecordType::Put, 1),
-            fixture_record(b"b", b"old-b", RecordType::Put, 2),
-        ],
+        vec![put_rec(b"a", b"old-a", 1), put_rec(b"b", b"old-b", 2)],
     )
     .await;
     let untouched_l1 = persist_table(
         root,
         &manifest,
         1,
-        vec![
-            fixture_record(b"x", b"cold-x", RecordType::Put, 3),
-            fixture_record(b"z", b"cold-z", RecordType::Put, 4),
-        ],
+        vec![put_rec(b"x", b"cold-x", 3), put_rec(b"z", b"cold-z", 4)],
     )
     .await;
     // a + b occupy exactly 80 encoded record bytes. c exceeds the target
@@ -645,66 +529,32 @@ async fn selective_compaction_partitions_outputs_and_keeps_unrelated_files() {
 async fn compaction_closes_transitive_overlaps_and_protects_deeper_deletes() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    initialize_disk_fixture(root).await;
-    let manifest = Arc::new(
-        ManifestManager::load_or_create(root.join("MANIFEST"))
-            .await
-            .unwrap(),
-    );
-    let deep = persist_table(
-        root,
-        &manifest,
-        2,
-        vec![fixture_record(b"n", b"ancient", RecordType::Put, 1)],
-    )
-    .await;
+    let manifest = setup_disk_manifest(root).await;
+    let deep = persist_table(root, &manifest, 2, vec![put_rec(b"n", b"ancient", 1)]).await;
     for records in [
-        vec![
-            fixture_record(b"a", b"old-a", RecordType::Put, 2),
-            fixture_record(b"m", b"middle", RecordType::Put, 3),
-        ],
-        vec![
-            fixture_record(b"n", b"old-n", RecordType::Put, 4),
-            fixture_record(b"p", b"preserved", RecordType::Put, 5),
-        ],
-        vec![
-            fixture_record(b"q", b"old-q", RecordType::Put, 6),
-            fixture_record(b"s", b"stop", RecordType::Put, 7),
-        ],
+        vec![put_rec(b"a", b"old-a", 2), put_rec(b"m", b"middle", 3)],
+        vec![put_rec(b"n", b"old-n", 4), put_rec(b"p", b"preserved", 5)],
+        vec![put_rec(b"q", b"old-q", 6), put_rec(b"s", b"stop", 7)],
     ] {
         persist_table(root, &manifest, 1, records).await;
     }
-    let cold = persist_table(
-        root,
-        &manifest,
-        1,
-        vec![fixture_record(b"z", b"cold", RecordType::Put, 8)],
-    )
-    .await;
+    let cold = persist_table(root, &manifest, 1, vec![put_rec(b"z", b"cold", 8)]).await;
     for records in [
-        vec![fixture_record(b"a", b"new-a", RecordType::Put, 10)],
-        vec![
-            fixture_record(b"l", b"left", RecordType::Put, 20),
-            fixture_record(b"n", b"", RecordType::Delete, 21),
-        ],
-        vec![
-            fixture_record(b"o", b"right", RecordType::Put, 30),
-            fixture_record(b"q", b"new-q", RecordType::Put, 31),
-        ],
+        vec![put_rec(b"a", b"new-a", 10)],
+        vec![put_rec(b"l", b"left", 20), del_rec(b"n", 21)],
+        vec![put_rec(b"o", b"right", 30), put_rec(b"q", b"new-q", 31)],
     ] {
         persist_table(root, &manifest, 0, records).await;
     }
-    compaction(
-        manifest.clone(),
+    let _ = run_compaction(
+        &manifest,
         0,
-        Arc::new(StorageConfig {
+        StorageConfig {
             target_sstable_bytes: 50,
             ..fixture_config()
-        }),
-        CancellationToken::new(),
+        },
     )
-    .await
-    .unwrap();
+    .await;
     let snapshot = manifest.snapshot().await;
     assert!(!snapshot.levels.contains_key(&0));
     assert_eq!(snapshot.levels[&2], vec![deep]);

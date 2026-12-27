@@ -14,25 +14,9 @@ use ceredb::{
 };
 use tempfile::TempDir;
 
-const PAYLOAD_MARKER: &[u8] = b"PAYLOAD-MARKER";
+use crate::common::{assert_kv_get, files_under};
 
-fn files_under(directory: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let mut pending = vec![directory.to_path_buf()];
-    while let Some(current) = pending.pop() {
-        for entry in fs::read_dir(&current).unwrap() {
-            let entry = entry.unwrap();
-            let file_type = entry.file_type().unwrap();
-            if file_type.is_dir() {
-                pending.push(entry.path());
-            } else if file_type.is_file() {
-                files.push(entry.path());
-            }
-        }
-    }
-    files.sort();
-    files
-}
+const PAYLOAD_MARKER: &[u8] = b"PAYLOAD-MARKER";
 
 fn snapshot_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
     files_under(root)
@@ -134,18 +118,87 @@ fn wide_batch(prefix: &str) -> Vec<BatchOperation> {
         .collect()
 }
 
+async fn open_put_shutdown_exp(root: &Path, key: &[u8], value: &[u8]) {
+    let mut engine = ExperimentalEngine::open(root).await.unwrap();
+    engine.put(key.to_vec(), value.to_vec()).await.unwrap();
+    engine.shutdown().await.unwrap();
+}
+
+async fn seed_three_fts_docs(index: &mut FtsIndex<ExperimentalEngine>) -> f64 {
+    index
+        .put_documents(vec![
+            (DocumentId::new("a").unwrap(), b"red apple harvest".to_vec()),
+            (DocumentId::new("b").unwrap(), b"red berry harvest".to_vec()),
+            (DocumentId::new("c").unwrap(), b"green pear harvest".to_vec()),
+        ])
+        .await
+        .unwrap();
+    let hits = index
+        .search_ranked(
+            FtsQuery::And(vec!["red".into(), "apple".into()]),
+            10,
+            Bm25Config::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id.as_str(), "a");
+    assert!(hits[0].score.is_finite() && hits[0].score > 0.0);
+    hits[0].score
+}
+
+async fn assert_red_apple_hit(index: &FtsIndex<ExperimentalEngine>, expected_score: f64) {
+    let hits = index
+        .search_ranked(
+            FtsQuery::And(vec!["red".into(), "apple".into()]),
+            10,
+            Bm25Config::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id.as_str(), "a");
+    assert_eq!(hits[0].score, expected_score);
+}
+
+fn assert_no_payload_marker(sstable_dir: &Path, label: &str) {
+    let sstables = files_under(sstable_dir);
+    assert!(!sstables.is_empty());
+    for path in sstables {
+        let bytes = fs::read(&path).unwrap();
+        assert!(
+            !bytes
+                .windows(PAYLOAD_MARKER.len())
+                .any(|window| window == PAYLOAD_MARKER),
+            "{label} {} must not contain payload bytes",
+            path.display()
+        );
+    }
+}
+
+fn corrupt_wal_payload(root: &Path, marker: &[u8]) {
+    let segment = wal_segment_containing(root, marker);
+    let mut bytes = fs::read(&segment).unwrap();
+    let position = bytes
+        .windows(marker.len())
+        .position(|window| window == marker)
+        .unwrap();
+    bytes[position] ^= 0xff;
+    fs::write(&segment, bytes).unwrap();
+}
+
+async fn write_uncommitted_tail_and_truncate(dir: &Path, key: &[u8], val: &[u8], trim: u64) {
+    let mut engine = cleaned_engine(dir).await;
+    engine.put(key.to_vec(), val.to_vec()).await.unwrap();
+    engine.await_pending_writes().await.unwrap();
+    drop(engine);
+    truncate_wal_tail(&last_wal_segment(dir), trim);
+}
+
 #[tokio::test]
 async fn foreign_format_guards_preserve_bytes() {
     let experimental_root = TempDir::new().unwrap();
-    let mut experimental = ExperimentalEngine::open(experimental_root.path())
-        .await
-        .unwrap();
-    experimental
-        .put(b"key".to_vec(), b"value".to_vec())
-        .await
-        .unwrap();
-    experimental.shutdown().await.unwrap();
-    drop(experimental);
+    open_put_shutdown_exp(experimental_root.path(), b"key", b"value").await;
 
     let before = snapshot_tree(experimental_root.path());
     let index_dir = generation_directory(experimental_root.path()).join("index");
@@ -155,18 +208,14 @@ async fn foreign_format_guards_preserve_bytes() {
             .is_err()
     );
     assert!(KV2::open_with_defaults(&index_dir).await.is_err());
-    let raft = RaftKV2::open(
-        experimental_root.path(),
-        StorageConfig::default(),
-        RaftNodeConfig {
-            node_id: 1,
-            peers: Vec::new(),
-            http_bind: "127.0.0.1:0".parse().unwrap(),
-            raft_dir: experimental_root.path().join("raft"),
-        },
-    )
-    .await;
-    assert!(raft.is_err());
+    assert!(
+        raft_engine_open(
+            experimental_root.path(),
+            experimental_root.path().join("raft")
+        )
+        .await
+        .is_err()
+    );
     assert_eq!(snapshot_tree(experimental_root.path()), before);
 
     let normal_root = TempDir::new().unwrap();
@@ -313,18 +362,7 @@ async fn flush_and_compaction_keep_payloads_out_of_index_sstables() {
                 .any(|window| window == PAYLOAD_MARKER)),
             "the primary WAL must retain payload bytes"
         );
-        let sstables = files_under(&sstable_dir);
-        assert!(!sstables.is_empty());
-        for path in sstables {
-            let bytes = fs::read(&path).unwrap();
-            assert!(
-                !bytes
-                    .windows(PAYLOAD_MARKER.len())
-                    .any(|window| window == PAYLOAD_MARKER),
-                "index SSTable {} must not contain payload bytes",
-                path.display()
-            );
-        }
+        assert_no_payload_marker(&sstable_dir, "index SSTable");
         engine.shutdown().await.unwrap();
     }
     let levels = manifest_levels(&generation_directory(directory.path()).join("index")).await;
@@ -358,16 +396,7 @@ async fn flush_and_compaction_keep_payloads_out_of_index_sstables() {
             &wide_value("a", 1199)
         );
         assert_eq!(engine.scan(..).await.unwrap().len(), 2400);
-        for path in files_under(&sstable_dir) {
-            let bytes = fs::read(&path).unwrap();
-            assert!(
-                !bytes
-                    .windows(PAYLOAD_MARKER.len())
-                    .any(|window| window == PAYLOAD_MARKER),
-                "compacted SSTable {} must not contain payload bytes",
-                path.display()
-            );
-        }
+        assert_no_payload_marker(&sstable_dir, "compacted SSTable");
         engine.shutdown().await.unwrap();
     }
     let index_dir = generation_directory(directory.path()).join("index");
@@ -426,29 +455,7 @@ async fn fts_documents_and_bm25_survive_experimental_reopen() {
     {
         let engine = ExperimentalEngine::open(directory.path()).await.unwrap();
         let mut index = FtsIndex::open(engine).await.unwrap();
-        index
-            .put_documents(vec![
-                (DocumentId::new("a").unwrap(), b"red apple harvest".to_vec()),
-                (DocumentId::new("b").unwrap(), b"red berry harvest".to_vec()),
-                (
-                    DocumentId::new("c").unwrap(),
-                    b"green pear harvest".to_vec(),
-                ),
-            ])
-            .await
-            .unwrap();
-        let hits = index
-            .search_ranked(
-                FtsQuery::And(vec!["red".into(), "apple".into()]),
-                10,
-                Bm25Config::default(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].id.as_str(), "a");
-        assert!(hits[0].score.is_finite() && hits[0].score > 0.0);
-        expected_score = hits[0].score;
+        expected_score = seed_three_fts_docs(&mut index).await;
         assert_eq!(
             index
                 .search(
@@ -465,17 +472,7 @@ async fn fts_documents_and_bm25_survive_experimental_reopen() {
 
     let engine = ExperimentalEngine::open(directory.path()).await.unwrap();
     let index = FtsIndex::open(engine).await.unwrap();
-    let hits = index
-        .search_ranked(
-            FtsQuery::And(vec!["red".into(), "apple".into()]),
-            10,
-            Bm25Config::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].id.as_str(), "a");
-    assert_eq!(hits[0].score, expected_score);
+    assert_red_apple_hit(&index, expected_score).await;
     assert_eq!(
         index
             .get_document(&DocumentId::new("b").unwrap())
@@ -516,16 +513,7 @@ async fn cancelled_admitted_write_keeps_barrier_and_writer_healthy() {
 #[tokio::test]
 async fn corrupt_current_tampered_wal_and_missing_wal_fail_closed() {
     let corrupt_current = TempDir::new().unwrap();
-    {
-        let mut engine = ExperimentalEngine::open(corrupt_current.path())
-            .await
-            .unwrap();
-        engine
-            .put(b"key".to_vec(), b"value".to_vec())
-            .await
-            .unwrap();
-        engine.shutdown().await.unwrap();
-    }
+    open_put_shutdown_exp(corrupt_current.path(), b"key", b"value").await;
     let current_path = corrupt_current.path().join("CURRENT");
     let mut current = fs::read(&current_path).unwrap();
     current[0] ^= 0x01;
@@ -542,23 +530,7 @@ async fn corrupt_current_tampered_wal_and_missing_wal_fail_closed() {
         .put(b"tamper".to_vec(), b"tamper-target-value".to_vec())
         .await
         .unwrap();
-    let wal_dir = generation_directory(tampered_wal.path()).join("wal");
-    let segment = wal_segments(&wal_dir)
-        .into_iter()
-        .find(|path| {
-            fs::read(path)
-                .unwrap()
-                .windows(b"tamper-target-value".len())
-                .any(|window| window == b"tamper-target-value")
-        })
-        .unwrap();
-    let mut bytes = fs::read(&segment).unwrap();
-    let position = bytes
-        .windows(b"tamper-target-value".len())
-        .position(|window| window == b"tamper-target-value")
-        .unwrap();
-    bytes[position] ^= 0xff;
-    fs::write(&segment, bytes).unwrap();
+    corrupt_wal_payload(tampered_wal.path(), b"tamper-target-value");
     assert!(matches!(
         engine.get(b"tamper").await,
         Err(DBError::Corrupted(_))
@@ -566,14 +538,7 @@ async fn corrupt_current_tampered_wal_and_missing_wal_fail_closed() {
     engine.shutdown().await.unwrap();
 
     let missing_wal = TempDir::new().unwrap();
-    {
-        let mut engine = ExperimentalEngine::open(missing_wal.path()).await.unwrap();
-        engine
-            .put(b"key".to_vec(), b"value".to_vec())
-            .await
-            .unwrap();
-        engine.shutdown().await.unwrap();
-    }
+    open_put_shutdown_exp(missing_wal.path(), b"key", b"value").await;
     for segment in wal_segments(&generation_directory(missing_wal.path()).join("wal")) {
         fs::remove_file(segment).unwrap();
     }
@@ -687,27 +652,8 @@ async fn clean_preserves_documents_and_bm25_scores() {
     let engine = ExperimentalEngine::open(directory.path()).await.unwrap();
     let (mut engine, expected_score) = {
         let mut index = FtsIndex::open(engine).await.unwrap();
-        index
-            .put_documents(vec![
-                (DocumentId::new("a").unwrap(), b"red apple harvest".to_vec()),
-                (DocumentId::new("b").unwrap(), b"red berry harvest".to_vec()),
-                (
-                    DocumentId::new("c").unwrap(),
-                    b"green pear harvest".to_vec(),
-                ),
-            ])
-            .await
-            .unwrap();
-        let hits = index
-            .search_ranked(
-                FtsQuery::And(vec!["red".into(), "apple".into()]),
-                10,
-                Bm25Config::default(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        (index.into_inner(), hits[0].score)
+        let score = seed_three_fts_docs(&mut index).await;
+        (index.into_inner(), score)
     };
     let before = engine.scan(..).await.unwrap();
     let stats = engine.clean().await.unwrap();
@@ -715,17 +661,7 @@ async fn clean_preserves_documents_and_bm25_scores() {
     assert_eq!(stats.deferred_cleanup_bytes, 0);
 
     let index = FtsIndex::open(engine).await.unwrap();
-    let hits = index
-        .search_ranked(
-            FtsQuery::And(vec!["red".into(), "apple".into()]),
-            10,
-            Bm25Config::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].id.as_str(), "a");
-    assert_eq!(hits[0].score, expected_score);
+    assert_red_apple_hit(&index, expected_score).await;
     assert_eq!(
         index
             .get_document(&DocumentId::new("b").unwrap())
@@ -744,21 +680,9 @@ async fn clean_preserves_documents_and_bm25_scores() {
 
     let engine = ExperimentalEngine::open(directory.path()).await.unwrap();
     let index = FtsIndex::open(engine).await.unwrap();
-    let hits = index
-        .search_ranked(
-            FtsQuery::And(vec!["red".into(), "apple".into()]),
-            10,
-            Bm25Config::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].score, expected_score);
+    assert_red_apple_hit(&index, expected_score).await;
     let mut engine = index.into_inner();
-    assert_eq!(
-        engine.get(b"post-clean").await.unwrap().unwrap().as_ref(),
-        b"ok"
-    );
+    assert_kv_get(&engine, b"post-clean", Some(b"ok")).await;
     engine.shutdown().await.unwrap();
 }
 
@@ -847,14 +771,7 @@ async fn empty_store_keeps_sequence_floor_across_clean_and_reopen() {
 #[tokio::test]
 async fn corrupted_current_blocks_generation_cleanup() {
     let directory = TempDir::new().unwrap();
-    {
-        let mut engine = ExperimentalEngine::open(directory.path()).await.unwrap();
-        engine
-            .put(b"key".to_vec(), b"value".to_vec())
-            .await
-            .unwrap();
-        engine.shutdown().await.unwrap();
-    }
+    open_put_shutdown_exp(directory.path(), b"key", b"value").await;
     let orphan = directory
         .path()
         .join("generations")
@@ -903,20 +820,7 @@ async fn clean_refuses_corrupt_source_payloads() {
     engine.await_pending_writes().await.unwrap();
 
     let generations = generation_directory(directory.path());
-    let mut corrupted = false;
-    for segment in wal_segments(&generations.join("wal")) {
-        let mut bytes = fs::read(&segment).unwrap();
-        if let Some(position) = bytes
-            .windows(marker.len())
-            .position(|window| window == marker)
-        {
-            bytes[position] ^= 0xff;
-            fs::write(&segment, bytes).unwrap();
-            corrupted = true;
-            break;
-        }
-    }
-    assert!(corrupted, "the source payload must be present in the WAL");
+    corrupt_wal_payload(directory.path(), &marker);
     let current_before = fs::read(directory.path().join("CURRENT")).unwrap();
     let generation_before = snapshot_tree(&generations);
 
@@ -999,23 +903,18 @@ async fn cleaned_engine(root: &Path) -> ExperimentalEngine {
 #[tokio::test]
 async fn clean_seal_accepts_strictly_appended_uncommitted_tail() {
     let directory = TempDir::new().unwrap();
-    let mut engine = cleaned_engine(directory.path()).await;
-    engine
-        .put(b"tail".to_vec(), b"not-committed".to_vec())
-        .await
-        .unwrap();
-    engine.await_pending_writes().await.unwrap();
-    drop(engine);
-
-    truncate_wal_tail(&last_wal_segment(directory.path()), COMMIT_FRAME_BYTES);
+    write_uncommitted_tail_and_truncate(
+        directory.path(),
+        b"tail",
+        b"not-committed",
+        COMMIT_FRAME_BYTES,
+    )
+    .await;
 
     let mut reopened = ExperimentalEngine::open(directory.path()).await.unwrap();
-    assert_eq!(
-        reopened.get(b"live").await.unwrap().unwrap().as_ref(),
-        b"acknowledged"
-    );
-    assert!(reopened.get(b"tail").await.unwrap().is_none());
-    assert!(reopened.get(b"doomed").await.unwrap().is_none());
+    assert_kv_get(&reopened, b"live", Some(b"acknowledged")).await;
+    assert_kv_get(&reopened, b"tail", None).await;
+    assert_kv_get(&reopened, b"doomed", None).await;
     assert_eq!(
         reopened.scan(..).await.unwrap(),
         vec![(b"live".to_vec(), b"acknowledged".to_vec())]
@@ -1028,37 +927,26 @@ async fn clean_seal_accepts_strictly_appended_uncommitted_tail() {
     drop(reopened);
 
     let mut reopened = ExperimentalEngine::open(directory.path()).await.unwrap();
-    assert_eq!(
-        reopened.get(b"live").await.unwrap().unwrap().as_ref(),
-        b"acknowledged"
-    );
-    assert_eq!(
-        reopened.get(b"after").await.unwrap().unwrap().as_ref(),
-        b"continued"
-    );
-    assert!(reopened.get(b"tail").await.unwrap().is_none());
+    assert_kv_get(&reopened, b"live", Some(b"acknowledged")).await;
+    assert_kv_get(&reopened, b"after", Some(b"continued")).await;
+    assert_kv_get(&reopened, b"tail", None).await;
     reopened.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn clean_seal_accepts_partial_update_append() {
     let directory = TempDir::new().unwrap();
-    let mut engine = cleaned_engine(directory.path()).await;
-    engine
-        .put(b"tail".to_vec(), b"not-committed".to_vec())
-        .await
-        .unwrap();
-    engine.await_pending_writes().await.unwrap();
-    drop(engine);
-
-    truncate_wal_tail(&last_wal_segment(directory.path()), COMMIT_FRAME_BYTES + 10);
+    write_uncommitted_tail_and_truncate(
+        directory.path(),
+        b"tail",
+        b"not-committed",
+        COMMIT_FRAME_BYTES + 10,
+    )
+    .await;
 
     let mut reopened = ExperimentalEngine::open(directory.path()).await.unwrap();
-    assert_eq!(
-        reopened.get(b"live").await.unwrap().unwrap().as_ref(),
-        b"acknowledged"
-    );
-    assert!(reopened.get(b"tail").await.unwrap().is_none());
+    assert_kv_get(&reopened, b"live", Some(b"acknowledged")).await;
+    assert_kv_get(&reopened, b"tail", None).await;
     reopened.shutdown().await.unwrap();
 }
 
@@ -1167,18 +1055,8 @@ async fn clean_seal_rejects_truncated_and_missing_sealed_segments() {
     ));
 
     let corrupt = TempDir::new().unwrap();
-    {
-        let engine = cleaned_engine(corrupt.path()).await;
-        drop(engine);
-    }
-    let segment = wal_segment_containing(corrupt.path(), b"acknowledged");
-    let mut bytes = fs::read(&segment).unwrap();
-    let position = bytes
-        .windows(b"acknowledged".len())
-        .position(|window| window == b"acknowledged")
-        .unwrap();
-    bytes[position] ^= 0xff;
-    fs::write(&segment, bytes).unwrap();
+    drop(cleaned_engine(corrupt.path()).await);
+    corrupt_wal_payload(corrupt.path(), b"acknowledged");
     assert!(matches!(
         ExperimentalEngine::open(corrupt.path()).await,
         Err(DBError::Corrupted(_))
@@ -1239,14 +1117,7 @@ async fn raft_engine_open(root: &Path, raft_dir: PathBuf) -> Result<RaftKV2, DBE
 #[tokio::test]
 async fn current_without_root_marker_rejects_normal_engines() {
     let directory = TempDir::new().unwrap();
-    {
-        let mut engine = ExperimentalEngine::open(directory.path()).await.unwrap();
-        engine
-            .put(b"live".to_vec(), b"acknowledged".to_vec())
-            .await
-            .unwrap();
-        engine.shutdown().await.unwrap();
-    }
+    open_put_shutdown_exp(directory.path(), b"live", b"acknowledged").await;
     fs::remove_file(directory.path().join("EXPERIMENTAL-WAL-VALUES")).unwrap();
 
     assert_normal_engines_reject(directory.path()).await;
@@ -1261,37 +1132,19 @@ async fn current_without_root_marker_rejects_normal_engines() {
 
 #[tokio::test]
 async fn bootstrap_residue_rejects_normal_engines() {
-    let current_temp = TempDir::new().unwrap();
-    fs::write(current_temp.path().join("CURRENT.tmp"), b"partial").unwrap();
-    assert_normal_engines_reject(current_temp.path()).await;
-
-    let marker_temp = TempDir::new().unwrap();
-    fs::write(
-        marker_temp.path().join("EXPERIMENTAL-WAL-VALUES.tmp"),
-        b"partial",
-    )
-    .unwrap();
-    assert_normal_engines_reject(marker_temp.path()).await;
-
-    let reservation = TempDir::new().unwrap();
-    fs::write(reservation.path().join("NEXT-GENERATION"), b"partial").unwrap();
-    assert_normal_engines_reject(reservation.path()).await;
-
-    let lock = TempDir::new().unwrap();
-    fs::write(lock.path().join("LOCK"), b"").unwrap();
-    assert_normal_engines_reject(lock.path()).await;
+    for (file_name, contents) in [
+        ("CURRENT.tmp", b"partial".as_slice()),
+        ("EXPERIMENTAL-WAL-VALUES.tmp", b"partial".as_slice()),
+        ("NEXT-GENERATION", b"partial".as_slice()),
+        ("LOCK", b"".as_slice()),
+    ] {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join(file_name), contents).unwrap();
+        assert_normal_engines_reject(dir.path()).await;
+    }
 
     let generation_only = TempDir::new().unwrap();
-    {
-        let mut engine = ExperimentalEngine::open(generation_only.path())
-            .await
-            .unwrap();
-        engine
-            .put(b"live".to_vec(), b"acknowledged".to_vec())
-            .await
-            .unwrap();
-        engine.shutdown().await.unwrap();
-    }
+    open_put_shutdown_exp(generation_only.path(), b"live", b"acknowledged").await;
     for artifact in [
         "EXPERIMENTAL-WAL-VALUES",
         "CURRENT",
@@ -1319,14 +1172,7 @@ async fn bootstrap_residue_rejects_normal_engines() {
 #[tokio::test]
 async fn raft_consensus_layer_rejects_experimental_raft_dir() {
     let experimental = TempDir::new().unwrap();
-    {
-        let mut engine = ExperimentalEngine::open(experimental.path()).await.unwrap();
-        engine
-            .put(b"key".to_vec(), b"value".to_vec())
-            .await
-            .unwrap();
-        engine.shutdown().await.unwrap();
-    }
+    open_put_shutdown_exp(experimental.path(), b"key", b"value").await;
     let before = snapshot_tree(experimental.path());
     let base = TempDir::new().unwrap();
     let opened = raft_engine_open(base.path(), experimental.path().to_path_buf()).await;
