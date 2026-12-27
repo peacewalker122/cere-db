@@ -5,11 +5,12 @@ use log::LevelFilter;
 
 use crate::server::ServerConfig;
 use crate::sql::{
-    BinaryBatchConfig, CommitDelayConfig, GroupCommitConfig, RaftSqlConfig, ReadConsistency,
-    SecondaryIndexConfig, SingleWalApplyConfig, SqlConfig, SqlStorageBackend,
+    BinaryBatchConfig, BinaryRpcConfig, CommitDelayConfig, GroupCommitConfig, RaftSqlConfig,
+    ReadConsistency, SecondaryIndexConfig, SingleWalApplyConfig, SqlConfig, SqlStorageBackend,
 };
 use crate::storage::cf_lsm::{
-    AsyncCheckpointConfig, BackgroundMaintenanceConfig, CfLsmConfig, WalPreallocateConfig,
+    AsyncCheckpointConfig, BackgroundMaintenanceConfig, BlockCacheConfig, CfLsmConfig,
+    WalPreallocateConfig,
 };
 use crate::storage::config::StorageConfig;
 use crate::storage::raft::RaftNodeConfig;
@@ -78,6 +79,9 @@ pub struct Config {
     #[arg(long, default_value_t = false)]
     pub raft_async_checkpoint: bool,
 
+    #[arg(long, default_value_t = false)]
+    pub raft_binary_rpc: bool,
+
     #[arg(long, default_value = "fsync")]
     pub raft_durability: String,
 
@@ -107,6 +111,15 @@ pub struct Config {
 
     #[arg(long, default_value = "false")]
     pub sql_wal_prealloc: bool,
+
+    #[arg(long, default_value_t = false)]
+    pub sql_block_cache: bool,
+
+    #[arg(long, default_value_t = 256)]
+    pub sql_block_cache_mb: usize,
+
+    #[arg(long, default_value_t = false)]
+    pub sql_block_cache_auto: bool,
 
     #[arg(long, default_value = "false")]
     pub server_mode: bool,
@@ -158,6 +171,29 @@ impl Config {
         Ok(config)
     }
 
+    fn build_block_cache_config(&self) -> Result<BlockCacheConfig, String> {
+        if self.sql_block_cache_auto && !self.sql_block_cache {
+            return Err("--sql-block-cache-auto requires --sql-block-cache".to_string());
+        }
+        if !self.sql_block_cache {
+            return Ok(BlockCacheConfig::default());
+        }
+        if self.sql_block_cache_auto {
+            return Ok(BlockCacheConfig::auto_sized());
+        }
+        if self.sql_block_cache_mb == 0 {
+            return Err(
+                "--sql-block-cache-mb must be greater than zero when --sql-block-cache is enabled"
+                    .to_string(),
+            );
+        }
+        let bytes = self
+            .sql_block_cache_mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| "--sql-block-cache-mb overflows usize".to_string())?;
+        Ok(BlockCacheConfig::enabled(bytes))
+    }
+
     pub fn to_sql_config(&self) -> Result<SqlConfig, String> {
         let backend = match self.sql_backend.to_lowercase().as_str() {
             "cf-lsm" => SqlStorageBackend::ColumnFamilyLsm,
@@ -182,6 +218,7 @@ impl Config {
             } else {
                 WalPreallocateConfig::default()
             },
+            block_cache: self.build_block_cache_config()?,
             ..CfLsmConfig::default()
         };
         lsm.validate().map_err(|err| err.to_string())?;
@@ -293,6 +330,7 @@ impl Config {
             } else {
                 WalPreallocateConfig::default()
             },
+            block_cache: self.build_block_cache_config()?,
             ..CfLsmConfig::default()
         };
         let durability = self.parse_raft_durability()?;
@@ -348,6 +386,11 @@ impl Config {
             single_wal_apply,
             secondary_indexes,
             binary_batch,
+            binary_rpc: if self.raft_binary_rpc {
+                BinaryRpcConfig::enabled()
+            } else {
+                BinaryRpcConfig::default()
+            },
             default_read_consistency,
             ..RaftSqlConfig::default()
         };
@@ -416,6 +459,7 @@ mod tests {
             raft_init: false,
             raft_single_wal: false,
             raft_async_checkpoint: false,
+            raft_binary_rpc: false,
             raft_durability: "fsync".to_string(),
             sql_mode: false,
             sql_read_local: false,
@@ -426,6 +470,9 @@ mod tests {
             sql_group_commit_delay_us: 0,
             sql_bg_maintenance: false,
             sql_wal_prealloc: false,
+            sql_block_cache: false,
+            sql_block_cache_mb: 256,
+            sql_block_cache_auto: false,
             server_mode: false,
             server_bind: "127.0.0.1:6380".to_string(),
             server_max_clients: 128,
@@ -745,5 +792,80 @@ mod tests {
         };
         let err = invalid.to_raft_sql_config().unwrap_err();
         assert!(err.contains("invalid --raft-durability 'async'"));
+    }
+
+    #[test]
+    fn test_block_cache_and_binary_rpc_flags() {
+        let defaults = Config::try_parse_from(["ceredb"]).unwrap();
+        assert!(!defaults.raft_binary_rpc);
+        assert!(!defaults.sql_block_cache);
+        assert_eq!(defaults.sql_block_cache_mb, 256);
+        assert!(!defaults.sql_block_cache_auto);
+
+        let sql_defaults = defaults.to_sql_config().unwrap();
+        assert!(!sql_defaults.lsm.block_cache.enabled);
+        assert!(!sql_defaults.lsm.block_cache.auto_size);
+
+        let raft_defaults = Config {
+            sql_mode: true,
+            raft_mode: true,
+            ..test_config()
+        }
+        .to_raft_sql_config()
+        .unwrap();
+        assert!(!raft_defaults.lsm.block_cache.enabled);
+        assert!(!raft_defaults.lsm.block_cache.auto_size);
+        assert!(!raft_defaults.binary_rpc.enabled);
+
+        let fixed = Config::try_parse_from([
+            "ceredb",
+            "--sql-mode",
+            "--sql-block-cache",
+            "--sql-block-cache-mb",
+            "128",
+        ])
+        .unwrap();
+        let fixed_sql = fixed.to_sql_config().unwrap();
+        assert!(fixed_sql.lsm.block_cache.enabled);
+        assert!(!fixed_sql.lsm.block_cache.auto_size);
+        assert_eq!(
+            fixed_sql.lsm.block_cache.capacity_bytes,
+            128 * 1024 * 1024
+        );
+
+        let auto = Config::try_parse_from([
+            "ceredb",
+            "--sql-mode",
+            "--sql-block-cache",
+            "--sql-block-cache-auto",
+        ])
+        .unwrap();
+        let auto_sql = auto.to_sql_config().unwrap();
+        assert!(auto_sql.lsm.block_cache.enabled);
+        assert!(auto_sql.lsm.block_cache.auto_size);
+
+        let auto_without_cache =
+            Config::try_parse_from(["ceredb", "--sql-mode", "--sql-block-cache-auto"]).unwrap();
+        assert!(auto_without_cache.to_sql_config().is_err());
+
+        let zero_mb = Config::try_parse_from([
+            "ceredb",
+            "--sql-mode",
+            "--sql-block-cache",
+            "--sql-block-cache-mb",
+            "0",
+        ])
+        .unwrap();
+        assert!(zero_mb.to_sql_config().is_err());
+
+        let bin_rpc = Config::try_parse_from([
+            "ceredb",
+            "--sql-mode",
+            "--raft-mode",
+            "--raft-binary-rpc",
+        ])
+        .unwrap();
+        let bin_rpc_cfg = bin_rpc.to_raft_sql_config().unwrap();
+        assert!(bin_rpc_cfg.binary_rpc.enabled);
     }
 }
