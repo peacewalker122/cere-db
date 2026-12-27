@@ -7,8 +7,8 @@ use crate::storage::btree::{
     BTreeStats, CATALOG_FILE_ID, FileId, PageTxn, PagedBTree, PagerStore,
 };
 use crate::storage::cf_lsm::{
-    BackgroundMaintenanceMetrics, CATALOG_CF_ID, CfLsmConfig, CfLsmSnapshot, CfLsmStats,
-    CfLsmStore, CfLsmTxn,
+    BackgroundMaintenanceMetrics, BlockCacheMetrics, CATALOG_CF_ID, CfLsmConfig, CfLsmSnapshot,
+    CfLsmStats, CfLsmStore, CfLsmTxn,
 };
 
 const _: () = assert!(CATALOG_FILE_ID == CATALOG_CF_ID);
@@ -322,6 +322,13 @@ impl SqlStore {
         match self {
             Self::PagedBTree(_) => BackgroundMaintenanceMetrics::default(),
             Self::ColumnFamilyLsm(store) => store.background_maintenance_metrics(),
+        }
+    }
+
+    pub(crate) fn block_cache_metrics(&self) -> BlockCacheMetrics {
+        match self {
+            Self::PagedBTree(_) => BlockCacheMetrics::default(),
+            Self::ColumnFamilyLsm(store) => store.block_cache_metrics(),
         }
     }
 

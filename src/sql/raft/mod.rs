@@ -39,7 +39,8 @@ use crate::sql::raft::types::{
 use crate::sql::storage_backend::{SqlStorageBackend, SqlStorageStats, SqlStore};
 use crate::sql::types::{BinaryAppendBatch, BinaryIndexFetch, BinaryRow};
 use crate::storage::cf_lsm::{
-    AsyncCheckpointConfig, BackgroundMaintenanceMetrics, CfLsmConfig, ExternalWalConfig,
+    AsyncCheckpointConfig, BackgroundMaintenanceMetrics, BlockCacheMetrics, CfLsmConfig,
+    ExternalWalConfig,
 };
 use crate::storage::raft_wal::{RaftWalConfig, SegmentedRaftLogStore};
 
@@ -963,6 +964,14 @@ impl RaftSqlDatabase {
             .read()
             .map_err(|_| DBError::MutexPoisoned("SQL store read lock poisoned".to_string()))?;
         Ok(guard.background_maintenance_metrics())
+    }
+
+    pub fn block_cache_metrics(&self) -> Result<BlockCacheMetrics, DBError> {
+        let guard = self
+            .store
+            .read()
+            .map_err(|_| DBError::MutexPoisoned("SQL store read lock poisoned".to_string()))?;
+        Ok(guard.block_cache_metrics())
     }
 
     pub fn verify_local_storage(&self) -> Result<SqlStorageStats, DBError> {

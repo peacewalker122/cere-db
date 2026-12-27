@@ -25,7 +25,7 @@ use crate::sql::types::{
     PartitionStrategy, RowCodec, SqlType, SqlValue, TableSchema, cmp_values, coerce_literal,
 };
 use crate::storage::btree::{BTreeStats, FileId};
-use crate::storage::cf_lsm::CfLsmConfig;
+use crate::storage::cf_lsm::{BlockCacheMetrics, CfLsmConfig};
 
 const DEFAULT_MAX_BATCH_REQUESTS: usize = 64;
 const DEFAULT_MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
@@ -588,6 +588,11 @@ impl SqlDatabase {
 
     pub fn commit_metrics(&self) -> SqlCommitMetricsSnapshot {
         self.metrics.snapshot()
+    }
+
+    pub fn block_cache_metrics(&self) -> Result<BlockCacheMetrics, DBError> {
+        let store = self.read_store()?;
+        Ok(store.block_cache_metrics())
     }
 
     pub fn execute_transaction(&self, statements: &[&str]) -> Result<Vec<QueryResult>, DBError> {

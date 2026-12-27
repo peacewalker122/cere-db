@@ -23,15 +23,20 @@ pub use server::{
     SqlEntrypoint, TaskSpawner, TcpClient, TcpTransport, TokioSpawner,
 };
 pub use sql::{
-    BinaryAppendBatch, BinaryBatchConfig, BinaryIndexFetch, BinaryRow, CommitDelayConfig,
-    ExplainPlan, GroupCommitConfig, IndexDef, MultiRaftCluster, MultiRaftConfig,
-    MultiRaftShardStatus, QueryResult, RaftSqlConfig, RaftSqlDatabase, ReadConsistency,
+    BinaryAppendBatch, BinaryBatchConfig, BinaryIndexFetch, BinaryRow, BinaryRpcConfig,
+    CommitDelayConfig, DecodedFrame, ExplainPlan, FLAG_ERR, FLAG_OK, FaultInjectingRaftTransport,
+    GroupCommitConfig, IndexDef, MultiRaftCluster, MultiRaftConfig, MultiRaftShardStatus,
+    QueryResult, RaftRpcTransport, RaftSqlConfig, RaftSqlDatabase, ReadConsistency, RpcOp,
     SecondaryIndexConfig, SingleWalApplyConfig, SqlCommitMetricsSnapshot, SqlConfig, SqlDatabase,
-    SqlStorageBackend, SqlStorageStats, SqlType, SqlValue,
+    SqlStorageBackend, SqlStorageStats, SqlType, SqlValue, TcpBinaryRaftTransport, decode_frame,
+    encode_frame,
 };
 pub use storage::cf_lsm::{
-    AsyncCheckpointConfig, BackgroundMaintenanceConfig, BackgroundMaintenanceMetrics, CfLsmConfig,
-    CfLsmStats, ExternalWalConfig, WalPreallocateConfig,
+    AsyncCheckpointConfig, BackgroundMaintenanceConfig, BackgroundMaintenanceMetrics,
+    BlockCacheConfig, BlockCacheKey, BlockCacheMetrics, CfLsmConfig, CfLsmStats,
+    ClockRingBlockCache, ExternalWalConfig, FaultInjectingBlockCache, NoopBlockCache,
+    SstableBlockCache, WalPreallocateConfig, resolve_auto_cache_bytes,
+    resolve_auto_cache_bytes_from_meminfo,
 };
 pub use storage::config::StorageConfig;
 pub use storage::experimental::{CleanStats, ExperimentalEngine};
