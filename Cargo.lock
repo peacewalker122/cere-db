@@ -361,6 +361,7 @@ dependencies = [
  "hegeltest",
  "log",
  "openraft",
+ "rand 0.8.6",
  "reqwest",
  "serde",
  "serde_json",
