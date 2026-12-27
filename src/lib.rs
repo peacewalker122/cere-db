@@ -5,6 +5,7 @@ pub mod error;
 pub mod fts;
 pub mod repl;
 pub mod server;
+pub mod sim;
 pub mod sql;
 pub mod storage;
 pub mod testing;
