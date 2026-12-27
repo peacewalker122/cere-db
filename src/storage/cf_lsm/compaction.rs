@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::DBError;
@@ -10,6 +10,7 @@ use crate::storage::cf_lsm::sstable::{
 };
 use crate::storage::cf_lsm::{CfId, CfLsmConfig};
 use crate::storage::record::{MemtableRecord, RecordType};
+use crate::storage::wal_framing;
 
 const SSTABLE_DIR: &str = "sstable";
 const CF_DIGITS: usize = 20;
@@ -25,13 +26,6 @@ pub fn level_dir(root: &Path, cf_id: CfId, level: u32) -> PathBuf {
 
 pub fn sstable_path(root: &Path, cf_id: CfId, level: u32, file_id: u64) -> PathBuf {
     level_dir(root, cf_id, level).join(format!("sstable-{file_id:0FILE_DIGITS$}.dat"))
-}
-
-fn sync_dir_if_exists(path: &Path) -> Result<(), DBError> {
-    if path.exists() {
-        File::open(path)?.sync_all()?;
-    }
-    Ok(())
 }
 
 fn ranges_overlap(a_min: &[u8], a_max: &[u8], b_min: &[u8], b_max: &[u8]) -> bool {
@@ -55,12 +49,9 @@ fn pick_compaction_level(
         .collect();
     deeper_levels.sort_unstable_by(|a, b| b.cmp(a));
     for level in deeper_levels {
-        let Some(files) = cf.levels.get(&level) else {
+        let Some(files) = cf.levels.get(&level).filter(|f| !f.is_empty()) else {
             continue;
         };
-        if files.is_empty() {
-            continue;
-        }
         let target = config
             .level_base_bytes
             .saturating_mul(config.level_size_multiplier.saturating_pow(level - 1));
@@ -89,20 +80,13 @@ fn key_overlaps_deeper_levels(
     target_level: u32,
     key: &[u8],
 ) -> bool {
-    let Some(cf) = manifest.column_families.get(&cf_id) else {
-        return false;
-    };
-    for (&level, files) in &cf.levels {
-        if level <= target_level {
-            continue;
-        }
-        for meta in files {
-            if meta.smallest_key.as_slice() <= key && key <= meta.largest_key.as_slice() {
-                return true;
-            }
-        }
-    }
-    false
+    manifest.column_families.get(&cf_id).is_some_and(|cf| {
+        cf.levels
+            .iter()
+            .filter(|&(&level, _)| level > target_level)
+            .flat_map(|(_, files)| files.iter())
+            .any(|meta| meta.smallest_key.as_slice() <= key && key <= meta.largest_key.as_slice())
+    })
 }
 
 fn partition_records(
@@ -137,6 +121,19 @@ pub struct CompactionPlan {
     pub selected_next: Vec<CfSSTableMeta>,
 }
 
+impl CompactionPlan {
+    fn input_entries(&self) -> impl Iterator<Item = (u32, &CfSSTableMeta)> {
+        self.selected_current
+            .iter()
+            .map(move |meta| (self.source_level, meta))
+            .chain(
+                self.selected_next
+                    .iter()
+                    .map(move |meta| (self.target_level, meta)),
+            )
+    }
+}
+
 pub fn plan_next_compaction(
     root: &Path,
     cf_id: CfId,
@@ -157,7 +154,7 @@ pub fn plan_next_compaction(
     if current_files.is_empty() {
         return Ok(None);
     }
-    let selected_current: Vec<CfSSTableMeta> = if level == 0 {
+    let selected_current = if level == 0 {
         current_files
     } else {
         vec![current_files[0].clone()]
@@ -172,8 +169,11 @@ pub fn plan_next_compaction(
             max_key = meta.largest_key.clone();
         }
     }
-    let next_files = cf.levels.get(&target_level).cloned().unwrap_or_default();
-    let selected_next: Vec<CfSSTableMeta> = next_files
+    let selected_next = cf
+        .levels
+        .get(&target_level)
+        .cloned()
+        .unwrap_or_default()
         .into_iter()
         .filter(|meta| ranges_overlap(&min_key, &max_key, &meta.smallest_key, &meta.largest_key))
         .collect();
@@ -194,17 +194,12 @@ pub fn execute_compaction_io(
     alloc_file_id: &mut impl FnMut() -> Result<u64, DBError>,
 ) -> Result<Vec<CfSSTableMeta>, DBError> {
     let mut combined = Vec::new();
-    for meta in &plan.selected_current {
-        let path = sstable_path(root, plan.cf_id, plan.source_level, meta.file_id);
-        combined.append(&mut read_all_records(&path)?);
-    }
-    for meta in &plan.selected_next {
-        let path = sstable_path(root, plan.cf_id, plan.target_level, meta.file_id);
+    for (level, meta) in plan.input_entries() {
+        let path = sstable_path(root, plan.cf_id, level, meta.file_id);
         combined.append(&mut read_all_records(&path)?);
     }
 
-    let merged = merge_records_newest(combined);
-    let surviving: Vec<(Vec<u8>, MemtableRecord)> = merged
+    let surviving: Vec<(Vec<u8>, MemtableRecord)> = merge_records_newest(combined)
         .into_iter()
         .filter(|(key, record)| {
             record.record_type != RecordType::Delete
@@ -217,14 +212,13 @@ pub fn execute_compaction_io(
     for chunk in chunks {
         let file_id = alloc_file_id()?;
         let path = sstable_path(root, plan.cf_id, plan.target_level, file_id);
-        let meta = write_sstable(
+        new_outputs.push(write_sstable(
             &path,
             file_id,
             plan.target_level,
             &chunk,
             config.bloom_false_positive_rate,
-        )?;
-        new_outputs.push(meta);
+        )?);
     }
     Ok(new_outputs)
 }
@@ -258,28 +252,18 @@ pub fn apply_compaction_to_manifest(
 }
 
 pub fn cleanup_compaction_inputs(root: &Path, plan: &CompactionPlan) -> Result<(), DBError> {
-    for meta in &plan.selected_current {
-        let path = sstable_path(root, plan.cf_id, plan.source_level, meta.file_id);
+    for (level, meta) in plan.input_entries() {
+        let path = sstable_path(root, plan.cf_id, level, meta.file_id);
         if path.exists() {
             fs::remove_file(path)?;
         }
     }
-    for meta in &plan.selected_next {
-        let path = sstable_path(root, plan.cf_id, plan.target_level, meta.file_id);
-        if path.exists() {
-            fs::remove_file(path)?;
-        }
-    }
-    sync_dir_if_exists(&level_dir(root, plan.cf_id, plan.source_level))?;
-    sync_dir_if_exists(&level_dir(root, plan.cf_id, plan.target_level))?;
-    Ok(())
+    wal_framing::sync_dir_if_exists(&level_dir(root, plan.cf_id, plan.source_level))?;
+    wal_framing::sync_dir_if_exists(&level_dir(root, plan.cf_id, plan.target_level))
 }
 
 pub fn invalidate_compaction_inputs(cache: &dyn SstableBlockCache, plan: &CompactionPlan) {
-    for meta in &plan.selected_current {
-        cache.invalidate_sstable(plan.cf_id, meta.file_id);
-    }
-    for meta in &plan.selected_next {
+    for (_, meta) in plan.input_entries() {
         cache.invalidate_sstable(plan.cf_id, meta.file_id);
     }
 }

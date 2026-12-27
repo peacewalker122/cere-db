@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::DBError;
 use crate::storage::cf_lsm::CfId;
 use crate::storage::cf_lsm::sstable::CfSSTableMeta;
 use crate::storage::checksum::{calculate_crc32, verify_crc32};
+use crate::storage::wal_framing;
 
 const MANIFEST_MAGIC: &[u8; 8] = b"CERECFMA";
 const MANIFEST_VERSION: u32 = 1;
@@ -62,28 +62,20 @@ impl ManifestData {
         out.extend_from_slice(&self.replay_start_segment.to_be_bytes());
         out.extend_from_slice(&self.active_wal_segment.to_be_bytes());
 
-        let dropped_count = u32::try_from(self.dropped_cfs.len())
-            .map_err(|_| DBError::StorageError("dropped CF count overflow".to_string()))?;
-        out.extend_from_slice(&dropped_count.to_be_bytes());
+        push_u32_len(&mut out, self.dropped_cfs.len(), "dropped CF count overflow")?;
         for (cf_id, drop_seg) in &self.dropped_cfs {
             out.extend_from_slice(&cf_id.to_be_bytes());
             out.extend_from_slice(&drop_seg.to_be_bytes());
         }
 
-        let cf_count = u32::try_from(self.column_families.len())
-            .map_err(|_| DBError::StorageError("CF count overflow".to_string()))?;
-        out.extend_from_slice(&cf_count.to_be_bytes());
+        push_u32_len(&mut out, self.column_families.len(), "CF count overflow")?;
         for cf in self.column_families.values() {
             out.extend_from_slice(&cf.cf_id.to_be_bytes());
             out.extend_from_slice(&cf.flushed_seq.to_be_bytes());
-            let level_count = u32::try_from(cf.levels.len())
-                .map_err(|_| DBError::StorageError("level count overflow".to_string()))?;
-            out.extend_from_slice(&level_count.to_be_bytes());
+            push_u32_len(&mut out, cf.levels.len(), "level count overflow")?;
             for (level, files) in &cf.levels {
                 out.extend_from_slice(&level.to_be_bytes());
-                let file_count = u32::try_from(files.len())
-                    .map_err(|_| DBError::StorageError("SSTable count overflow".to_string()))?;
-                out.extend_from_slice(&file_count.to_be_bytes());
+                push_u32_len(&mut out, files.len(), "SSTable count overflow")?;
                 for meta in files {
                     out.extend_from_slice(&meta.file_id.to_be_bytes());
                     out.extend_from_slice(&meta.level.to_be_bytes());
@@ -108,8 +100,7 @@ impl ManifestData {
         verify_crc32(body, u32::from_be_bytes(crc_bytes))?;
 
         let mut reader = ByteReader::new(body);
-        let magic = reader.read_exact(8)?;
-        if magic != MANIFEST_MAGIC {
+        if reader.read_exact(8)? != MANIFEST_MAGIC {
             return Err(DBError::Corrupted("invalid CF-LSM manifest magic".to_string()));
         }
         let version = reader.read_u32()?;
@@ -126,9 +117,7 @@ impl ManifestData {
         let dropped_count = reader.read_u32()? as usize;
         let mut dropped_cfs = BTreeMap::new();
         for _ in 0..dropped_count {
-            let cf_id = reader.read_u64()?;
-            let drop_seg = reader.read_u64()?;
-            dropped_cfs.insert(cf_id, drop_seg);
+            dropped_cfs.insert(reader.read_u64()?, reader.read_u64()?);
         }
 
         let cf_count = reader.read_u32()? as usize;
@@ -202,10 +191,14 @@ impl ManifestData {
     }
 }
 
+fn push_u32_len(out: &mut Vec<u8>, len: usize, msg: &str) -> Result<(), DBError> {
+    let val = u32::try_from(len).map_err(|_| DBError::StorageError(msg.to_string()))?;
+    out.extend_from_slice(&val.to_be_bytes());
+    Ok(())
+}
+
 fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), DBError> {
-    let len = u32::try_from(bytes.len())
-        .map_err(|_| DBError::StorageError("manifest byte field overflow".to_string()))?;
-    out.extend_from_slice(&len.to_be_bytes());
+    push_u32_len(out, bytes.len(), "manifest byte field overflow")?;
     out.extend_from_slice(bytes);
     Ok(())
 }
@@ -234,13 +227,11 @@ impl<'a> ByteReader<'a> {
     }
 
     fn read_u32(&mut self) -> Result<u32, DBError> {
-        let raw: [u8; 4] = self.read_exact(4)?.try_into()?;
-        Ok(u32::from_be_bytes(raw))
+        Ok(u32::from_be_bytes(self.read_exact(4)?.try_into()?))
     }
 
     fn read_u64(&mut self) -> Result<u64, DBError> {
-        let raw: [u8; 8] = self.read_exact(8)?.try_into()?;
-        Ok(u64::from_be_bytes(raw))
+        Ok(u64::from_be_bytes(self.read_exact(8)?.try_into()?))
     }
 
     fn read_bytes(&mut self) -> Result<Vec<u8>, DBError> {
@@ -263,21 +254,7 @@ pub fn manifest_temp_path(root: &Path) -> PathBuf {
 
 pub fn save_manifest_atomic(root: &Path, data: &ManifestData) -> Result<(), DBError> {
     let encoded = data.encode()?;
-    let tmp = manifest_temp_path(root);
-    let target = manifest_path(root);
-    {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)?;
-        file.write_all(&encoded)?;
-        file.flush()?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp, &target)?;
-    File::open(root)?.sync_all()?;
-    Ok(())
+    wal_framing::atomic_write_file(root, MANIFEST_TEMP_FILE, MANIFEST_FILE, &encoded)
 }
 
 pub fn load_manifest(root: &Path) -> Result<Option<ManifestData>, DBError> {

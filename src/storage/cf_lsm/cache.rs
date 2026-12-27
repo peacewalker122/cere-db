@@ -44,8 +44,7 @@ impl BlockCacheConfig {
         Self {
             enabled: true,
             capacity_bytes,
-            auto_size: false,
-            write_through: true,
+            ..Self::default()
         }
     }
 
@@ -54,7 +53,7 @@ impl BlockCacheConfig {
             enabled: true,
             capacity_bytes: resolve_auto_cache_bytes(),
             auto_size: true,
-            write_through: true,
+            ..Self::default()
         }
     }
 
@@ -94,8 +93,7 @@ pub fn resolve_auto_cache_bytes_from_meminfo(meminfo: &str) -> Option<usize> {
         }
         let kb = kb_str.parse::<usize>().ok()?;
         let total_bytes = kb.checked_mul(1024)?;
-        let quarter = total_bytes / 4;
-        return Some(quarter.clamp(MIN_AUTO_CACHE_BYTES, MAX_AUTO_CACHE_BYTES));
+        return Some((total_bytes / 4).clamp(MIN_AUTO_CACHE_BYTES, MAX_AUTO_CACHE_BYTES));
     }
     None
 }
@@ -135,25 +133,25 @@ pub struct CachedSstableMeta {
 }
 
 pub fn estimate_records_bytes(records: &[MemtableRecord]) -> usize {
-    let mut total = std::mem::size_of_val(records);
-    for record in records {
-        total = total
-            .saturating_add(record.key.len())
-            .saturating_add(record.value.len());
-    }
-    total.max(1)
+    records
+        .iter()
+        .fold(std::mem::size_of_val(records), |acc, record| {
+            acc.saturating_add(record.key.len())
+                .saturating_add(record.value.len())
+        })
+        .max(1)
 }
 
 pub fn estimate_meta_bytes(index: &[SparseIndexEntry], bloom: &BloomFilterWrapper) -> usize {
-    let mut total = std::mem::size_of::<CachedSstableMeta>();
-    for entry in index {
-        total = total
-            .saturating_add(std::mem::size_of::<SparseIndexEntry>())
-            .saturating_add(entry.first_key.len())
-            .saturating_add(entry.last_key.len());
-    }
-    total = total.saturating_add(bloom.encode().len());
-    total.max(1)
+    index
+        .iter()
+        .fold(std::mem::size_of::<CachedSstableMeta>(), |acc, entry| {
+            acc.saturating_add(std::mem::size_of::<SparseIndexEntry>())
+                .saturating_add(entry.first_key.len())
+                .saturating_add(entry.last_key.len())
+        })
+        .saturating_add(bloom.encode().len())
+        .max(1)
 }
 
 pub trait SstableBlockCache: Send + Sync {
@@ -196,15 +194,8 @@ impl SstableBlockCache for NoopBlockCache {
     }
 }
 
-struct BlockEntry {
-    records: Arc<[MemtableRecord]>,
-    bytes: usize,
-    usage: AtomicU8,
-    alive: AtomicBool,
-}
-
-struct MetaEntry {
-    meta: Arc<CachedSstableMeta>,
+struct CacheEntry<T> {
+    value: T,
     bytes: usize,
     usage: AtomicU8,
     alive: AtomicBool,
@@ -213,11 +204,11 @@ struct MetaEntry {
 enum RingEntry {
     Block {
         key: BlockCacheKey,
-        entry: Arc<BlockEntry>,
+        entry: Arc<CacheEntry<Arc<[MemtableRecord]>>>,
     },
     Meta {
         key: (CfId, u64),
-        entry: Arc<MetaEntry>,
+        entry: Arc<CacheEntry<Arc<CachedSstableMeta>>>,
     },
 }
 
@@ -237,21 +228,6 @@ impl RingEntry {
     }
 }
 
-fn retire_entry(
-    alive: &AtomicBool,
-    bytes: usize,
-    bytes_used: &AtomicUsize,
-    entry_count: &AtomicUsize,
-) -> bool {
-    if alive.swap(false, Ordering::AcqRel) {
-        bytes_used.fetch_sub(bytes, Ordering::AcqRel);
-        entry_count.fetch_sub(1, Ordering::AcqRel);
-        true
-    } else {
-        false
-    }
-}
-
 fn bump_usage(usage: &AtomicU8) {
     let _ = usage.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
         Some(u.saturating_add(1).min(MAX_USAGE_COUNT))
@@ -262,8 +238,8 @@ pub struct ClockRingBlockCache {
     capacity_bytes: usize,
     ring: Box<[Mutex<Option<RingEntry>>]>,
     clock_hand: AtomicUsize,
-    blocks: SkipMap<BlockCacheKey, Arc<BlockEntry>>,
-    metas: SkipMap<(CfId, u64), Arc<MetaEntry>>,
+    blocks: SkipMap<BlockCacheKey, Arc<CacheEntry<Arc<[MemtableRecord]>>>>,
+    metas: SkipMap<(CfId, u64), Arc<CacheEntry<Arc<CachedSstableMeta>>>>,
     bytes_used: AtomicUsize,
     entry_count: AtomicUsize,
     hits: AtomicU64,
@@ -279,10 +255,7 @@ impl ClockRingBlockCache {
 
     pub fn new_with_slots(capacity_bytes: usize, ring_slots: usize) -> Self {
         let slots = ring_slots.max(1);
-        let mut ring = Vec::with_capacity(slots);
-        for _ in 0..slots {
-            ring.push(Mutex::new(None));
-        }
+        let ring: Vec<_> = (0..slots).map(|_| Mutex::new(None)).collect();
         Self {
             capacity_bytes,
             ring: ring.into_boxed_slice(),
@@ -295,6 +268,94 @@ impl ClockRingBlockCache {
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
         }
+    }
+
+    fn retire_entry<V>(&self, entry: &CacheEntry<V>) -> bool {
+        if entry.alive.swap(false, Ordering::AcqRel) {
+            self.bytes_used.fetch_sub(entry.bytes, Ordering::AcqRel);
+            self.entry_count.fetch_sub(1, Ordering::AcqRel);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn retire_range<K, V>(&self, map: &SkipMap<K, Arc<CacheEntry<V>>>, start: K, end: K)
+    where
+        K: Ord + Copy + Send + 'static,
+        V: Send + Sync + 'static,
+    {
+        let keys: Vec<K> = map.range(start..=end).map(|e| *e.key()).collect();
+        for key in keys {
+            if let Some(removed) = map.remove(&key) {
+                self.retire_entry(removed.value());
+            }
+        }
+    }
+
+    fn get_entry<K, V>(&self, map: &SkipMap<K, Arc<CacheEntry<V>>>, key: &K) -> Option<V>
+    where
+        K: Ord,
+        V: Clone,
+    {
+        let Some(entry) = map.get(key) else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        if !entry.value().alive.load(Ordering::Acquire) {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        bump_usage(&entry.value().usage);
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some(entry.value().value.clone())
+    }
+
+    fn insert_entry<K, V>(
+        &self,
+        map: &SkipMap<K, Arc<CacheEntry<V>>>,
+        key: K,
+        value: V,
+        estimated_bytes: usize,
+        wrap: impl FnOnce(K, Arc<CacheEntry<V>>) -> RingEntry,
+    ) where
+        K: Ord + Copy + Send + 'static,
+        V: Send + Sync + 'static,
+    {
+        if estimated_bytes == 0 || estimated_bytes > self.capacity_bytes {
+            return;
+        }
+        if let Some(prev) = map.remove(&key) {
+            self.retire_entry(prev.value());
+        }
+        self.place_in_ring(estimated_bytes, || {
+            let entry = Arc::new(CacheEntry {
+                value,
+                bytes: estimated_bytes,
+                usage: AtomicU8::new(1),
+                alive: AtomicBool::new(true),
+            });
+            map.insert(key, Arc::clone(&entry));
+            wrap(key, entry)
+        });
+    }
+
+    fn evict_from_map<K, V>(
+        &self,
+        map: &SkipMap<K, Arc<CacheEntry<V>>>,
+        key: &K,
+        entry: &Arc<CacheEntry<V>>,
+    ) -> bool
+    where
+        K: Ord + Send + 'static,
+        V: Send + Sync + 'static,
+    {
+        if let Some(cur) = map.get(key)
+            && Arc::ptr_eq(cur.value(), entry)
+        {
+            map.remove(key);
+        }
+        self.retire_entry(entry)
     }
 
     fn reserve_bytes(&self, bytes: usize) -> bool {
@@ -318,22 +379,8 @@ impl ClockRingBlockCache {
 
     fn evict_ring_entry(&self, victim: RingEntry) {
         let retired = match victim {
-            RingEntry::Block { key, entry } => {
-                if let Some(cur) = self.blocks.get(&key)
-                    && Arc::ptr_eq(cur.value(), &entry)
-                {
-                    self.blocks.remove(&key);
-                }
-                retire_entry(&entry.alive, entry.bytes, &self.bytes_used, &self.entry_count)
-            }
-            RingEntry::Meta { key, entry } => {
-                if let Some(cur) = self.metas.get(&key)
-                    && Arc::ptr_eq(cur.value(), &entry)
-                {
-                    self.metas.remove(&key);
-                }
-                retire_entry(&entry.alive, entry.bytes, &self.bytes_used, &self.entry_count)
-            }
+            RingEntry::Block { key, entry } => self.evict_from_map(&self.blocks, &key, &entry),
+            RingEntry::Meta { key, entry } => self.evict_from_map(&self.metas, &key, &entry),
         };
         if retired {
             self.evictions.fetch_add(1, Ordering::Relaxed);
@@ -350,47 +397,31 @@ impl ClockRingBlockCache {
                 continue;
             };
 
-            if slot.is_none() {
-                if !reserved {
-                    reserved = self.reserve_bytes(bytes);
+            let slot_reusable = match slot.as_ref() {
+                None => true,
+                Some(entry) if !entry.is_alive() => {
+                    *slot = None;
+                    true
                 }
-                if reserved {
-                    self.entry_count.fetch_add(1, Ordering::AcqRel);
-                    *slot = Some(insert());
-                    return true;
-                }
-                continue;
-            }
-
-            let is_dead = slot.as_ref().is_some_and(|e| !e.is_alive());
-            if is_dead {
-                *slot = None;
-                if !reserved {
-                    reserved = self.reserve_bytes(bytes);
-                }
-                if reserved {
-                    self.entry_count.fetch_add(1, Ordering::AcqRel);
-                    *slot = Some(insert());
-                    return true;
-                }
-                continue;
-            }
-
-            let old_usage = slot
-                .as_ref()
-                .map(|e| {
-                    e.usage()
+                Some(entry) => {
+                    let old_usage = entry
+                        .usage()
                         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
                             Some(u.saturating_sub(1))
                         })
-                        .unwrap_or(0)
-                })
-                .unwrap_or(0);
-
-            if old_usage == 0 {
-                if let Some(victim) = slot.take() {
-                    self.evict_ring_entry(victim);
+                        .unwrap_or(0);
+                    if old_usage == 0 {
+                        if let Some(victim) = slot.take() {
+                            self.evict_ring_entry(victim);
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 }
+            };
+
+            if slot_reusable {
                 if !reserved {
                     reserved = self.reserve_bytes(bytes);
                 }
@@ -411,17 +442,7 @@ impl ClockRingBlockCache {
 
 impl SstableBlockCache for ClockRingBlockCache {
     fn get_block(&self, key: BlockCacheKey) -> Option<Arc<[MemtableRecord]>> {
-        let Some(entry) = self.blocks.get(&key) else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
-        };
-        if !entry.value().alive.load(Ordering::Acquire) {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
-        bump_usage(&entry.value().usage);
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(Arc::clone(&entry.value().records))
+        self.get_entry(&self.blocks, &key)
     }
 
     fn insert_block(
@@ -430,144 +451,60 @@ impl SstableBlockCache for ClockRingBlockCache {
         records: Arc<[MemtableRecord]>,
         estimated_bytes: usize,
     ) {
-        if estimated_bytes == 0 || estimated_bytes > self.capacity_bytes {
-            return;
-        }
-        if let Some(prev) = self.blocks.remove(&key) {
-            retire_entry(
-                &prev.value().alive,
-                prev.value().bytes,
-                &self.bytes_used,
-                &self.entry_count,
-            );
-        }
-        self.place_in_ring(estimated_bytes, || {
-            let entry = Arc::new(BlockEntry {
-                records,
-                bytes: estimated_bytes,
-                usage: AtomicU8::new(1),
-                alive: AtomicBool::new(true),
-            });
-            self.blocks.insert(key, Arc::clone(&entry));
+        self.insert_entry(&self.blocks, key, records, estimated_bytes, |key, entry| {
             RingEntry::Block { key, entry }
         });
     }
 
     fn get_meta(&self, cf_id: CfId, file_id: u64) -> Option<Arc<CachedSstableMeta>> {
-        let key = (cf_id, file_id);
-        let Some(entry) = self.metas.get(&key) else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
-        };
-        if !entry.value().alive.load(Ordering::Acquire) {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
-        bump_usage(&entry.value().usage);
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(Arc::clone(&entry.value().meta))
+        self.get_entry(&self.metas, &(cf_id, file_id))
     }
 
     fn insert_meta(&self, cf_id: CfId, file_id: u64, meta: Arc<CachedSstableMeta>) {
         let estimated_bytes = meta.estimated_bytes;
-        if estimated_bytes == 0 || estimated_bytes > self.capacity_bytes {
-            return;
-        }
-        let key = (cf_id, file_id);
-        if let Some(prev) = self.metas.remove(&key) {
-            retire_entry(
-                &prev.value().alive,
-                prev.value().bytes,
-                &self.bytes_used,
-                &self.entry_count,
-            );
-        }
-        self.place_in_ring(estimated_bytes, || {
-            let entry = Arc::new(MetaEntry {
-                meta,
-                bytes: estimated_bytes,
-                usage: AtomicU8::new(1),
-                alive: AtomicBool::new(true),
-            });
-            self.metas.insert(key, Arc::clone(&entry));
-            RingEntry::Meta { key, entry }
-        });
+        self.insert_entry(
+            &self.metas,
+            (cf_id, file_id),
+            meta,
+            estimated_bytes,
+            |key, entry| RingEntry::Meta { key, entry },
+        );
     }
 
     fn invalidate_sstable(&self, cf_id: CfId, file_id: u64) {
-        let start = BlockCacheKey {
-            cf_id,
-            file_id,
-            block_offset: 0,
-        };
-        let end = BlockCacheKey {
-            cf_id,
-            file_id,
-            block_offset: u64::MAX,
-        };
-        let keys: Vec<BlockCacheKey> = self.blocks.range(start..=end).map(|e| *e.key()).collect();
-        for key in keys {
-            if let Some(removed) = self.blocks.remove(&key) {
-                retire_entry(
-                    &removed.value().alive,
-                    removed.value().bytes,
-                    &self.bytes_used,
-                    &self.entry_count,
-                );
-            }
-        }
+        self.retire_range(
+            &self.blocks,
+            BlockCacheKey {
+                cf_id,
+                file_id,
+                block_offset: 0,
+            },
+            BlockCacheKey {
+                cf_id,
+                file_id,
+                block_offset: u64::MAX,
+            },
+        );
         if let Some(removed) = self.metas.remove(&(cf_id, file_id)) {
-            retire_entry(
-                &removed.value().alive,
-                removed.value().bytes,
-                &self.bytes_used,
-                &self.entry_count,
-            );
+            self.retire_entry(removed.value());
         }
     }
 
     fn invalidate_cf(&self, cf_id: CfId) {
-        let block_start = BlockCacheKey {
-            cf_id,
-            file_id: 0,
-            block_offset: 0,
-        };
-        let block_end = BlockCacheKey {
-            cf_id,
-            file_id: u64::MAX,
-            block_offset: u64::MAX,
-        };
-        let block_keys: Vec<BlockCacheKey> = self
-            .blocks
-            .range(block_start..=block_end)
-            .map(|e| *e.key())
-            .collect();
-        for key in block_keys {
-            if let Some(removed) = self.blocks.remove(&key) {
-                retire_entry(
-                    &removed.value().alive,
-                    removed.value().bytes,
-                    &self.bytes_used,
-                    &self.entry_count,
-                );
-            }
-        }
-
-        let meta_keys: Vec<(CfId, u64)> = self
-            .metas
-            .range((cf_id, 0)..=(cf_id, u64::MAX))
-            .map(|e| *e.key())
-            .collect();
-        for key in meta_keys {
-            if let Some(removed) = self.metas.remove(&key) {
-                retire_entry(
-                    &removed.value().alive,
-                    removed.value().bytes,
-                    &self.bytes_used,
-                    &self.entry_count,
-                );
-            }
-        }
+        self.retire_range(
+            &self.blocks,
+            BlockCacheKey {
+                cf_id,
+                file_id: 0,
+                block_offset: 0,
+            },
+            BlockCacheKey {
+                cf_id,
+                file_id: u64::MAX,
+                block_offset: u64::MAX,
+            },
+        );
+        self.retire_range(&self.metas, (cf_id, 0), (cf_id, u64::MAX));
     }
 
     fn metrics(&self) -> BlockCacheMetrics {
@@ -644,10 +581,9 @@ impl<C: SstableBlockCache> SstableBlockCache for FaultInjectingBlockCache<C> {
         records: Arc<[MemtableRecord]>,
         estimated_bytes: usize,
     ) {
-        if self.bypass_inserts.load(Ordering::Acquire) {
-            return;
+        if !self.bypass_inserts.load(Ordering::Acquire) {
+            self.inner.insert_block(key, records, estimated_bytes);
         }
-        self.inner.insert_block(key, records, estimated_bytes);
     }
 
     fn get_meta(&self, cf_id: CfId, file_id: u64) -> Option<Arc<CachedSstableMeta>> {
@@ -659,10 +595,9 @@ impl<C: SstableBlockCache> SstableBlockCache for FaultInjectingBlockCache<C> {
     }
 
     fn insert_meta(&self, cf_id: CfId, file_id: u64, meta: Arc<CachedSstableMeta>) {
-        if self.bypass_inserts.load(Ordering::Acquire) {
-            return;
+        if !self.bypass_inserts.load(Ordering::Acquire) {
+            self.inner.insert_meta(cf_id, file_id, meta);
         }
-        self.inner.insert_meta(cf_id, file_id, meta);
     }
 
     fn invalidate_sstable(&self, cf_id: CfId, file_id: u64) {
@@ -685,6 +620,14 @@ mod tests {
     use super::*;
     use crate::storage::record::RecordType;
     use std::thread;
+
+    fn bkey(cf_id: CfId, file_id: u64, block_offset: u64) -> BlockCacheKey {
+        BlockCacheKey {
+            cf_id,
+            file_id,
+            block_offset,
+        }
+    }
 
     fn sample_records(tag: u8, payload_len: usize) -> Arc<[MemtableRecord]> {
         Arc::from(vec![MemtableRecord {
@@ -710,52 +653,30 @@ mod tests {
 
     #[test]
     fn meminfo_parsing_and_clamping() {
-        let small = "MemTotal:         102400 kB\nMemFree: 51200 kB\n";
-        assert_eq!(
-            resolve_auto_cache_bytes_from_meminfo(small),
-            Some(MIN_AUTO_CACHE_BYTES)
-        );
-
-        let mid = "MemTotal:        4194304 kB\n";
-        assert_eq!(
-            resolve_auto_cache_bytes_from_meminfo(mid),
-            Some(1024 * 1024 * 1024)
-        );
-
-        let huge = "MemTotal:       134217728 kB\n";
-        assert_eq!(
-            resolve_auto_cache_bytes_from_meminfo(huge),
-            Some(MAX_AUTO_CACHE_BYTES)
-        );
-
-        assert_eq!(resolve_auto_cache_bytes_from_meminfo("MemFree: 1 kB\n"), None);
-        assert_eq!(resolve_auto_cache_bytes_from_meminfo("MemTotal: bad kB\n"), None);
-        assert_eq!(resolve_auto_cache_bytes_from_meminfo("MemTotal: 1024 MB\n"), None);
+        for (input, expected) in [
+            (
+                "MemTotal:         102400 kB\nMemFree: 51200 kB\n",
+                Some(MIN_AUTO_CACHE_BYTES),
+            ),
+            ("MemTotal:        4194304 kB\n", Some(1024 * 1024 * 1024)),
+            ("MemTotal:       134217728 kB\n", Some(MAX_AUTO_CACHE_BYTES)),
+            ("MemFree: 1 kB\n", None),
+            ("MemTotal: bad kB\n", None),
+            ("MemTotal: 1024 MB\n", None),
+        ] {
+            assert_eq!(resolve_auto_cache_bytes_from_meminfo(input), expected);
+        }
     }
 
     #[test]
     fn clock_sweep_evicts_and_respects_byte_budget() {
         let cache = ClockRingBlockCache::new_with_slots(300, 8);
-        let oversize = sample_records(255, 500);
-        cache.insert_block(
-            BlockCacheKey {
-                cf_id: 1,
-                file_id: 1,
-                block_offset: 99,
-            },
-            oversize,
-            500,
-        );
+        cache.insert_block(bkey(1, 1, 99), sample_records(255, 500), 500);
         assert_eq!(cache.metrics().entry_count, 0);
         assert_eq!(cache.metrics().bytes_used, 0);
 
         for i in 0..20u64 {
-            let key = BlockCacheKey {
-                cf_id: 1,
-                file_id: 1,
-                block_offset: i,
-            };
-            cache.insert_block(key, sample_records(i as u8, 16), 100);
+            cache.insert_block(bkey(1, 1, i), sample_records(i as u8, 16), 100);
             let m = cache.metrics();
             assert!(m.bytes_used <= m.capacity_bytes);
         }
@@ -770,42 +691,24 @@ mod tests {
     fn concurrent_read_hits_and_bounded_budget() {
         let cache = Arc::new(ClockRingBlockCache::new_with_slots(4096, 64));
         for i in 0..16u64 {
-            cache.insert_block(
-                BlockCacheKey {
-                    cf_id: 1,
-                    file_id: 1,
-                    block_offset: i,
-                },
-                sample_records(i as u8, 32),
-                128,
-            );
+            cache.insert_block(bkey(1, 1, i), sample_records(i as u8, 32), 128);
         }
 
-        let mut handles = Vec::new();
-        for t in 0..8usize {
-            let c = Arc::clone(&cache);
-            handles.push(thread::spawn(move || {
-                for step in 0..500u64 {
-                    let key = BlockCacheKey {
-                        cf_id: 1,
-                        file_id: 1,
-                        block_offset: (step + t as u64) % 16,
-                    };
-                    let hit = c.get_block(key);
-                    assert!(hit.is_some());
-                    if step % 25 == 0 {
-                        let wkey = BlockCacheKey {
-                            cf_id: 2,
-                            file_id: t as u64,
-                            block_offset: step,
-                        };
-                        c.insert_block(wkey, sample_records(t as u8, 16), 128);
+        let handles: Vec<_> = (0..8usize)
+            .map(|t| {
+                let c = Arc::clone(&cache);
+                thread::spawn(move || {
+                    for step in 0..500u64 {
+                        assert!(c.get_block(bkey(1, 1, (step + t as u64) % 16)).is_some());
+                        if step % 25 == 0 {
+                            c.insert_block(bkey(2, t as u64, step), sample_records(t as u8, 16), 128);
+                        }
+                        let m = c.metrics();
+                        assert!(m.bytes_used <= m.capacity_bytes);
                     }
-                    let m = c.metrics();
-                    assert!(m.bytes_used <= m.capacity_bytes);
-                }
-            }));
-        }
+                })
+            })
+            .collect();
 
         for h in handles {
             h.join().unwrap();
@@ -821,26 +724,10 @@ mod tests {
         let cache = ClockRingBlockCache::new_with_slots(4096, 64);
         for file_id in [1u64, 2u64] {
             for offset in [0u64, 100u64] {
-                cache.insert_block(
-                    BlockCacheKey {
-                        cf_id: 7,
-                        file_id,
-                        block_offset: offset,
-                    },
-                    sample_records(file_id as u8, 8),
-                    100,
-                );
+                cache.insert_block(bkey(7, file_id, offset), sample_records(file_id as u8, 8), 100);
             }
         }
-        cache.insert_block(
-            BlockCacheKey {
-                cf_id: 8,
-                file_id: 1,
-                block_offset: 0,
-            },
-            sample_records(8, 8),
-            100,
-        );
+        cache.insert_block(bkey(8, 1, 0), sample_records(8, 8), 100);
         assert_eq!(cache.metrics().bytes_used, 500);
         assert_eq!(cache.metrics().entry_count, 5);
 
@@ -853,25 +740,13 @@ mod tests {
         cache.invalidate_cf(7);
         assert_eq!(cache.metrics().bytes_used, 100);
         assert_eq!(cache.metrics().entry_count, 1);
-        assert!(
-            cache
-                .get_block(BlockCacheKey {
-                    cf_id: 8,
-                    file_id: 1,
-                    block_offset: 0
-                })
-                .is_some()
-        );
+        assert!(cache.get_block(bkey(8, 1, 0)).is_some());
     }
 
     #[test]
     fn fault_injecting_cache_controls_misses_bypasses_and_counts() {
         let cache = FaultInjectingBlockCache::new(ClockRingBlockCache::new_with_slots(1024, 16));
-        let key = BlockCacheKey {
-            cf_id: 1,
-            file_id: 1,
-            block_offset: 0,
-        };
+        let key = bkey(1, 1, 0);
         cache.set_bypass_inserts(true);
         cache.insert_block(key, sample_records(1, 8), 64);
         assert!(cache.get_block(key).is_none());

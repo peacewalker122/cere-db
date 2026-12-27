@@ -1,15 +1,11 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::DBError;
 use crate::storage::cf_lsm::CfId;
-use crate::storage::checksum::{calculate_crc32, verify_crc32};
+use crate::storage::wal_framing::{self, SEGMENT_DIGITS, WalSegmentWriter, be_u32, be_u64};
 
 const WAL_MAGIC: &[u8; 4] = b"CFWL";
-const FRAME_HEADER_SIZE: usize = 4 + 1 + 4;
-const FRAME_CRC_SIZE: usize = 4;
-const SEGMENT_DIGITS: usize = 20;
+const SEGMENT_EXT: &str = ".log";
 
 const KIND_TXN_BEGIN: u8 = 1;
 const KIND_CREATE_CF: u8 = 2;
@@ -57,29 +53,7 @@ pub struct RecoveredWal {
     pub highest_segment_valid_end: u64,
 }
 
-const ZERO_FILL_CHUNK: usize = 65536;
-
-pub struct ActiveWalFile {
-    segment_id: u64,
-    file: File,
-    write_offset: u64,
-    allocated_len: u64,
-}
-
-fn write_zero_range(file: &mut File, start: u64, len: u64) -> std::io::Result<()> {
-    if len == 0 {
-        return Ok(());
-    }
-    let zeros = vec![0u8; ZERO_FILL_CHUNK.min(len as usize)];
-    file.seek(SeekFrom::Start(start))?;
-    let mut remaining = len;
-    while remaining > 0 {
-        let chunk = (zeros.len() as u64).min(remaining) as usize;
-        file.write_all(&zeros[..chunk])?;
-        remaining -= chunk as u64;
-    }
-    Ok(())
-}
+pub struct ActiveWalFile(WalSegmentWriter);
 
 impl ActiveWalFile {
     pub fn open_preallocated(
@@ -88,68 +62,24 @@ impl ActiveWalFile {
         write_offset: u64,
         segment_size: u64,
     ) -> Result<Self, DBError> {
-        let path = segment_path(wal_dir, segment_id);
-        let existed = path.exists();
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&path)?;
-        let current_len = file.metadata()?.len();
-        if current_len < segment_size {
-            write_zero_range(&mut file, current_len, segment_size - current_len)?;
-            file.flush()?;
-            file.sync_all()?;
-        }
-        if !existed {
-            File::open(wal_dir)?.sync_all()?;
-        }
-        file.seek(SeekFrom::Start(write_offset))?;
-        Ok(Self {
+        Ok(Self(WalSegmentWriter::open(
+            wal_dir,
             segment_id,
-            file,
+            SEGMENT_EXT,
             write_offset,
-            allocated_len: current_len.max(segment_size),
-        })
+            segment_size,
+            true,
+            true,
+        )?))
     }
 
     pub fn segment_id(&self) -> u64 {
-        self.segment_id
+        self.0.segment_id()
     }
 
     pub fn append_transaction(&mut self, txn_id: u64, ops: &[WalOp]) -> Result<u64, DBError> {
         let bytes = encode_transaction(txn_id, ops)?;
-        let prev_offset = self.write_offset;
-        let prev_allocated = self.allocated_len;
-        let new_offset = prev_offset
-            .checked_add(bytes.len() as u64)
-            .ok_or_else(|| DBError::StorageError("CF-LSM WAL file size overflow".to_string()))?;
-        let extends_file = new_offset > prev_allocated;
-        let write_result = (|| -> std::io::Result<()> {
-            self.file.seek(SeekFrom::Start(prev_offset))?;
-            self.file.write_all(&bytes)?;
-            if extends_file {
-                self.file.sync_all()?;
-            } else {
-                self.file.sync_data()?;
-            }
-            Ok(())
-        })();
-        if let Err(err) = write_result {
-            let zero_len = (bytes.len() as u64).min(prev_allocated.saturating_sub(prev_offset));
-            let _ = write_zero_range(&mut self.file, prev_offset, zero_len);
-            if extends_file {
-                let _ = self.file.set_len(prev_allocated);
-            }
-            let _ = self.file.sync_all();
-            let _ = self.file.seek(SeekFrom::Start(prev_offset));
-            return Err(err.into());
-        }
-        self.write_offset = new_offset;
-        if extends_file {
-            self.allocated_len = new_offset;
-        }
-        Ok(new_offset)
+        self.0.append_bytes(&bytes, "CF-LSM WAL file size overflow")
     }
 }
 
@@ -158,42 +88,7 @@ pub fn sanitize_tail(
     valid_end: u64,
     preallocate_enabled: bool,
 ) -> Result<(), DBError> {
-    if !wal_path.exists() {
-        return Ok(());
-    }
-    let file_len = fs::metadata(wal_path)?.len();
-    if file_len <= valid_end {
-        return Ok(());
-    }
-    if !preallocate_enabled {
-        let file = OpenOptions::new().write(true).open(wal_path)?;
-        file.set_len(valid_end)?;
-        file.sync_all()?;
-        return Ok(());
-    }
-    let mut has_nonzero = false;
-    {
-        let mut reader = File::open(wal_path)?;
-        reader.seek(SeekFrom::Start(valid_end))?;
-        let mut buf = vec![0u8; ZERO_FILL_CHUNK.min((file_len - valid_end) as usize)];
-        loop {
-            let read = reader.read(&mut buf)?;
-            if read == 0 {
-                break;
-            }
-            if buf[..read].iter().any(|&b| b != 0) {
-                has_nonzero = true;
-                break;
-            }
-        }
-    }
-    if has_nonzero {
-        let mut writer = OpenOptions::new().write(true).open(wal_path)?;
-        write_zero_range(&mut writer, valid_end, file_len - valid_end)?;
-        writer.flush()?;
-        writer.sync_all()?;
-    }
-    Ok(())
+    wal_framing::sanitize_tail(wal_path, valid_end, preallocate_enabled)
 }
 
 enum DecodedFrame {
@@ -208,78 +103,55 @@ struct PendingTxn {
 }
 
 pub fn segment_path(wal_dir: &Path, segment_id: u64) -> PathBuf {
-    wal_dir.join(format!("{segment_id:0SEGMENT_DIGITS$}.log"))
+    wal_framing::segment_path(wal_dir, segment_id, SEGMENT_EXT)
 }
 
 pub fn parse_segment_id(name: &str) -> Option<u64> {
-    let stem = name.strip_suffix(".log")?;
-    if stem.len() != SEGMENT_DIGITS || !stem.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    stem.parse::<u64>().ok()
+    wal_framing::parse_fixed_digit_id(name, "", SEGMENT_EXT, SEGMENT_DIGITS)
 }
 
 pub fn list_wal_segments(wal_dir: &Path) -> Result<Vec<u64>, DBError> {
-    if !wal_dir.exists() {
-        return Ok(Vec::new());
-    }
-    let mut ids = Vec::new();
-    for entry in fs::read_dir(wal_dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            return Err(DBError::StorageError(format!(
-                "non-UTF-8 entry in WAL directory: {}",
-                entry.path().display()
-            )));
-        };
-        let Some(id) = parse_segment_id(name_str) else {
-            return Err(DBError::StorageError(format!(
-                "unexpected file in WAL directory: {name_str}"
-            )));
-        };
-        if !entry.file_type()?.is_file() {
-            return Err(DBError::StorageError(format!(
-                "WAL entry is not a regular file: {name_str}"
-            )));
-        }
-        ids.push(id);
-    }
-    ids.sort_unstable();
-    Ok(ids)
+    wal_framing::list_segments(wal_dir, SEGMENT_EXT, &[], "WAL")
 }
 
-fn encode_raw_frame(kind: u8, payload: &[u8]) -> Result<Vec<u8>, DBError> {
-    let payload_len = u32::try_from(payload.len())
-        .map_err(|_| DBError::StorageError("CF-LSM WAL frame payload overflow".to_string()))?;
-    let mut out = Vec::with_capacity(FRAME_HEADER_SIZE + payload.len() + FRAME_CRC_SIZE);
-    out.extend_from_slice(WAL_MAGIC);
-    out.push(kind);
-    out.extend_from_slice(&payload_len.to_be_bytes());
-    out.extend_from_slice(payload);
-    let crc = calculate_crc32(&out);
-    out.extend_from_slice(&crc.to_be_bytes());
-    Ok(out)
+fn push_u32_field(len: usize, label: &str) -> Result<u32, DBError> {
+    u32::try_from(len).map_err(|_| DBError::StorageError(format!("CF-LSM WAL {label} overflow")))
+}
+
+fn encode_frame(
+    out: &mut Vec<u8>,
+    kind: u8,
+    payload_len: usize,
+    write_payload: impl FnOnce(&mut Vec<u8>),
+) -> Result<(), DBError> {
+    wal_framing::encode_frame_with(
+        out,
+        WAL_MAGIC,
+        kind,
+        payload_len,
+        "CF-LSM WAL frame payload overflow",
+        write_payload,
+    )
 }
 
 pub fn encode_transaction(txn_id: u64, ops: &[WalOp]) -> Result<Vec<u8>, DBError> {
-    let record_count = u32::try_from(ops.len())
-        .map_err(|_| DBError::StorageError("CF-LSM WAL record count overflow".to_string()))?;
+    let record_count = push_u32_field(ops.len(), "record count")?;
     let mut out = Vec::new();
-    out.extend_from_slice(&encode_raw_frame(KIND_TXN_BEGIN, &txn_id.to_be_bytes())?);
+    encode_frame(&mut out, KIND_TXN_BEGIN, TXN_BEGIN_PAYLOAD_LEN, |buf| {
+        buf.extend_from_slice(&txn_id.to_be_bytes());
+    })?;
     for op in ops {
         match op {
-            WalOp::CreateCf { cf_id } => {
-                let mut payload = Vec::with_capacity(CF_OP_PAYLOAD_LEN);
-                payload.extend_from_slice(&txn_id.to_be_bytes());
-                payload.extend_from_slice(&cf_id.to_be_bytes());
-                out.extend_from_slice(&encode_raw_frame(KIND_CREATE_CF, &payload)?);
-            }
-            WalOp::DropCf { cf_id } => {
-                let mut payload = Vec::with_capacity(CF_OP_PAYLOAD_LEN);
-                payload.extend_from_slice(&txn_id.to_be_bytes());
-                payload.extend_from_slice(&cf_id.to_be_bytes());
-                out.extend_from_slice(&encode_raw_frame(KIND_DROP_CF, &payload)?);
+            WalOp::CreateCf { cf_id } | WalOp::DropCf { cf_id } => {
+                let kind = if matches!(op, WalOp::CreateCf { .. }) {
+                    KIND_CREATE_CF
+                } else {
+                    KIND_DROP_CF
+                };
+                encode_frame(&mut out, kind, CF_OP_PAYLOAD_LEN, |buf| {
+                    buf.extend_from_slice(&txn_id.to_be_bytes());
+                    buf.extend_from_slice(&cf_id.to_be_bytes());
+                })?;
             }
             WalOp::Put {
                 cf_id,
@@ -287,40 +159,34 @@ pub fn encode_transaction(txn_id: u64, ops: &[WalOp]) -> Result<Vec<u8>, DBError
                 key,
                 value,
             } => {
-                let key_len = u32::try_from(key.len()).map_err(|_| {
-                    DBError::StorageError("CF-LSM WAL key length overflow".to_string())
+                let key_len = push_u32_field(key.len(), "key length")?;
+                let value_len = push_u32_field(value.len(), "value length")?;
+                encode_frame(&mut out, KIND_PUT, 32 + key.len() + value.len(), |buf| {
+                    buf.extend_from_slice(&txn_id.to_be_bytes());
+                    buf.extend_from_slice(&cf_id.to_be_bytes());
+                    buf.extend_from_slice(&seq.to_be_bytes());
+                    buf.extend_from_slice(&key_len.to_be_bytes());
+                    buf.extend_from_slice(&value_len.to_be_bytes());
+                    buf.extend_from_slice(key);
+                    buf.extend_from_slice(value);
                 })?;
-                let value_len = u32::try_from(value.len()).map_err(|_| {
-                    DBError::StorageError("CF-LSM WAL value length overflow".to_string())
-                })?;
-                let mut payload = Vec::with_capacity(32 + key.len() + value.len());
-                payload.extend_from_slice(&txn_id.to_be_bytes());
-                payload.extend_from_slice(&cf_id.to_be_bytes());
-                payload.extend_from_slice(&seq.to_be_bytes());
-                payload.extend_from_slice(&key_len.to_be_bytes());
-                payload.extend_from_slice(&value_len.to_be_bytes());
-                payload.extend_from_slice(key);
-                payload.extend_from_slice(value);
-                out.extend_from_slice(&encode_raw_frame(KIND_PUT, &payload)?);
             }
             WalOp::Delete { cf_id, seq, key } => {
-                let key_len = u32::try_from(key.len()).map_err(|_| {
-                    DBError::StorageError("CF-LSM WAL key length overflow".to_string())
+                let key_len = push_u32_field(key.len(), "key length")?;
+                encode_frame(&mut out, KIND_DELETE, 28 + key.len(), |buf| {
+                    buf.extend_from_slice(&txn_id.to_be_bytes());
+                    buf.extend_from_slice(&cf_id.to_be_bytes());
+                    buf.extend_from_slice(&seq.to_be_bytes());
+                    buf.extend_from_slice(&key_len.to_be_bytes());
+                    buf.extend_from_slice(key);
                 })?;
-                let mut payload = Vec::with_capacity(28 + key.len());
-                payload.extend_from_slice(&txn_id.to_be_bytes());
-                payload.extend_from_slice(&cf_id.to_be_bytes());
-                payload.extend_from_slice(&seq.to_be_bytes());
-                payload.extend_from_slice(&key_len.to_be_bytes());
-                payload.extend_from_slice(key);
-                out.extend_from_slice(&encode_raw_frame(KIND_DELETE, &payload)?);
             }
         }
     }
-    let mut commit_payload = Vec::with_capacity(TXN_COMMIT_PAYLOAD_LEN);
-    commit_payload.extend_from_slice(&txn_id.to_be_bytes());
-    commit_payload.extend_from_slice(&record_count.to_be_bytes());
-    out.extend_from_slice(&encode_raw_frame(KIND_TXN_COMMIT, &commit_payload)?);
+    encode_frame(&mut out, KIND_TXN_COMMIT, TXN_COMMIT_PAYLOAD_LEN, |buf| {
+        buf.extend_from_slice(&txn_id.to_be_bytes());
+        buf.extend_from_slice(&record_count.to_be_bytes());
+    })?;
     Ok(out)
 }
 
@@ -329,59 +195,8 @@ pub fn append_transaction(
     txn_id: u64,
     ops: &[WalOp],
 ) -> Result<u64, DBError> {
-    let existed = wal_path.exists();
     let bytes = encode_transaction(txn_id, ops)?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .write(true)
-        .open(wal_path)?;
-    let prev_len = file.metadata()?.len();
-    let write_result = (|| -> std::io::Result<()> {
-        file.write_all(&bytes)?;
-        file.flush()?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_result {
-        let _ = file.set_len(prev_len);
-        let _ = file.sync_all();
-        return Err(err.into());
-    }
-    if !existed
-        && let Some(parent) = wal_path.parent().filter(|p| !p.as_os_str().is_empty())
-    {
-        File::open(parent)?.sync_all()?;
-    }
-    prev_len
-        .checked_add(bytes.len() as u64)
-        .ok_or_else(|| DBError::StorageError("CF-LSM WAL file size overflow".to_string()))
-}
-
-fn has_valid_commit_after(tail: &[u8]) -> bool {
-    let commit_frame_size = FRAME_HEADER_SIZE + TXN_COMMIT_PAYLOAD_LEN + FRAME_CRC_SIZE;
-    let body_len = FRAME_HEADER_SIZE + TXN_COMMIT_PAYLOAD_LEN;
-    if tail.len() < commit_frame_size {
-        return false;
-    }
-    for pos in 0..=tail.len() - commit_frame_size {
-        if &tail[pos..pos + 4] != WAL_MAGIC || tail[pos + 4] != KIND_TXN_COMMIT {
-            continue;
-        }
-        let Ok(len_bytes) = tail[pos + 5..pos + 9].try_into() else {
-            continue;
-        };
-        if u32::from_be_bytes(len_bytes) as usize != TXN_COMMIT_PAYLOAD_LEN {
-            continue;
-        }
-        let Ok(crc_bytes) = tail[pos + body_len..pos + commit_frame_size].try_into() else {
-            continue;
-        };
-        if verify_crc32(&tail[pos..pos + body_len], u32::from_be_bytes(crc_bytes)).is_ok() {
-            return true;
-        }
-    }
-    false
+    wal_framing::append_durable_bytes(wal_path, &bytes, "CF-LSM WAL file size overflow")
 }
 
 fn decode_frame(kind: u8, payload: &[u8]) -> Result<DecodedFrame, DBError> {
@@ -390,40 +205,36 @@ fn decode_frame(kind: u8, payload: &[u8]) -> Result<DecodedFrame, DBError> {
             if payload.len() != TXN_BEGIN_PAYLOAD_LEN {
                 return Err(DBError::Corrupted("invalid TXN_BEGIN length".to_string()));
             }
-            let txn_id = u64::from_be_bytes(payload[0..8].try_into()?);
-            Ok(DecodedFrame::TxnBegin { txn_id })
-        }
-        KIND_CREATE_CF => {
-            if payload.len() != CF_OP_PAYLOAD_LEN {
-                return Err(DBError::Corrupted("invalid CREATE_CF length".to_string()));
-            }
-            let txn_id = u64::from_be_bytes(payload[0..8].try_into()?);
-            let cf_id = u64::from_be_bytes(payload[8..16].try_into()?);
-            Ok(DecodedFrame::Op {
-                txn_id,
-                op: WalOp::CreateCf { cf_id },
+            Ok(DecodedFrame::TxnBegin {
+                txn_id: be_u64(payload, 0)?,
             })
         }
-        KIND_DROP_CF => {
+        KIND_CREATE_CF | KIND_DROP_CF => {
             if payload.len() != CF_OP_PAYLOAD_LEN {
-                return Err(DBError::Corrupted("invalid DROP_CF length".to_string()));
+                let name = if kind == KIND_CREATE_CF {
+                    "CREATE_CF"
+                } else {
+                    "DROP_CF"
+                };
+                return Err(DBError::Corrupted(format!("invalid {name} length")));
             }
-            let txn_id = u64::from_be_bytes(payload[0..8].try_into()?);
-            let cf_id = u64::from_be_bytes(payload[8..16].try_into()?);
+            let cf_id = be_u64(payload, 8)?;
+            let op = if kind == KIND_CREATE_CF {
+                WalOp::CreateCf { cf_id }
+            } else {
+                WalOp::DropCf { cf_id }
+            };
             Ok(DecodedFrame::Op {
-                txn_id,
-                op: WalOp::DropCf { cf_id },
+                txn_id: be_u64(payload, 0)?,
+                op,
             })
         }
         KIND_PUT => {
             if payload.len() < 32 {
                 return Err(DBError::Corrupted("truncated PUT frame".to_string()));
             }
-            let txn_id = u64::from_be_bytes(payload[0..8].try_into()?);
-            let cf_id = u64::from_be_bytes(payload[8..16].try_into()?);
-            let seq = u64::from_be_bytes(payload[16..24].try_into()?);
-            let key_len = u32::from_be_bytes(payload[24..28].try_into()?) as usize;
-            let value_len = u32::from_be_bytes(payload[28..32].try_into()?) as usize;
+            let key_len = be_u32(payload, 24)? as usize;
+            let value_len = be_u32(payload, 28)? as usize;
             let expected = 32usize
                 .checked_add(key_len)
                 .and_then(|v| v.checked_add(value_len))
@@ -431,15 +242,13 @@ fn decode_frame(kind: u8, payload: &[u8]) -> Result<DecodedFrame, DBError> {
             if payload.len() != expected {
                 return Err(DBError::Corrupted("PUT frame length mismatch".to_string()));
             }
-            let key = payload[32..32 + key_len].to_vec();
-            let value = payload[32 + key_len..expected].to_vec();
             Ok(DecodedFrame::Op {
-                txn_id,
+                txn_id: be_u64(payload, 0)?,
                 op: WalOp::Put {
-                    cf_id,
-                    seq,
-                    key,
-                    value,
+                    cf_id: be_u64(payload, 8)?,
+                    seq: be_u64(payload, 16)?,
+                    key: payload[32..32 + key_len].to_vec(),
+                    value: payload[32 + key_len..expected].to_vec(),
                 },
             })
         }
@@ -447,37 +256,44 @@ fn decode_frame(kind: u8, payload: &[u8]) -> Result<DecodedFrame, DBError> {
             if payload.len() < 28 {
                 return Err(DBError::Corrupted("truncated DELETE frame".to_string()));
             }
-            let txn_id = u64::from_be_bytes(payload[0..8].try_into()?);
-            let cf_id = u64::from_be_bytes(payload[8..16].try_into()?);
-            let seq = u64::from_be_bytes(payload[16..24].try_into()?);
-            let key_len = u32::from_be_bytes(payload[24..28].try_into()?) as usize;
+            let key_len = be_u32(payload, 24)? as usize;
             let expected = 28usize
                 .checked_add(key_len)
                 .ok_or_else(|| DBError::Corrupted("DELETE frame size overflow".to_string()))?;
             if payload.len() != expected {
                 return Err(DBError::Corrupted("DELETE frame length mismatch".to_string()));
             }
-            let key = payload[28..expected].to_vec();
             Ok(DecodedFrame::Op {
-                txn_id,
-                op: WalOp::Delete { cf_id, seq, key },
+                txn_id: be_u64(payload, 0)?,
+                op: WalOp::Delete {
+                    cf_id: be_u64(payload, 8)?,
+                    seq: be_u64(payload, 16)?,
+                    key: payload[28..expected].to_vec(),
+                },
             })
         }
         KIND_TXN_COMMIT => {
             if payload.len() != TXN_COMMIT_PAYLOAD_LEN {
                 return Err(DBError::Corrupted("invalid TXN_COMMIT length".to_string()));
             }
-            let txn_id = u64::from_be_bytes(payload[0..8].try_into()?);
-            let record_count = u32::from_be_bytes(payload[8..12].try_into()?);
             Ok(DecodedFrame::TxnCommit {
-                txn_id,
-                record_count,
+                txn_id: be_u64(payload, 0)?,
+                record_count: be_u32(payload, 8)?,
             })
         }
         other => Err(DBError::Corrupted(format!(
             "unknown CF-LSM WAL frame kind {other}"
         ))),
     }
+}
+
+fn check_active_txn(active_id: u64, txn_id: u64, label: &str) -> Result<(), DBError> {
+    if active_id != txn_id {
+        return Err(DBError::Corrupted(format!(
+            "{label} txn_id mismatch: expected {active_id}, got {txn_id}"
+        )));
+    }
+    Ok(())
 }
 
 fn recover_segment_bytes(
@@ -487,108 +303,64 @@ fn recover_segment_bytes(
 ) -> Result<(Vec<CommittedCfWalTxn>, u64), DBError> {
     let mut committed = Vec::new();
     let mut pending: Option<PendingTxn> = None;
-    let mut offset = 0usize;
     let mut last_committed_offset = 0usize;
+    let label = format!("WAL segment {segment_id}");
 
-    while offset < bytes.len() {
-        if bytes[offset] == 0 && bytes[offset..].iter().all(|&b| b == 0) {
-            break;
-        }
-        let remaining = bytes.len() - offset;
-        if remaining < FRAME_HEADER_SIZE {
-            if allow_torn_tail {
-                break;
-            }
-            return Err(DBError::Corrupted(format!(
-                "truncated WAL header in segment {segment_id}"
-            )));
-        }
-        let magic = &bytes[offset..offset + 4];
-        let kind = bytes[offset + 4];
-        let payload_len = usize::try_from(u32::from_be_bytes(
-            bytes[offset + 5..offset + 9].try_into()?,
-        ))
-        .map_err(|_| DBError::Corrupted("WAL frame length exceeds usize".to_string()))?;
-        let bad_header = magic != WAL_MAGIC || !(1..=6).contains(&kind);
-        let body_end = offset
-            .checked_add(FRAME_HEADER_SIZE)
-            .and_then(|v| v.checked_add(payload_len));
-        let frame_end = body_end.and_then(|v| v.checked_add(FRAME_CRC_SIZE));
-        let (body_end, frame_end) = match (bad_header, body_end, frame_end) {
-            (false, Some(b), Some(e)) if e <= bytes.len() => (b, e),
-            _ => {
-                if allow_torn_tail && !has_valid_commit_after(&bytes[offset..]) {
-                    break;
+    wal_framing::scan_frames(
+        bytes,
+        WAL_MAGIC,
+        allow_torn_tail,
+        true,
+        &label,
+        |kind, _| (1..=6).contains(&kind),
+        |kind, len| kind == KIND_TXN_COMMIT && len == TXN_COMMIT_PAYLOAD_LEN,
+        |kind, payload, frame_end| {
+            match decode_frame(kind, payload)? {
+                DecodedFrame::TxnBegin { txn_id } => {
+                    if pending.is_some() {
+                        return Err(DBError::Corrupted(format!(
+                            "nested WAL TxnBegin for txn_id {txn_id}"
+                        )));
+                    }
+                    pending = Some(PendingTxn {
+                        txn_id,
+                        ops: Vec::new(),
+                    });
                 }
-                return Err(DBError::Corrupted(format!(
-                    "corrupt WAL frame in segment {segment_id} at offset {offset}"
-                )));
-            }
-        };
-        let expected_crc = u32::from_be_bytes(bytes[body_end..frame_end].try_into()?);
-        if verify_crc32(&bytes[offset..body_end], expected_crc).is_err() {
-            if allow_torn_tail && !has_valid_commit_after(&bytes[offset..]) {
-                break;
-            }
-            return Err(DBError::Corrupted(format!(
-                "WAL CRC mismatch in segment {segment_id} at offset {offset}"
-            )));
-        }
-        let frame = decode_frame(kind, &bytes[offset + FRAME_HEADER_SIZE..body_end])?;
-        offset = frame_end;
-
-        match frame {
-            DecodedFrame::TxnBegin { txn_id } => {
-                if pending.is_some() {
-                    return Err(DBError::Corrupted(format!(
-                        "nested WAL TxnBegin for txn_id {txn_id}"
-                    )));
+                DecodedFrame::Op { txn_id, op } => {
+                    let active = pending.as_mut().ok_or_else(|| {
+                        DBError::Corrupted(format!("WAL op without TxnBegin for txn_id {txn_id}"))
+                    })?;
+                    check_active_txn(active.txn_id, txn_id, "WAL op")?;
+                    active.ops.push(op);
                 }
-                pending = Some(PendingTxn {
+                DecodedFrame::TxnCommit {
                     txn_id,
-                    ops: Vec::new(),
-                });
-            }
-            DecodedFrame::Op { txn_id, op } => {
-                let active = pending.as_mut().ok_or_else(|| {
-                    DBError::Corrupted(format!("WAL op without TxnBegin for txn_id {txn_id}"))
-                })?;
-                if active.txn_id != txn_id {
-                    return Err(DBError::Corrupted(format!(
-                        "WAL op txn_id mismatch: expected {}, got {txn_id}",
-                        active.txn_id
-                    )));
+                    record_count,
+                } => {
+                    let active = pending.take().ok_or_else(|| {
+                        DBError::Corrupted(format!(
+                            "WAL TxnCommit without TxnBegin for txn_id {txn_id}"
+                        ))
+                    })?;
+                    check_active_txn(active.txn_id, txn_id, "WAL TxnCommit")?;
+                    if usize::try_from(record_count).ok() != Some(active.ops.len()) {
+                        return Err(DBError::Corrupted(format!(
+                            "WAL txn {txn_id} record_count mismatch: expected {record_count}, got {}",
+                            active.ops.len()
+                        )));
+                    }
+                    committed.push(CommittedCfWalTxn {
+                        segment_id,
+                        txn_id: active.txn_id,
+                        ops: active.ops,
+                    });
+                    last_committed_offset = frame_end;
                 }
-                active.ops.push(op);
             }
-            DecodedFrame::TxnCommit {
-                txn_id,
-                record_count,
-            } => {
-                let active = pending.take().ok_or_else(|| {
-                    DBError::Corrupted(format!("WAL TxnCommit without TxnBegin for txn_id {txn_id}"))
-                })?;
-                if active.txn_id != txn_id {
-                    return Err(DBError::Corrupted(format!(
-                        "WAL TxnCommit txn_id mismatch: expected {}, got {txn_id}",
-                        active.txn_id
-                    )));
-                }
-                if usize::try_from(record_count).ok() != Some(active.ops.len()) {
-                    return Err(DBError::Corrupted(format!(
-                        "WAL txn {txn_id} record_count mismatch: expected {record_count}, got {}",
-                        active.ops.len()
-                    )));
-                }
-                committed.push(CommittedCfWalTxn {
-                    segment_id,
-                    txn_id: active.txn_id,
-                    ops: active.ops,
-                });
-                last_committed_offset = offset;
-            }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     if !allow_torn_tail && pending.is_some() {
         return Err(DBError::Corrupted(format!(
@@ -603,31 +375,17 @@ pub fn recover_segments(
     wal_dir: &Path,
     replay_start_segment: u64,
 ) -> Result<RecoveredWal, DBError> {
-    let segments: Vec<u64> = list_wal_segments(wal_dir)?
-        .into_iter()
-        .filter(|id| *id >= replay_start_segment)
-        .collect();
-    let Some(&highest) = segments.last() else {
-        return Ok(RecoveredWal {
-            txns: Vec::new(),
-            highest_segment: replay_start_segment,
-            highest_segment_valid_end: 0,
-        });
-    };
-    let mut txns = Vec::new();
-    let mut highest_segment_valid_end = 0u64;
-    for (idx, seg_id) in segments.iter().copied().enumerate() {
-        let is_final = idx + 1 == segments.len();
-        let bytes = fs::read(segment_path(wal_dir, seg_id))?;
-        let (mut recovered, valid_end) = recover_segment_bytes(seg_id, &bytes, is_final)?;
-        if is_final {
-            highest_segment_valid_end = valid_end;
-        }
-        txns.append(&mut recovered);
-    }
+    let (txns, highest, highest_segment_valid_end) = wal_framing::recover_segment_files(
+        wal_dir,
+        SEGMENT_EXT,
+        &[],
+        replay_start_segment,
+        "WAL",
+        recover_segment_bytes,
+    )?;
     Ok(RecoveredWal {
         txns,
-        highest_segment: highest,
+        highest_segment: highest.unwrap_or(replay_start_segment),
         highest_segment_valid_end,
     })
 }

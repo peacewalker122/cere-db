@@ -1,14 +1,11 @@
-use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::fs::OpenOptions;
 use std::path::Path;
 
 use crate::error::DBError;
 use crate::storage::btree::{FileId, PAGE_SIZE, PageId};
-use crate::storage::checksum::{calculate_crc32, verify_crc32};
+use crate::storage::wal_framing::{self, FRAME_CRC_SIZE, FRAME_HEADER_SIZE, be_u32, be_u64};
 
 const WAL_MAGIC: &[u8; 4] = b"CWAL";
-const FRAME_HEADER_SIZE: usize = 4 + 1 + 4;
-const FRAME_CRC_SIZE: usize = 4;
 
 const KIND_TXN_BEGIN: u8 = 1;
 const KIND_FILE_CREATE: u8 = 2;
@@ -64,48 +61,50 @@ fn expected_payload_len(kind: u8) -> Option<usize> {
     }
 }
 
-pub fn encode_frame(frame: &WalFrame) -> Result<Vec<u8>, DBError> {
+fn encode_frame_into(out: &mut Vec<u8>, frame: &WalFrame) -> Result<(), DBError> {
     let (kind, payload_len) = match frame {
         WalFrame::TxnBegin { .. } => (KIND_TXN_BEGIN, TXN_BEGIN_PAYLOAD_LEN),
         WalFrame::FileCreate { .. } => (KIND_FILE_CREATE, FILE_CREATE_PAYLOAD_LEN),
         WalFrame::PageImage { .. } => (KIND_PAGE_IMAGE, PAGE_IMAGE_PAYLOAD_LEN),
         WalFrame::TxnCommit { .. } => (KIND_TXN_COMMIT, TXN_COMMIT_PAYLOAD_LEN),
     };
-    let mut out = Vec::with_capacity(FRAME_HEADER_SIZE + payload_len + FRAME_CRC_SIZE);
-    out.extend_from_slice(WAL_MAGIC);
-    out.push(kind);
-    let len_u32 = u32::try_from(payload_len)
-        .map_err(|_| DBError::StorageError("wal payload length overflow".into()))?;
-    out.extend_from_slice(&len_u32.to_be_bytes());
-    match frame {
-        WalFrame::TxnBegin { txn_id } => {
-            out.extend_from_slice(&txn_id.to_be_bytes());
-        }
-        WalFrame::FileCreate { txn_id, file_id } => {
-            out.extend_from_slice(&txn_id.to_be_bytes());
-            out.extend_from_slice(&file_id.to_be_bytes());
-        }
-        WalFrame::PageImage {
-            txn_id,
-            file_id,
-            page_id,
-            data,
-        } => {
-            out.extend_from_slice(&txn_id.to_be_bytes());
-            out.extend_from_slice(&file_id.to_be_bytes());
-            out.extend_from_slice(&page_id.to_be_bytes());
-            out.extend_from_slice(data);
-        }
-        WalFrame::TxnCommit {
-            txn_id,
-            record_count,
-        } => {
-            out.extend_from_slice(&txn_id.to_be_bytes());
-            out.extend_from_slice(&record_count.to_be_bytes());
-        }
-    }
-    let crc = calculate_crc32(&out);
-    out.extend_from_slice(&crc.to_be_bytes());
+    wal_framing::encode_frame_with(
+        out,
+        WAL_MAGIC,
+        kind,
+        payload_len,
+        "wal payload length overflow",
+        |buf| match frame {
+            WalFrame::TxnBegin { txn_id } => buf.extend_from_slice(&txn_id.to_be_bytes()),
+            WalFrame::FileCreate { txn_id, file_id } => {
+                buf.extend_from_slice(&txn_id.to_be_bytes());
+                buf.extend_from_slice(&file_id.to_be_bytes());
+            }
+            WalFrame::PageImage {
+                txn_id,
+                file_id,
+                page_id,
+                data,
+            } => {
+                buf.extend_from_slice(&txn_id.to_be_bytes());
+                buf.extend_from_slice(&file_id.to_be_bytes());
+                buf.extend_from_slice(&page_id.to_be_bytes());
+                buf.extend_from_slice(data);
+            }
+            WalFrame::TxnCommit {
+                txn_id,
+                record_count,
+            } => {
+                buf.extend_from_slice(&txn_id.to_be_bytes());
+                buf.extend_from_slice(&record_count.to_be_bytes());
+            }
+        },
+    )
+}
+
+pub fn encode_frame(frame: &WalFrame) -> Result<Vec<u8>, DBError> {
+    let mut out = Vec::new();
+    encode_frame_into(&mut out, frame)?;
     Ok(out)
 }
 
@@ -120,26 +119,33 @@ pub fn encode_transaction(
         .ok_or_else(|| DBError::StorageError("wal record count overflow".into()))?;
     let record_count_u32 = u32::try_from(record_count)
         .map_err(|_| DBError::StorageError("wal record count exceeds u32".into()))?;
-    let estimated = created_files.len() * (FRAME_HEADER_SIZE + FILE_CREATE_PAYLOAD_LEN + FRAME_CRC_SIZE)
-        + page_images.len() * (FRAME_HEADER_SIZE + PAGE_IMAGE_PAYLOAD_LEN + FRAME_CRC_SIZE)
+    let frame_overhead = FRAME_HEADER_SIZE + FRAME_CRC_SIZE;
+    let estimated = created_files.len() * (frame_overhead + FILE_CREATE_PAYLOAD_LEN)
+        + page_images.len() * (frame_overhead + PAGE_IMAGE_PAYLOAD_LEN)
         + 64;
     let mut bytes = Vec::with_capacity(estimated);
-    bytes.extend_from_slice(&encode_frame(&WalFrame::TxnBegin { txn_id })?);
+    encode_frame_into(&mut bytes, &WalFrame::TxnBegin { txn_id })?;
     for &file_id in created_files {
-        bytes.extend_from_slice(&encode_frame(&WalFrame::FileCreate { txn_id, file_id })?);
+        encode_frame_into(&mut bytes, &WalFrame::FileCreate { txn_id, file_id })?;
     }
     for &(file_id, page_id, data) in page_images {
-        bytes.extend_from_slice(&encode_frame(&WalFrame::PageImage {
-            txn_id,
-            file_id,
-            page_id,
-            data,
-        })?);
+        encode_frame_into(
+            &mut bytes,
+            &WalFrame::PageImage {
+                txn_id,
+                file_id,
+                page_id,
+                data,
+            },
+        )?;
     }
-    bytes.extend_from_slice(&encode_frame(&WalFrame::TxnCommit {
-        txn_id,
-        record_count: record_count_u32,
-    })?);
+    encode_frame_into(
+        &mut bytes,
+        &WalFrame::TxnCommit {
+            txn_id,
+            record_count: record_count_u32,
+        },
+    )?;
     Ok(bytes)
 }
 
@@ -149,93 +155,60 @@ pub fn append_transaction(
     created_files: &[FileId],
     page_images: &[(FileId, PageId, [u8; PAGE_SIZE])],
 ) -> Result<(), DBError> {
-    let existed = wal_path.exists();
     let bytes = encode_transaction(txn_id, created_files, page_images)?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .write(true)
-        .open(wal_path)?;
-    let prev_len = file.metadata()?.len();
-    let write_result = (|| -> std::io::Result<()> {
-        file.write_all(&bytes)?;
-        file.flush()?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_result {
-        let _ = file.set_len(prev_len);
-        let _ = file.sync_all();
-        return Err(err.into());
+    wal_framing::append_durable_bytes(wal_path, &bytes, "wal file size overflow")?;
+    Ok(())
+}
+
+fn decode_frame(kind: u8, payload: &[u8]) -> Result<WalFrame, DBError> {
+    let txn_id = be_u64(payload, 0)?;
+    match kind {
+        KIND_TXN_BEGIN => Ok(WalFrame::TxnBegin { txn_id }),
+        KIND_FILE_CREATE => Ok(WalFrame::FileCreate {
+            txn_id,
+            file_id: be_u64(payload, 8)?,
+        }),
+        KIND_PAGE_IMAGE => Ok(WalFrame::PageImage {
+            txn_id,
+            file_id: be_u64(payload, 8)?,
+            page_id: be_u64(payload, 16)?,
+            data: payload[24..24 + PAGE_SIZE].try_into()?,
+        }),
+        KIND_TXN_COMMIT => Ok(WalFrame::TxnCommit {
+            txn_id,
+            record_count: be_u32(payload, 8)?,
+        }),
+        other => Err(DBError::Corrupted(format!("unknown wal frame kind {other}"))),
     }
-    if !existed {
-        if let Some(parent) = wal_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            File::open(parent)?.sync_all()?;
-        }
+}
+
+fn check_active_id(active_id: u64, txn_id: u64, label: &str) -> Result<(), DBError> {
+    if active_id != txn_id {
+        return Err(DBError::Corrupted(format!(
+            "{label} txn_id mismatch: expected {active_id}, got {txn_id}"
+        )));
     }
     Ok(())
 }
 
-fn has_valid_commit_after(tail: &[u8]) -> bool {
-    let commit_frame_size = FRAME_HEADER_SIZE + TXN_COMMIT_PAYLOAD_LEN + FRAME_CRC_SIZE;
-    let body_len = FRAME_HEADER_SIZE + TXN_COMMIT_PAYLOAD_LEN;
-    if tail.len() < commit_frame_size {
-        return false;
-    }
-    for pos in 0..=tail.len() - commit_frame_size {
-        if &tail[pos..pos + 4] != WAL_MAGIC || tail[pos + 4] != KIND_TXN_COMMIT {
-            continue;
-        }
-        let Ok(len_bytes) = tail[pos + 5..pos + 9].try_into() else {
-            continue;
-        };
-        if u32::from_be_bytes(len_bytes) as usize != TXN_COMMIT_PAYLOAD_LEN {
-            continue;
-        }
-        let Ok(crc_bytes) = tail[pos + body_len..pos + commit_frame_size].try_into() else {
-            continue;
-        };
-        let expected_crc = u32::from_be_bytes(crc_bytes);
-        if verify_crc32(&tail[pos..pos + body_len], expected_crc).is_ok() {
-            return true;
-        }
-    }
-    false
+fn active_txn_mut<'a>(
+    pending: &'a mut Option<PendingWalTxn>,
+    txn_id: u64,
+    label: &str,
+) -> Result<&'a mut PendingWalTxn, DBError> {
+    let active = pending
+        .as_mut()
+        .ok_or_else(|| DBError::Corrupted(format!("{label} without txn begin for txn_id {txn_id}")))?;
+    check_active_id(active.txn_id, txn_id, label)?;
+    Ok(active)
 }
 
-fn decode_frame(kind: u8, payload: &[u8]) -> Result<WalFrame, DBError> {
-    match kind {
-        KIND_TXN_BEGIN => {
-            let txn_id = u64::from_be_bytes(payload[0..8].try_into()?);
-            Ok(WalFrame::TxnBegin { txn_id })
-        }
-        KIND_FILE_CREATE => {
-            let txn_id = u64::from_be_bytes(payload[0..8].try_into()?);
-            let file_id = u64::from_be_bytes(payload[8..16].try_into()?);
-            Ok(WalFrame::FileCreate { txn_id, file_id })
-        }
-        KIND_PAGE_IMAGE => {
-            let txn_id = u64::from_be_bytes(payload[0..8].try_into()?);
-            let file_id = u64::from_be_bytes(payload[8..16].try_into()?);
-            let page_id = u64::from_be_bytes(payload[16..24].try_into()?);
-            let data: [u8; PAGE_SIZE] = payload[24..24 + PAGE_SIZE].try_into()?;
-            Ok(WalFrame::PageImage {
-                txn_id,
-                file_id,
-                page_id,
-                data,
-            })
-        }
-        KIND_TXN_COMMIT => {
-            let txn_id = u64::from_be_bytes(payload[0..8].try_into()?);
-            let record_count = u32::from_be_bytes(payload[8..12].try_into()?);
-            Ok(WalFrame::TxnCommit {
-                txn_id,
-                record_count,
-            })
-        }
-        other => Err(DBError::Corrupted(format!("unknown wal frame kind {other}"))),
-    }
+fn take_active_txn(pending: &mut Option<PendingWalTxn>, txn_id: u64) -> Result<PendingWalTxn, DBError> {
+    let active = pending
+        .take()
+        .ok_or_else(|| DBError::Corrupted(format!("txn commit without txn begin for txn_id {txn_id}")))?;
+    check_active_id(active.txn_id, txn_id, "txn commit")?;
+    Ok(active)
 }
 
 pub fn recover_committed_transactions(wal_path: &Path) -> Result<Vec<CommittedWalTxn>, DBError> {
@@ -245,137 +218,69 @@ pub fn recover_committed_transactions(wal_path: &Path) -> Result<Vec<CommittedWa
     let bytes = std::fs::read(wal_path)?;
     let mut committed = Vec::new();
     let mut pending: Option<PendingWalTxn> = None;
-    let mut offset = 0usize;
 
-    while offset < bytes.len() {
-        let remaining = bytes.len() - offset;
-        if remaining < FRAME_HEADER_SIZE {
-            break;
-        }
-        let magic = &bytes[offset..offset + 4];
-        let kind = bytes[offset + 4];
-        let payload_len = usize::try_from(u32::from_be_bytes(
-            bytes[offset + 5..offset + 9].try_into()?,
-        ))
-        .map_err(|_| DBError::Corrupted("wal frame length exceeds usize".into()))?;
-        if magic != WAL_MAGIC || expected_payload_len(kind) != Some(payload_len) {
-            if has_valid_commit_after(&bytes[offset..]) {
-                return Err(DBError::Corrupted(
-                    "corrupt wal frame precedes committed transaction".into(),
-                ));
-            }
-            break;
-        }
-        let frame_body_end = match offset
-            .checked_add(FRAME_HEADER_SIZE)
-            .and_then(|v| v.checked_add(payload_len))
-        {
-            Some(end) => end,
-            None => {
-                if has_valid_commit_after(&bytes[offset..]) {
-                    return Err(DBError::Corrupted(
-                        "corrupt wal frame precedes committed transaction".into(),
-                    ));
+    wal_framing::scan_frames(
+        &bytes,
+        WAL_MAGIC,
+        true,
+        false,
+        "wal",
+        |kind, len| expected_payload_len(kind) == Some(len),
+        |kind, len| kind == KIND_TXN_COMMIT && len == TXN_COMMIT_PAYLOAD_LEN,
+        |kind, payload, _| {
+            match decode_frame(kind, payload)? {
+                WalFrame::TxnBegin { txn_id } => {
+                    if pending.is_some() {
+                        return Err(DBError::Corrupted(format!(
+                            "nested txn begin for txn_id {txn_id}"
+                        )));
+                    }
+                    pending = Some(PendingWalTxn {
+                        txn_id,
+                        created_files: Vec::new(),
+                        page_images: Vec::new(),
+                    });
                 }
-                break;
-            }
-        };
-        let frame_end = match frame_body_end.checked_add(FRAME_CRC_SIZE) {
-            Some(end) if end <= bytes.len() => end,
-            _ => {
-                if has_valid_commit_after(&bytes[offset..]) {
-                    return Err(DBError::Corrupted(
-                        "corrupt wal frame precedes committed transaction".into(),
-                    ));
+                WalFrame::FileCreate { txn_id, file_id } => {
+                    active_txn_mut(&mut pending, txn_id, "file create")?
+                        .created_files
+                        .push(file_id);
                 }
-                break;
-            }
-        };
-        let expected_crc = u32::from_be_bytes(bytes[frame_body_end..frame_end].try_into()?);
-        if verify_crc32(&bytes[offset..frame_body_end], expected_crc).is_err() {
-            if has_valid_commit_after(&bytes[offset..]) {
-                return Err(DBError::Corrupted(
-                    "corrupt wal frame precedes committed transaction".into(),
-                ));
-            }
-            break;
-        }
-        let frame = decode_frame(kind, &bytes[offset + FRAME_HEADER_SIZE..frame_body_end])?;
-        offset = frame_end;
-
-        match frame {
-            WalFrame::TxnBegin { txn_id } => {
-                if pending.is_some() {
-                    return Err(DBError::Corrupted(format!(
-                        "nested txn begin for txn_id {txn_id}"
-                    )));
-                }
-                pending = Some(PendingWalTxn {
+                WalFrame::PageImage {
                     txn_id,
-                    created_files: Vec::new(),
-                    page_images: Vec::new(),
-                });
-            }
-            WalFrame::FileCreate { txn_id, file_id } => {
-                let active = pending.as_mut().ok_or_else(|| {
-                    DBError::Corrupted(format!("file create without txn begin for txn_id {txn_id}"))
-                })?;
-                if active.txn_id != txn_id {
-                    return Err(DBError::Corrupted(format!(
-                        "file create txn_id mismatch: expected {}, got {txn_id}",
-                        active.txn_id
-                    )));
+                    file_id,
+                    page_id,
+                    data,
+                } => {
+                    active_txn_mut(&mut pending, txn_id, "page image")?
+                        .page_images
+                        .push((file_id, page_id, data));
                 }
-                active.created_files.push(file_id);
-            }
-            WalFrame::PageImage {
-                txn_id,
-                file_id,
-                page_id,
-                data,
-            } => {
-                let active = pending.as_mut().ok_or_else(|| {
-                    DBError::Corrupted(format!("page image without txn begin for txn_id {txn_id}"))
-                })?;
-                if active.txn_id != txn_id {
-                    return Err(DBError::Corrupted(format!(
-                        "page image txn_id mismatch: expected {}, got {txn_id}",
-                        active.txn_id
-                    )));
+                WalFrame::TxnCommit {
+                    txn_id,
+                    record_count,
+                } => {
+                    let active = take_active_txn(&mut pending, txn_id)?;
+                    let actual_count = active
+                        .created_files
+                        .len()
+                        .checked_add(active.page_images.len())
+                        .ok_or_else(|| DBError::Corrupted("wal record count overflow".into()))?;
+                    if usize::try_from(record_count).ok() != Some(actual_count) {
+                        return Err(DBError::Corrupted(format!(
+                            "txn {txn_id} record_count mismatch: expected {record_count}, got {actual_count}"
+                        )));
+                    }
+                    committed.push(CommittedWalTxn {
+                        txn_id: active.txn_id,
+                        created_files: active.created_files,
+                        page_images: active.page_images,
+                    });
                 }
-                active.page_images.push((file_id, page_id, data));
             }
-            WalFrame::TxnCommit {
-                txn_id,
-                record_count,
-            } => {
-                let active = pending.take().ok_or_else(|| {
-                    DBError::Corrupted(format!("txn commit without txn begin for txn_id {txn_id}"))
-                })?;
-                if active.txn_id != txn_id {
-                    return Err(DBError::Corrupted(format!(
-                        "txn commit txn_id mismatch: expected {}, got {txn_id}",
-                        active.txn_id
-                    )));
-                }
-                let actual_count = active
-                    .created_files
-                    .len()
-                    .checked_add(active.page_images.len())
-                    .ok_or_else(|| DBError::Corrupted("wal record count overflow".into()))?;
-                if usize::try_from(record_count).ok() != Some(actual_count) {
-                    return Err(DBError::Corrupted(format!(
-                        "txn {txn_id} record_count mismatch: expected {record_count}, got {actual_count}"
-                    )));
-                }
-                committed.push(CommittedWalTxn {
-                    txn_id: active.txn_id,
-                    created_files: active.created_files,
-                    page_images: active.page_images,
-                });
-            }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     Ok(committed)
 }
@@ -389,9 +294,7 @@ pub fn truncate_and_sync(wal_path: &Path) -> Result<(), DBError> {
         .open(wal_path)?;
     file.sync_all()?;
     if !existed {
-        if let Some(parent) = wal_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            File::open(parent)?.sync_all()?;
-        }
+        wal_framing::sync_parent_dir(wal_path)?;
     }
     Ok(())
 }
@@ -399,6 +302,15 @@ pub fn truncate_and_sync(wal_path: &Path) -> Result<(), DBError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn two_txns() -> (Vec<u8>, Vec<u8>) {
+        let txn1 = encode_transaction(1, &[1], &[(1, 0, [0xaa; PAGE_SIZE])]).unwrap();
+        let txn2 = encode_transaction(2, &[2], &[(2, 0, [0xbb; PAGE_SIZE])]).unwrap();
+        let mut combined = Vec::with_capacity(txn1.len() + txn2.len());
+        combined.extend_from_slice(&txn1);
+        combined.extend_from_slice(&txn2);
+        (txn1, combined)
+    }
 
     #[test]
     fn round_trip_multiple_committed_txns() {
@@ -426,11 +338,7 @@ mod tests {
     fn torn_tail_and_single_byte_flip_drop_only_uncommitted_txn() {
         let dir = tempfile::tempdir().unwrap();
         let wal_path = dir.path().join("sql.wal");
-        let txn1 = encode_transaction(1, &[1], &[(1, 0, [0xaa; PAGE_SIZE])]).unwrap();
-        let txn2 = encode_transaction(2, &[2], &[(2, 0, [0xbb; PAGE_SIZE])]).unwrap();
-        let mut combined = Vec::new();
-        combined.extend_from_slice(&txn1);
-        combined.extend_from_slice(&txn2);
+        let (txn1, combined) = two_txns();
 
         for cut in (txn1.len() + 1)..combined.len() {
             std::fs::write(&wal_path, &combined[..cut]).unwrap();
@@ -469,11 +377,7 @@ mod tests {
     fn mid_wal_corruption_before_later_commit_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
         let wal_path = dir.path().join("sql.wal");
-        let txn1 = encode_transaction(1, &[1], &[(1, 0, [0xaa; PAGE_SIZE])]).unwrap();
-        let txn2 = encode_transaction(2, &[2], &[(2, 0, [0xbb; PAGE_SIZE])]).unwrap();
-        let mut combined = Vec::new();
-        combined.extend_from_slice(&txn1);
-        combined.extend_from_slice(&txn2);
+        let (_, mut combined) = two_txns();
         combined[0] ^= 0xff;
         std::fs::write(&wal_path, &combined).unwrap();
         assert!(matches!(

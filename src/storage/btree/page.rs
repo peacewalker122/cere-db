@@ -142,67 +142,132 @@ pub fn internal_entry_bytes(entry: &InternalEntry) -> usize {
     SLOT_SIZE + INTERNAL_CELL_OVERHEAD + entry.key.len()
 }
 
-fn read_u16(slice: &[u8], offset: usize) -> Result<u16, DBError> {
+fn read_bytes<const N: usize>(slice: &[u8], offset: usize, label: &str) -> Result<[u8; N], DBError> {
     let end = offset
-        .checked_add(2)
-        .ok_or_else(|| DBError::Corrupted("u16 offset overflow".into()))?;
+        .checked_add(N)
+        .ok_or_else(|| DBError::Corrupted(format!("{label} offset overflow")))?;
     let bytes = slice
         .get(offset..end)
-        .ok_or_else(|| DBError::Corrupted("truncated u16 field".into()))?;
-    Ok(u16::from_be_bytes(bytes.try_into()?))
+        .ok_or_else(|| DBError::Corrupted(format!("truncated {label} field")))?;
+    Ok(bytes.try_into()?)
+}
+
+fn write_bytes<const N: usize>(
+    buf: &mut [u8],
+    offset: usize,
+    value: [u8; N],
+    label: &str,
+) -> Result<(), DBError> {
+    let end = offset
+        .checked_add(N)
+        .ok_or_else(|| DBError::StorageError(format!("{label} write offset overflow")))?;
+    let dest = buf
+        .get_mut(offset..end)
+        .ok_or_else(|| DBError::StorageError(format!("{label} write out of bounds")))?;
+    dest.copy_from_slice(&value);
+    Ok(())
+}
+
+fn read_u16(slice: &[u8], offset: usize) -> Result<u16, DBError> {
+    Ok(u16::from_be_bytes(read_bytes(slice, offset, "u16")?))
 }
 
 fn read_u32(slice: &[u8], offset: usize) -> Result<u32, DBError> {
-    let end = offset
-        .checked_add(4)
-        .ok_or_else(|| DBError::Corrupted("u32 offset overflow".into()))?;
-    let bytes = slice
-        .get(offset..end)
-        .ok_or_else(|| DBError::Corrupted("truncated u32 field".into()))?;
-    Ok(u32::from_be_bytes(bytes.try_into()?))
+    Ok(u32::from_be_bytes(read_bytes(slice, offset, "u32")?))
 }
 
 fn read_u64(slice: &[u8], offset: usize) -> Result<u64, DBError> {
-    let end = offset
-        .checked_add(8)
-        .ok_or_else(|| DBError::Corrupted("u64 offset overflow".into()))?;
-    let bytes = slice
-        .get(offset..end)
-        .ok_or_else(|| DBError::Corrupted("truncated u64 field".into()))?;
-    Ok(u64::from_be_bytes(bytes.try_into()?))
+    Ok(u64::from_be_bytes(read_bytes(slice, offset, "u64")?))
 }
 
 fn write_u16(buf: &mut [u8], offset: usize, value: u16) -> Result<(), DBError> {
-    let end = offset
-        .checked_add(2)
-        .ok_or_else(|| DBError::StorageError("u16 write offset overflow".into()))?;
-    let dest = buf
-        .get_mut(offset..end)
-        .ok_or_else(|| DBError::StorageError("u16 write out of bounds".into()))?;
-    dest.copy_from_slice(&value.to_be_bytes());
-    Ok(())
+    write_bytes(buf, offset, value.to_be_bytes(), "u16")
 }
 
 fn write_u32(buf: &mut [u8], offset: usize, value: u32) -> Result<(), DBError> {
-    let end = offset
-        .checked_add(4)
-        .ok_or_else(|| DBError::StorageError("u32 write offset overflow".into()))?;
-    let dest = buf
-        .get_mut(offset..end)
-        .ok_or_else(|| DBError::StorageError("u32 write out of bounds".into()))?;
-    dest.copy_from_slice(&value.to_be_bytes());
-    Ok(())
+    write_bytes(buf, offset, value.to_be_bytes(), "u32")
 }
 
 fn write_u64(buf: &mut [u8], offset: usize, value: u64) -> Result<(), DBError> {
-    let end = offset
-        .checked_add(8)
-        .ok_or_else(|| DBError::StorageError("u64 write offset overflow".into()))?;
-    let dest = buf
-        .get_mut(offset..end)
-        .ok_or_else(|| DBError::StorageError("u64 write out of bounds".into()))?;
-    dest.copy_from_slice(&value.to_be_bytes());
+    write_bytes(buf, offset, value.to_be_bytes(), "u64")
+}
+
+fn expect_page_kind(page: &[u8; PAGE_SIZE], expected: PageKind, label: &str) -> Result<(), DBError> {
+    if peek_page_kind(page)? != expected {
+        return Err(DBError::Corrupted(format!("expected {label} page")));
+    }
     Ok(())
+}
+
+fn decode_slotted_header(
+    page: &[u8; PAGE_SIZE],
+    expected: PageKind,
+    header_size: usize,
+    label: &str,
+) -> Result<(usize, usize), DBError> {
+    expect_page_kind(page, expected, label)?;
+    let entry_count = usize::from(read_u16(page, 2)?);
+    let free_end = usize::from(read_u16(page, 4)?);
+    let slots_end = header_size
+        .checked_add(entry_count.saturating_mul(SLOT_SIZE))
+        .ok_or_else(|| DBError::Corrupted(format!("{label} slot area overflow")))?;
+    if free_end > CRC_OFFSET || slots_end > free_end {
+        return Err(DBError::Corrupted(format!("{label} page layout bounds invalid")));
+    }
+    Ok((entry_count, free_end))
+}
+
+fn check_sorted_key(
+    prev: Option<&[u8]>,
+    key: &[u8],
+    as_storage_err: bool,
+    label: &str,
+) -> Result<(), DBError> {
+    if prev.is_some_and(|p| p >= key) {
+        let msg = if as_storage_err {
+            format!("{label} keys must be strictly sorted")
+        } else {
+            format!("{label} keys are not strictly sorted")
+        };
+        return Err(if as_storage_err {
+            DBError::StorageError(msg)
+        } else {
+            DBError::Corrupted(msg)
+        });
+    }
+    Ok(())
+}
+
+fn alloc_slotted_cell(
+    page: &mut [u8; PAGE_SIZE],
+    header_size: usize,
+    idx: usize,
+    slots_end: usize,
+    free_end: &mut usize,
+    cell_size: usize,
+    label: &str,
+) -> Result<usize, DBError> {
+    if *free_end < slots_end.saturating_add(cell_size) {
+        return Err(DBError::StorageError(format!("{label} page overflow")));
+    }
+    *free_end -= cell_size;
+    write_u16(page, header_size + idx * SLOT_SIZE, *free_end as u16)?;
+    Ok(*free_end)
+}
+
+fn decode_slot_offset(
+    page: &[u8; PAGE_SIZE],
+    header_size: usize,
+    idx: usize,
+    free_end: usize,
+    min_cell: usize,
+    label: &str,
+) -> Result<usize, DBError> {
+    let slot_offset = usize::from(read_u16(page, header_size + idx * SLOT_SIZE)?);
+    if slot_offset < free_end || slot_offset.saturating_add(min_cell) > CRC_OFFSET {
+        return Err(DBError::Corrupted(format!("{label} slot offset out of range")));
+    }
+    Ok(slot_offset)
 }
 
 impl HeaderPage {
@@ -227,9 +292,7 @@ impl HeaderPage {
     }
 
     pub fn decode(page: &[u8; PAGE_SIZE]) -> Result<Self, DBError> {
-        if peek_page_kind(page)? != PageKind::Header {
-            return Err(DBError::Corrupted("expected header page".into()));
-        }
+        expect_page_kind(page, PageKind::Header, "header")?;
         if &page[1..9] != HEADER_MAGIC {
             return Err(DBError::Corrupted("invalid btree header magic".into()));
         }
@@ -299,20 +362,27 @@ impl InternalPage {
             if entry.right_child == 0 {
                 return Err(DBError::StorageError("internal right_child cannot be 0".into()));
             }
-            if idx > 0 && self.entries[idx - 1].key >= entry.key {
-                return Err(DBError::StorageError("internal keys must be strictly sorted".into()));
-            }
+            check_sorted_key(
+                idx.checked_sub(1).map(|i| self.entries[i].key.as_slice()),
+                &entry.key,
+                true,
+                "internal",
+            )?;
             let cell_size = INTERNAL_CELL_OVERHEAD + entry.key.len();
-            if free_end < slots_end.saturating_add(cell_size) {
-                return Err(DBError::StorageError("internal page overflow".into()));
-            }
-            free_end -= cell_size;
+            let pos = alloc_slotted_cell(
+                &mut page,
+                INTERNAL_HEADER_SIZE,
+                idx,
+                slots_end,
+                &mut free_end,
+                cell_size,
+                "internal",
+            )?;
             let key_len = u16::try_from(entry.key.len())
                 .map_err(|_| DBError::StorageError("internal key length overflow".into()))?;
-            write_u16(&mut page, free_end, key_len)?;
-            write_u64(&mut page, free_end + 2, entry.right_child)?;
-            page[free_end + 10..free_end + 10 + entry.key.len()].copy_from_slice(&entry.key);
-            write_u16(&mut page, INTERNAL_HEADER_SIZE + idx * SLOT_SIZE, free_end as u16)?;
+            write_u16(&mut page, pos, key_len)?;
+            write_u64(&mut page, pos + 2, entry.right_child)?;
+            page[pos + 10..pos + 10 + entry.key.len()].copy_from_slice(&entry.key);
         }
         write_u16(&mut page, 4, free_end as u16)?;
         seal_page(&mut page);
@@ -320,28 +390,23 @@ impl InternalPage {
     }
 
     pub fn decode(page: &[u8; PAGE_SIZE]) -> Result<Self, DBError> {
-        if peek_page_kind(page)? != PageKind::Internal {
-            return Err(DBError::Corrupted("expected internal page".into()));
-        }
-        let entry_count = usize::from(read_u16(page, 2)?);
-        let free_end = usize::from(read_u16(page, 4)?);
+        let (entry_count, free_end) =
+            decode_slotted_header(page, PageKind::Internal, INTERNAL_HEADER_SIZE, "internal")?;
         let first_child = read_u64(page, 6)?;
         if first_child == 0 {
             return Err(DBError::Corrupted("internal first_child is 0".into()));
         }
-        let slots_end = INTERNAL_HEADER_SIZE
-            .checked_add(entry_count.saturating_mul(SLOT_SIZE))
-            .ok_or_else(|| DBError::Corrupted("internal slot area overflow".into()))?;
-        if free_end > CRC_OFFSET || slots_end > free_end {
-            return Err(DBError::Corrupted("internal page layout bounds invalid".into()));
-        }
 
         let mut entries: Vec<InternalEntry> = Vec::with_capacity(entry_count);
         for idx in 0..entry_count {
-            let slot_offset = usize::from(read_u16(page, INTERNAL_HEADER_SIZE + idx * SLOT_SIZE)?);
-            if slot_offset < free_end || slot_offset.saturating_add(INTERNAL_CELL_OVERHEAD) > CRC_OFFSET {
-                return Err(DBError::Corrupted("internal slot offset out of range".into()));
-            }
+            let slot_offset = decode_slot_offset(
+                page,
+                INTERNAL_HEADER_SIZE,
+                idx,
+                free_end,
+                INTERNAL_CELL_OVERHEAD,
+                "internal",
+            )?;
             let key_len = usize::from(read_u16(page, slot_offset)?);
             if key_len > MAX_KEY_LEN {
                 return Err(DBError::Corrupted("internal key exceeds maximum length".into()));
@@ -359,9 +424,12 @@ impl InternalPage {
                 .filter(|_| key_end <= CRC_OFFSET)
                 .ok_or_else(|| DBError::Corrupted("internal key slice out of bounds".into()))?
                 .to_vec();
-            if idx > 0 && entries[idx - 1].key >= key {
-                return Err(DBError::Corrupted("internal keys are not strictly sorted".into()));
-            }
+            check_sorted_key(
+                entries.last().map(|e| e.key.as_slice()),
+                &key,
+                false,
+                "internal",
+            )?;
             entries.push(InternalEntry { key, right_child });
         }
         Ok(Self {
@@ -395,9 +463,12 @@ impl LeafPage {
         let mut free_end = CRC_OFFSET;
         for (idx, entry) in self.entries.iter().enumerate() {
             validate_key(&entry.key)?;
-            if idx > 0 && self.entries[idx - 1].key >= entry.key {
-                return Err(DBError::StorageError("leaf keys must be strictly sorted".into()));
-            }
+            check_sorted_key(
+                idx.checked_sub(1).map(|i| self.entries[i].key.as_slice()),
+                &entry.key,
+                true,
+                "leaf",
+            )?;
             let key_len = u16::try_from(entry.key.len())
                 .map_err(|_| DBError::StorageError("leaf key length overflow".into()))?;
             let cell_size = match &entry.payload {
@@ -411,19 +482,24 @@ impl LeafPage {
                     LEAF_OVERFLOW_OVERHEAD + entry.key.len()
                 }
             };
-            if free_end < slots_end.saturating_add(cell_size) {
-                return Err(DBError::StorageError("leaf page overflow".into()));
-            }
-            free_end -= cell_size;
-            write_u16(&mut page, free_end, key_len)?;
+            let pos = alloc_slotted_cell(
+                &mut page,
+                LEAF_HEADER_SIZE,
+                idx,
+                slots_end,
+                &mut free_end,
+                cell_size,
+                "leaf",
+            )?;
+            write_u16(&mut page, pos, key_len)?;
             match &entry.payload {
                 LeafPayload::Inline(value) => {
                     let val_len = u16::try_from(value.len()).map_err(|_| {
                         DBError::StorageError("leaf inline value length overflow".into())
                     })?;
-                    page[free_end + 2] = INLINE_PAYLOAD_FLAG;
-                    write_u16(&mut page, free_end + 3, val_len)?;
-                    let key_start = free_end + LEAF_INLINE_OVERHEAD;
+                    page[pos + 2] = INLINE_PAYLOAD_FLAG;
+                    write_u16(&mut page, pos + 3, val_len)?;
+                    let key_start = pos + LEAF_INLINE_OVERHEAD;
                     let key_end = key_start + entry.key.len();
                     page[key_start..key_end].copy_from_slice(&entry.key);
                     page[key_end..key_end + value.len()].copy_from_slice(value);
@@ -432,14 +508,13 @@ impl LeafPage {
                     total_len,
                     first_page,
                 } => {
-                    page[free_end + 2] = OVERFLOW_PAYLOAD_FLAG;
-                    write_u64(&mut page, free_end + 3, *total_len)?;
-                    write_u64(&mut page, free_end + 11, *first_page)?;
-                    let key_start = free_end + LEAF_OVERFLOW_OVERHEAD;
+                    page[pos + 2] = OVERFLOW_PAYLOAD_FLAG;
+                    write_u64(&mut page, pos + 3, *total_len)?;
+                    write_u64(&mut page, pos + 11, *first_page)?;
+                    let key_start = pos + LEAF_OVERFLOW_OVERHEAD;
                     page[key_start..key_start + entry.key.len()].copy_from_slice(&entry.key);
                 }
             }
-            write_u16(&mut page, LEAF_HEADER_SIZE + idx * SLOT_SIZE, free_end as u16)?;
         }
         write_u16(&mut page, 4, free_end as u16)?;
         seal_page(&mut page);
@@ -447,32 +522,19 @@ impl LeafPage {
     }
 
     pub fn decode(page: &[u8; PAGE_SIZE]) -> Result<Self, DBError> {
-        if peek_page_kind(page)? != PageKind::Leaf {
-            return Err(DBError::Corrupted("expected leaf page".into()));
-        }
-        let entry_count = usize::from(read_u16(page, 2)?);
-        let free_end = usize::from(read_u16(page, 4)?);
+        let (entry_count, free_end) =
+            decode_slotted_header(page, PageKind::Leaf, LEAF_HEADER_SIZE, "leaf")?;
         let prev_leaf = read_u64(page, 6)?;
         let next_leaf = read_u64(page, 14)?;
-        let slots_end = LEAF_HEADER_SIZE
-            .checked_add(entry_count.saturating_mul(SLOT_SIZE))
-            .ok_or_else(|| DBError::Corrupted("leaf slot area overflow".into()))?;
-        if free_end > CRC_OFFSET || slots_end > free_end {
-            return Err(DBError::Corrupted("leaf page layout bounds invalid".into()));
-        }
 
         let mut entries: Vec<LeafEntry> = Vec::with_capacity(entry_count);
         for idx in 0..entry_count {
-            let slot_offset = usize::from(read_u16(page, LEAF_HEADER_SIZE + idx * SLOT_SIZE)?);
-            if slot_offset < free_end || slot_offset.saturating_add(3) > CRC_OFFSET {
-                return Err(DBError::Corrupted("leaf slot offset out of range".into()));
-            }
+            let slot_offset = decode_slot_offset(page, LEAF_HEADER_SIZE, idx, free_end, 3, "leaf")?;
             let key_len = usize::from(read_u16(page, slot_offset)?);
             if key_len > MAX_KEY_LEN {
                 return Err(DBError::Corrupted("leaf key exceeds maximum length".into()));
             }
-            let flag = page[slot_offset + 2];
-            let (key, payload) = match flag {
+            let (key, payload) = match page[slot_offset + 2] {
                 INLINE_PAYLOAD_FLAG => {
                     let val_len = usize::from(read_u16(page, slot_offset + 3)?);
                     let key_start = slot_offset + LEAF_INLINE_OVERHEAD;
@@ -520,9 +582,7 @@ impl LeafPage {
                     )));
                 }
             };
-            if idx > 0 && entries[idx - 1].key >= key {
-                return Err(DBError::Corrupted("leaf keys are not strictly sorted".into()));
-            }
+            check_sorted_key(entries.last().map(|e| e.key.as_slice()), &key, false, "leaf")?;
             entries.push(LeafEntry { key, payload });
         }
         Ok(Self {
@@ -554,9 +614,7 @@ impl OverflowPage {
     }
 
     pub fn decode(page: &[u8; PAGE_SIZE]) -> Result<Self, DBError> {
-        if peek_page_kind(page)? != PageKind::Overflow {
-            return Err(DBError::Corrupted("expected overflow page".into()));
-        }
+        expect_page_kind(page, PageKind::Overflow, "overflow")?;
         let data_len = usize::from(read_u16(page, 2)?);
         if data_len > OVERFLOW_DATA_CAPACITY {
             return Err(DBError::Corrupted(format!(
@@ -579,11 +637,10 @@ impl FreePage {
     }
 
     pub fn decode(page: &[u8; PAGE_SIZE]) -> Result<Self, DBError> {
-        if peek_page_kind(page)? != PageKind::Free {
-            return Err(DBError::Corrupted("expected free page".into()));
-        }
-        let next_free = read_u64(page, 4)?;
-        Ok(Self { next_free })
+        expect_page_kind(page, PageKind::Free, "free")?;
+        Ok(Self {
+            next_free: read_u64(page, 4)?,
+        })
     }
 }
 
@@ -630,8 +687,7 @@ mod tests {
             ],
         };
         assert!(leaf_overflow.fits());
-        let encoded = leaf_overflow.encode().unwrap();
-        assert_eq!(LeafPage::decode(&encoded).unwrap(), leaf_overflow);
+        assert_eq!(LeafPage::decode(&leaf_overflow.encode().unwrap()).unwrap(), leaf_overflow);
 
         let leaf_inline = LeafPage {
             prev_leaf: 0,
@@ -644,8 +700,7 @@ mod tests {
                 .collect(),
         };
         assert!(leaf_inline.fits());
-        let encoded_inline = leaf_inline.encode().unwrap();
-        assert_eq!(LeafPage::decode(&encoded_inline).unwrap(), leaf_inline);
+        assert_eq!(LeafPage::decode(&leaf_inline.encode().unwrap()).unwrap(), leaf_inline);
     }
 
     #[test]
