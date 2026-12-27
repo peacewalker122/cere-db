@@ -64,37 +64,53 @@ impl SqlRaftNetwork {
         self.peer_addrs.read().ok()?.get(&target).cloned()
     }
 
-    pub async fn forward_to_leader(
+    async fn send_payload<Req, Resp>(
         &self,
         addr: &str,
-        req: &ForwardRequest,
-    ) -> Result<ForwardResponse, DBError> {
+        op: RpcOp,
+        path: &str,
+        req: &Req,
+        context: &str,
+    ) -> Result<Resp, DBError>
+    where
+        Req: Serialize,
+        Resp: DeserializeOwned,
+    {
         if let Some(transport) = &self.transport {
             let payload = bincode::serialize(req)
-                .map_err(|e| DBError::StorageError(format!("leader forward encode failed: {e}")))?;
-            let resp_bytes = transport.send_frame(addr, RpcOp::Forward, payload).await?;
-            return bincode::deserialize::<ForwardResponse>(&resp_bytes)
-                .map_err(|e| DBError::StorageError(format!("leader forward decode failed: {e}")));
+                .map_err(|e| DBError::StorageError(format!("{context} encode failed: {e}")))?;
+            let resp_bytes = transport.send_frame(addr, op, payload).await?;
+            return bincode::deserialize::<Resp>(&resp_bytes)
+                .map_err(|e| DBError::StorageError(format!("{context} decode failed: {e}")));
         }
 
-        let url = format!("{}/raft/sql/forward", normalize_base_url(addr));
+        let url = format!("{}{}", normalize_base_url(addr), path);
         let resp = self
             .client
             .post(&url)
             .json(req)
             .send()
             .await
-            .map_err(|e| DBError::StorageError(format!("leader forward request failed: {e}")))?;
+            .map_err(|e| DBError::StorageError(format!("{context} request failed: {e}")))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             return Err(DBError::StorageError(format!(
-                "leader forward HTTP {status}: {body}"
+                "{context} HTTP {status} from {url}: {body}"
             )));
         }
-        resp.json::<ForwardResponse>()
+        resp.json::<Resp>()
             .await
-            .map_err(|e| DBError::StorageError(format!("leader forward decode failed: {e}")))
+            .map_err(|e| DBError::StorageError(format!("{context} decode failed: {e}")))
+    }
+
+    pub async fn forward_to_leader(
+        &self,
+        addr: &str,
+        req: &ForwardRequest,
+    ) -> Result<ForwardResponse, DBError> {
+        self.send_payload(addr, RpcOp::Forward, "/raft/sql/forward", req, "leader forward")
+            .await
     }
 
     async fn send_rpc<Req, Resp, E>(
@@ -109,40 +125,39 @@ impl SqlRaftNetwork {
         Resp: DeserializeOwned,
         E: std::error::Error + DeserializeOwned,
     {
-        if let Some(transport) = &self.transport {
-            let payload =
-                bincode::serialize(req).map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
-            let resp_bytes = transport.send_frame(addr, op, payload).await.map_err(|e| {
+        self.send_payload(addr, op, path, req, path)
+            .await
+            .map_err(|e| {
                 RPCError::Network(NetworkError::new(&std::io::Error::other(e.to_string())))
-            })?;
-            return bincode::deserialize::<Resp>(&resp_bytes)
-                .map_err(|e| RPCError::Network(NetworkError::new(&e)));
-        }
-
-        let url = format!("{}{}", normalize_base_url(addr), path);
-        let resp = self
-            .client
-            .post(&url)
-            .json(req)
-            .send()
-            .await
-            .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(RPCError::Network(NetworkError::new(&std::io::Error::other(
-                format!("HTTP {status} from {url}: {body}"),
-            ))));
-        }
-        resp.json::<Resp>()
-            .await
-            .map_err(|e| RPCError::Network(NetworkError::new(&e)))
+            })
     }
 }
 
 pub struct SqlRaftNetworkClient {
     network: SqlRaftNetwork,
     target_addr: String,
+}
+
+impl SqlRaftNetworkClient {
+    async fn send_client_rpc<Req, Resp, E>(
+        &self,
+        op: RpcOp,
+        path: &str,
+        rpc: &Req,
+        name: &str,
+    ) -> Result<Resp, RPCError<u64, BasicNode, RaftError<u64, E>>>
+    where
+        Req: Serialize,
+        Resp: DeserializeOwned,
+        E: std::error::Error + DeserializeOwned,
+    {
+        if self.target_addr.is_empty() {
+            return Err(RPCError::Network(NetworkError::new(&std::io::Error::other(
+                format!("missing target address for {name}"),
+            ))));
+        }
+        self.network.send_rpc(&self.target_addr, op, path, rpc).await
+    }
 }
 
 impl RaftNetworkFactory<SqlRaftTypeConfig> for SqlRaftNetwork {
@@ -165,19 +180,13 @@ impl RaftNetwork<SqlRaftTypeConfig> for SqlRaftNetworkClient {
         rpc: AppendEntriesRequest<SqlRaftTypeConfig>,
         _option: RPCOption,
     ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
-        if self.target_addr.is_empty() {
-            return Err(RPCError::Network(NetworkError::new(&std::io::Error::other(
-                "missing target address for append_entries",
-            ))));
-        }
-        self.network
-            .send_rpc(
-                &self.target_addr,
-                RpcOp::AppendEntries,
-                "/raft/append_entries",
-                &rpc,
-            )
-            .await
+        self.send_client_rpc(
+            RpcOp::AppendEntries,
+            "/raft/append_entries",
+            &rpc,
+            "append_entries",
+        )
+        .await
     }
 
     async fn install_snapshot(
@@ -188,19 +197,13 @@ impl RaftNetwork<SqlRaftTypeConfig> for SqlRaftNetworkClient {
         InstallSnapshotResponse<u64>,
         RPCError<u64, BasicNode, RaftError<u64, InstallSnapshotError>>,
     > {
-        if self.target_addr.is_empty() {
-            return Err(RPCError::Network(NetworkError::new(&std::io::Error::other(
-                "missing target address for install_snapshot",
-            ))));
-        }
-        self.network
-            .send_rpc(
-                &self.target_addr,
-                RpcOp::InstallSnapshot,
-                "/raft/install_snapshot",
-                &rpc,
-            )
-            .await
+        self.send_client_rpc(
+            RpcOp::InstallSnapshot,
+            "/raft/install_snapshot",
+            &rpc,
+            "install_snapshot",
+        )
+        .await
     }
 
     async fn vote(
@@ -208,13 +211,7 @@ impl RaftNetwork<SqlRaftTypeConfig> for SqlRaftNetworkClient {
         rpc: VoteRequest<u64>,
         _option: RPCOption,
     ) -> Result<VoteResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
-        if self.target_addr.is_empty() {
-            return Err(RPCError::Network(NetworkError::new(&std::io::Error::other(
-                "missing target address for vote",
-            ))));
-        }
-        self.network
-            .send_rpc(&self.target_addr, RpcOp::Vote, "/raft/vote", &rpc)
+        self.send_client_rpc(RpcOp::Vote, "/raft/vote", &rpc, "vote")
             .await
     }
 }

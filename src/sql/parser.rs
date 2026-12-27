@@ -165,31 +165,48 @@ pub enum SqlStatement {
     Rollback,
 }
 
+fn err(msg: impl Into<String>) -> DBError {
+    DBError::StorageError(msg.into())
+}
+
+fn reject_if(cond: bool, msg: &str) -> Result<(), DBError> {
+    if cond { Err(err(msg)) } else { Ok(()) }
+}
+
+fn parse_literals(exprs: &[Expr]) -> Result<Vec<LiteralExpr>, DBError> {
+    exprs.iter().map(parse_literal).collect()
+}
+
+fn map_compare_op(op: &BinaryOperator) -> Option<CompareOp> {
+    match op {
+        BinaryOperator::Eq => Some(CompareOp::Eq),
+        BinaryOperator::NotEq => Some(CompareOp::NotEq),
+        BinaryOperator::Lt => Some(CompareOp::Lt),
+        BinaryOperator::LtEq => Some(CompareOp::LtEq),
+        BinaryOperator::Gt => Some(CompareOp::Gt),
+        BinaryOperator::GtEq => Some(CompareOp::GtEq),
+        _ => None,
+    }
+}
+
 pub fn parse_sql_batch(sql: &str) -> Result<Vec<SqlStatement>, DBError> {
     let dialect = PostgreSqlDialect {};
     let statements = Parser::parse_sql(&dialect, sql)
-        .map_err(|err| DBError::StorageError(format!("SQL parse error: {err}")))?;
-    let mut parsed = Vec::with_capacity(statements.len());
-    for statement in statements {
-        parsed.push(convert_statement(statement)?);
-    }
-    Ok(parsed)
+        .map_err(|e| err(format!("SQL parse error: {e}")))?;
+    statements.into_iter().map(convert_statement).collect()
 }
 
 pub fn parse_sql(sql: &str) -> Result<SqlStatement, DBError> {
-    let dialect = PostgreSqlDialect {};
-    let mut statements = Parser::parse_sql(&dialect, sql)
-        .map_err(|err| DBError::StorageError(format!("SQL parse error: {err}")))?;
+    let mut statements = parse_sql_batch(sql)?;
     if statements.len() != 1 {
-        return Err(DBError::StorageError(format!(
+        return Err(err(format!(
             "expected exactly 1 SQL statement, got {}",
             statements.len()
         )));
     }
-    let statement = statements
+    statements
         .pop()
-        .ok_or_else(|| DBError::StorageError("missing SQL statement".to_string()))?;
-    convert_statement(statement)
+        .ok_or_else(|| err("missing SQL statement"))
 }
 
 fn convert_statement(statement: Statement) -> Result<SqlStatement, DBError> {
@@ -205,44 +222,35 @@ fn convert_statement(statement: Statement) -> Result<SqlStatement, DBError> {
             purge,
             temporary,
             table,
-        } => match object_type {
-            ObjectType::Table => {
-                if restrict || purge || temporary || table.is_some() {
-                    return Err(DBError::StorageError(
-                        "unsupported DROP TABLE modifiers".to_string(),
-                    ));
+        } => {
+            let bad_common = restrict || purge || temporary || table.is_some();
+            match object_type {
+                ObjectType::Table => {
+                    reject_if(bad_common, "unsupported DROP TABLE modifiers")?;
+                    reject_if(
+                        names.len() != 1,
+                        "DROP TABLE supports exactly one table name",
+                    )?;
+                    Ok(SqlStatement::DropTable {
+                        name: single_object_name(&names[0])?,
+                        cascade,
+                        if_exists,
+                    })
                 }
-                if names.len() != 1 {
-                    return Err(DBError::StorageError(
-                        "DROP TABLE supports exactly one table name".to_string(),
-                    ));
+                ObjectType::Index => {
+                    reject_if(bad_common || cascade, "unsupported DROP INDEX modifiers")?;
+                    reject_if(
+                        names.len() != 1,
+                        "DROP INDEX supports exactly one index name",
+                    )?;
+                    Ok(SqlStatement::DropIndex {
+                        name: single_object_name(&names[0])?,
+                        if_exists,
+                    })
                 }
-                Ok(SqlStatement::DropTable {
-                    name: single_object_name(&names[0])?,
-                    cascade,
-                    if_exists,
-                })
+                other => Err(err(format!("unsupported DROP object type: {other}"))),
             }
-            ObjectType::Index => {
-                if cascade || restrict || purge || temporary || table.is_some() {
-                    return Err(DBError::StorageError(
-                        "unsupported DROP INDEX modifiers".to_string(),
-                    ));
-                }
-                if names.len() != 1 {
-                    return Err(DBError::StorageError(
-                        "DROP INDEX supports exactly one index name".to_string(),
-                    ));
-                }
-                Ok(SqlStatement::DropIndex {
-                    name: single_object_name(&names[0])?,
-                    if_exists,
-                })
-            }
-            other => Err(DBError::StorageError(format!(
-                "unsupported DROP object type: {other}"
-            ))),
-        },
+        }
         Statement::Insert(insert) => parse_insert(insert),
         Statement::Query(query) => parse_select(*query).map(SqlStatement::Select),
         Statement::Update(update) => parse_update(update),
@@ -257,46 +265,35 @@ fn convert_statement(statement: Statement) -> Result<SqlStatement, DBError> {
             options,
             ..
         } => {
-            if analyze
-                || verbose
-                || query_plan
-                || estimate
-                || format.is_some()
-                || options.is_some()
-            {
-                return Err(DBError::StorageError(
-                    "unsupported EXPLAIN options".to_string(),
-                ));
-            }
+            reject_if(
+                analyze
+                    || verbose
+                    || query_plan
+                    || estimate
+                    || format.is_some()
+                    || options.is_some(),
+                "unsupported EXPLAIN options",
+            )?;
             match *statement {
                 Statement::Query(query) => parse_select(*query).map(SqlStatement::Explain),
-                _ => Err(DBError::StorageError(
-                    "EXPLAIN supports only SELECT statements".to_string(),
-                )),
+                _ => Err(err("EXPLAIN supports only SELECT statements")),
             }
         }
         Statement::StartTransaction { .. } => Ok(SqlStatement::Begin),
         Statement::Commit { chain, .. } => {
-            if chain {
-                return Err(DBError::StorageError(
-                    "COMMIT AND CHAIN is not supported".to_string(),
-                ));
-            }
+            reject_if(chain, "COMMIT AND CHAIN is not supported")?;
             Ok(SqlStatement::Commit)
         }
         Statement::Rollback {
             chain, savepoint, ..
         } => {
-            if chain || savepoint.is_some() {
-                return Err(DBError::StorageError(
-                    "ROLLBACK modifiers and savepoints are not supported".to_string(),
-                ));
-            }
+            reject_if(
+                chain || savepoint.is_some(),
+                "ROLLBACK modifiers and savepoints are not supported",
+            )?;
             Ok(SqlStatement::Rollback)
         }
-        other => Err(DBError::StorageError(format!(
-            "unsupported SQL statement: {other}"
-        ))),
+        other => Err(err(format!("unsupported SQL statement: {other}"))),
     }
 }
 
@@ -309,25 +306,20 @@ fn normalize_ident(ident: &Ident) -> String {
 }
 
 fn single_object_name(name: &ObjectName) -> Result<String, DBError> {
-    if name.0.len() != 1 {
-        return Err(DBError::StorageError(format!(
-            "schema-qualified or multi-part names are not supported: {name}"
-        )));
-    }
+    reject_if(
+        name.0.len() != 1,
+        &format!("schema-qualified or multi-part names are not supported: {name}"),
+    )?;
     match &name.0[0] {
         ObjectNamePart::Identifier(ident) => Ok(normalize_ident(ident)),
-        other => Err(DBError::StorageError(format!(
-            "unsupported object name part: {other}"
-        ))),
+        other => Err(err(format!("unsupported object name part: {other}"))),
     }
 }
 
 fn single_column_name(expr: &Expr) -> Result<String, DBError> {
     match expr {
         Expr::Identifier(ident) => Ok(normalize_ident(ident)),
-        other => Err(DBError::StorageError(format!(
-            "expected simple column identifier, got: {other}"
-        ))),
+        other => Err(err(format!("expected simple column identifier, got: {other}"))),
     }
 }
 
@@ -342,59 +334,46 @@ fn parse_data_type(data_type: &DataType) -> Result<SqlType, DBError> {
         DataType::Text | DataType::Varchar(_) | DataType::CharacterVarying(_) => Ok(SqlType::Text),
         DataType::Blob(_) | DataType::Bytea => Ok(SqlType::Blob),
         DataType::Timestamp(_, _) => Ok(SqlType::Timestamp),
-        other => Err(DBError::StorageError(format!(
-            "unsupported SQL data type: {other}"
-        ))),
+        other => Err(err(format!("unsupported SQL data type: {other}"))),
     }
 }
 
 fn parse_create_index(create: CreateIndex) -> Result<SqlStatement, DBError> {
-    if create.unique
-        || create.concurrently
-        || create.r#async
-        || create.using.is_some()
-        || !create.include.is_empty()
-        || create.nulls_distinct.is_some()
-        || !create.with.is_empty()
-        || create.predicate.is_some()
-        || !create.index_options.is_empty()
-        || !create.alter_options.is_empty()
-    {
-        return Err(DBError::StorageError(
-            "unsupported CREATE INDEX modifiers".to_string(),
-        ));
-    }
-    let name = create
-        .name
-        .as_ref()
-        .ok_or_else(|| DBError::StorageError("CREATE INDEX requires an index name".to_string()))?;
-    let name = single_object_name(name)?;
+    reject_if(
+        create.unique
+            || create.concurrently
+            || create.r#async
+            || create.using.is_some()
+            || !create.include.is_empty()
+            || create.nulls_distinct.is_some()
+            || !create.with.is_empty()
+            || create.predicate.is_some()
+            || !create.index_options.is_empty()
+            || !create.alter_options.is_empty(),
+        "unsupported CREATE INDEX modifiers",
+    )?;
+    let name = single_object_name(
+        create
+            .name
+            .as_ref()
+            .ok_or_else(|| err("CREATE INDEX requires an index name"))?,
+    )?;
     let table = single_object_name(&create.table_name)?;
-    if create.columns.is_empty() {
-        return Err(DBError::StorageError(
-            "CREATE INDEX requires at least one column".to_string(),
-        ));
-    }
+    reject_if(create.columns.is_empty(), "CREATE INDEX requires at least one column")?;
     let mut columns = Vec::with_capacity(create.columns.len());
     for index_col in create.columns {
-        if index_col.operator_class.is_some() || index_col.column.with_fill.is_some() {
-            return Err(DBError::StorageError(
-                "unsupported CREATE INDEX column options".to_string(),
-            ));
-        }
-        if index_col.column.options.nulls_first.is_some() {
-            return Err(DBError::StorageError(
-                "CREATE INDEX NULLS FIRST/LAST is not supported".to_string(),
-            ));
-        }
-        match index_col.column.options.sort {
-            None | Some(OrderBySort::Asc) => {}
-            Some(OrderBySort::Desc) | Some(OrderBySort::Using(_)) => {
-                return Err(DBError::StorageError(
-                    "CREATE INDEX supports only ascending column order".to_string(),
-                ));
-            }
-        }
+        reject_if(
+            index_col.operator_class.is_some() || index_col.column.with_fill.is_some(),
+            "unsupported CREATE INDEX column options",
+        )?;
+        reject_if(
+            index_col.column.options.nulls_first.is_some(),
+            "CREATE INDEX NULLS FIRST/LAST is not supported",
+        )?;
+        reject_if(
+            !matches!(index_col.column.options.sort, None | Some(OrderBySort::Asc)),
+            "CREATE INDEX supports only ascending column order",
+        )?;
         columns.push(single_column_name(&index_col.column.expr)?);
     }
     Ok(SqlStatement::CreateIndex {
@@ -406,36 +385,30 @@ fn parse_create_index(create: CreateIndex) -> Result<SqlStatement, DBError> {
 }
 
 fn parse_create_table(create: CreateTable) -> Result<SqlStatement, DBError> {
-    if create.or_replace
-        || create.temporary
-        || create.unlogged
-        || create.external
-        || create.if_not_exists
-        || create.query.is_some()
-        || create.like.is_some()
-        || create.clone.is_some()
-        || create.inherits.is_some()
-    {
-        return Err(DBError::StorageError(
-            "unsupported CREATE TABLE modifiers".to_string(),
-        ));
-    }
-
+    reject_if(
+        create.or_replace
+            || create.temporary
+            || create.unlogged
+            || create.external
+            || create.if_not_exists
+            || create.query.is_some()
+            || create.like.is_some()
+            || create.clone.is_some()
+            || create.inherits.is_some(),
+        "unsupported CREATE TABLE modifiers",
+    )?;
     let name = single_object_name(&create.name)?;
 
     if let Some(parent_name) = create.partition_of {
-        if !create.columns.is_empty()
-            || !create.constraints.is_empty()
-            || create.partition_by.is_some()
-        {
-            return Err(DBError::StorageError(
-                "CREATE TABLE ... PARTITION OF does not accept column definitions or PARTITION BY"
-                    .to_string(),
-            ));
-        }
-        let for_values = create.for_values.ok_or_else(|| {
-            DBError::StorageError("missing FOR VALUES or DEFAULT clause".to_string())
-        })?;
+        reject_if(
+            !create.columns.is_empty()
+                || !create.constraints.is_empty()
+                || create.partition_by.is_some(),
+            "CREATE TABLE ... PARTITION OF does not accept column definitions or PARTITION BY",
+        )?;
+        let for_values = create
+            .for_values
+            .ok_or_else(|| err("missing FOR VALUES or DEFAULT clause"))?;
         return Ok(SqlStatement::CreatePartition {
             name,
             parent: single_object_name(&parent_name)?,
@@ -443,16 +416,8 @@ fn parse_create_table(create: CreateTable) -> Result<SqlStatement, DBError> {
         });
     }
 
-    if create.for_values.is_some() {
-        return Err(DBError::StorageError(
-            "FOR VALUES requires PARTITION OF".to_string(),
-        ));
-    }
-    if create.columns.is_empty() {
-        return Err(DBError::StorageError(
-            "CREATE TABLE requires at least one column".to_string(),
-        ));
-    }
+    reject_if(create.for_values.is_some(), "FOR VALUES requires PARTITION OF")?;
+    reject_if(create.columns.is_empty(), "CREATE TABLE requires at least one column")?;
 
     let mut columns = Vec::with_capacity(create.columns.len());
     let mut seen_columns = HashSet::new();
@@ -461,11 +426,10 @@ fn parse_create_table(create: CreateTable) -> Result<SqlStatement, DBError> {
 
     for col in create.columns {
         let col_name = normalize_ident(&col.name);
-        if !seen_columns.insert(col_name.clone()) {
-            return Err(DBError::StorageError(format!(
-                "duplicate column name: {col_name}"
-            )));
-        }
+        reject_if(
+            !seen_columns.insert(col_name.clone()),
+            &format!("duplicate column name: {col_name}"),
+        )?;
         let data_type = parse_data_type(&col.data_type)?;
         let mut nullable = true;
         let mut saw_null = false;
@@ -474,48 +438,40 @@ fn parse_create_table(create: CreateTable) -> Result<SqlStatement, DBError> {
         for opt_def in col.options {
             match opt_def.option {
                 ColumnOption::Null => {
-                    if saw_not_null || saw_pk {
-                        return Err(DBError::StorageError(format!(
-                            "conflicting NULL constraint on column {col_name}"
-                        )));
-                    }
+                    reject_if(
+                        saw_not_null || saw_pk,
+                        &format!("conflicting NULL constraint on column {col_name}"),
+                    )?;
                     saw_null = true;
                     nullable = true;
                 }
                 ColumnOption::NotNull => {
-                    if saw_null {
-                        return Err(DBError::StorageError(format!(
-                            "conflicting NOT NULL constraint on column {col_name}"
-                        )));
-                    }
+                    reject_if(
+                        saw_null,
+                        &format!("conflicting NOT NULL constraint on column {col_name}"),
+                    )?;
                     saw_not_null = true;
                     nullable = false;
                 }
                 ColumnOption::PrimaryKey(_) => {
-                    if saw_null {
-                        return Err(DBError::StorageError(format!(
-                            "PRIMARY KEY column {col_name} cannot be NULL"
-                        )));
-                    }
+                    reject_if(
+                        saw_null,
+                        &format!("PRIMARY KEY column {col_name} cannot be NULL"),
+                    )?;
                     saw_pk = true;
                     nullable = false;
                 }
-                other => {
-                    return Err(DBError::StorageError(format!(
-                        "unsupported column option on {col_name}: {other}"
-                    )));
-                }
+                other => return Err(err(format!("unsupported column option on {col_name}: {other}"))),
             }
         }
         if saw_null {
             explicit_null.insert(col_name.clone());
         }
         if saw_pk {
-            if !primary_key.is_empty() {
-                return Err(DBError::StorageError(
-                    "multiple PRIMARY KEY definitions are not supported".to_string(),
-                ));
-            }
+            reject_if(
+                !primary_key.is_empty(),
+                "multiple PRIMARY KEY definitions are not supported",
+            )?;
             primary_key.push(col_name.clone());
         }
         columns.push(ColumnDef {
@@ -528,46 +484,36 @@ fn parse_create_table(create: CreateTable) -> Result<SqlStatement, DBError> {
     for constraint in create.constraints {
         match constraint {
             TableConstraint::PrimaryKey(pk) => {
-                if !primary_key.is_empty() {
-                    return Err(DBError::StorageError(
-                        "multiple PRIMARY KEY definitions are not supported".to_string(),
-                    ));
-                }
-                if pk.columns.is_empty() || !pk.include.is_empty() {
-                    return Err(DBError::StorageError(
-                        "unsupported PRIMARY KEY constraint".to_string(),
-                    ));
-                }
+                reject_if(
+                    !primary_key.is_empty(),
+                    "multiple PRIMARY KEY definitions are not supported",
+                )?;
+                reject_if(
+                    pk.columns.is_empty() || !pk.include.is_empty(),
+                    "unsupported PRIMARY KEY constraint",
+                )?;
                 let mut seen_pk = HashSet::new();
                 for pk_col in pk.columns {
                     let col_name = single_column_name(&pk_col.column.expr)?;
-                    if !seen_pk.insert(col_name.clone()) {
-                        return Err(DBError::StorageError(format!(
-                            "duplicate PRIMARY KEY column: {col_name}"
-                        )));
-                    }
-                    if explicit_null.contains(&col_name) {
-                        return Err(DBError::StorageError(format!(
-                            "PRIMARY KEY column {col_name} cannot be NULL"
-                        )));
-                    }
+                    reject_if(
+                        !seen_pk.insert(col_name.clone()),
+                        &format!("duplicate PRIMARY KEY column: {col_name}"),
+                    )?;
+                    reject_if(
+                        explicit_null.contains(&col_name),
+                        &format!("PRIMARY KEY column {col_name} cannot be NULL"),
+                    )?;
                     let col = columns
                         .iter_mut()
                         .find(|c| c.name == col_name)
                         .ok_or_else(|| {
-                            DBError::StorageError(format!(
-                                "PRIMARY KEY references unknown column: {col_name}"
-                            ))
+                            err(format!("PRIMARY KEY references unknown column: {col_name}"))
                         })?;
                     col.nullable = false;
                     primary_key.push(col_name);
                 }
             }
-            other => {
-                return Err(DBError::StorageError(format!(
-                    "unsupported table constraint: {other}"
-                )));
-            }
+            other => return Err(err(format!("unsupported table constraint: {other}"))),
         }
     }
 
@@ -577,11 +523,10 @@ fn parse_create_table(create: CreateTable) -> Result<SqlStatement, DBError> {
             let col_name = match &strategy {
                 PartitionStrategy::Range { column } | PartitionStrategy::List { column } => column,
             };
-            if !seen_columns.contains(col_name) {
-                return Err(DBError::StorageError(format!(
-                    "PARTITION BY references unknown column: {col_name}"
-                )));
-            }
+            reject_if(
+                !seen_columns.contains(col_name),
+                &format!("PARTITION BY references unknown column: {col_name}"),
+            )?;
             Some(strategy)
         }
         None => None,
@@ -597,73 +542,50 @@ fn parse_create_table(create: CreateTable) -> Result<SqlStatement, DBError> {
 
 fn parse_partition_by(expr: Expr) -> Result<PartitionStrategy, DBError> {
     let Expr::Function(func) = expr else {
-        return Err(DBError::StorageError(
-            "PARTITION BY must be RANGE (column) or LIST (column)".to_string(),
-        ));
+        return Err(err("PARTITION BY must be RANGE (column) or LIST (column)"));
     };
     let kind = single_object_name(&func.name)?.to_ascii_uppercase();
     let FunctionArguments::List(arg_list) = func.args else {
-        return Err(DBError::StorageError(
-            "PARTITION BY requires a single column argument".to_string(),
-        ));
+        return Err(err("PARTITION BY requires a single column argument"));
     };
-    if arg_list.duplicate_treatment.is_some()
-        || !arg_list.clauses.is_empty()
-        || arg_list.args.len() != 1
-    {
-        return Err(DBError::StorageError(
-            "PARTITION BY supports exactly one column".to_string(),
-        ));
-    }
+    reject_if(
+        arg_list.duplicate_treatment.is_some()
+            || !arg_list.clauses.is_empty()
+            || arg_list.args.len() != 1,
+        "PARTITION BY supports exactly one column",
+    )?;
     let col_expr = match &arg_list.args[0] {
         FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => e,
-        _ => {
-            return Err(DBError::StorageError(
-                "PARTITION BY argument must be a column identifier".to_string(),
-            ));
-        }
+        _ => return Err(err("PARTITION BY argument must be a column identifier")),
     };
     let column = single_column_name(col_expr)?;
     match kind.as_str() {
         "RANGE" => Ok(PartitionStrategy::Range { column }),
         "LIST" => Ok(PartitionStrategy::List { column }),
-        _ => Err(DBError::StorageError(format!(
-            "unsupported partition strategy: {kind}"
-        ))),
+        _ => Err(err(format!("unsupported partition strategy: {kind}"))),
     }
 }
 
 fn parse_for_values(for_values: ForValues) -> Result<RawPartitionBound, DBError> {
     match for_values {
         ForValues::From { from, to } => {
-            if from.len() != 1 || to.len() != 1 {
-                return Err(DBError::StorageError(
-                    "RANGE partition bounds support exactly one column".to_string(),
-                ));
-            }
-            let from_bound = parse_range_bound_value(&from[0])?;
-            let to_bound = parse_range_bound_value(&to[0])?;
+            reject_if(
+                from.len() != 1 || to.len() != 1,
+                "RANGE partition bounds support exactly one column",
+            )?;
             Ok(RawPartitionBound::Range {
-                from: from_bound,
-                to: to_bound,
+                from: parse_range_bound_value(&from[0])?,
+                to: parse_range_bound_value(&to[0])?,
             })
         }
         ForValues::In(exprs) => {
-            if exprs.is_empty() {
-                return Err(DBError::StorageError(
-                    "LIST partition bound cannot be empty".to_string(),
-                ));
-            }
-            let mut values = Vec::with_capacity(exprs.len());
-            for expr in &exprs {
-                values.push(parse_literal(expr)?);
-            }
-            Ok(RawPartitionBound::List { values })
+            reject_if(exprs.is_empty(), "LIST partition bound cannot be empty")?;
+            Ok(RawPartitionBound::List {
+                values: parse_literals(&exprs)?,
+            })
         }
         ForValues::Default => Ok(RawPartitionBound::Default),
-        ForValues::With { .. } => Err(DBError::StorageError(
-            "HASH partitioning is not supported".to_string(),
-        )),
+        ForValues::With { .. } => Err(err("HASH partitioning is not supported")),
     }
 }
 
@@ -676,9 +598,7 @@ fn parse_range_bound_value(bound: &PartitionBoundValue) -> Result<RawRangeBoundV
 }
 
 fn ensure_plain_table_factor(table_with_joins: &TableWithJoins) -> Result<String, DBError> {
-    if !table_with_joins.joins.is_empty() {
-        return Err(DBError::StorageError("JOINs are not supported".to_string()));
-    }
+    reject_if(!table_with_joins.joins.is_empty(), "JOINs are not supported")?;
     match &table_with_joins.relation {
         TableFactor::Table {
             name,
@@ -690,79 +610,60 @@ fn ensure_plain_table_factor(table_with_joins: &TableWithJoins) -> Result<String
             partitions,
             ..
         } if with_hints.is_empty() && partitions.is_empty() => single_object_name(name),
-        other => Err(DBError::StorageError(format!(
-            "unsupported table reference: {other}"
-        ))),
+        other => Err(err(format!("unsupported table reference: {other}"))),
     }
 }
 
 fn parse_insert(insert: Insert) -> Result<SqlStatement, DBError> {
-    if insert.overwrite
-        || insert.ignore
-        || insert.replace_into
-        || insert.table_alias.is_some()
-        || insert.partitioned.is_some()
-        || !insert.assignments.is_empty()
-        || insert.on.is_some()
-        || insert.returning.is_some()
-        || insert.output.is_some()
-        || insert.settings.is_some()
-        || insert.or.is_some()
-    {
-        return Err(DBError::StorageError(
-            "unsupported INSERT modifiers".to_string(),
-        ));
-    }
+    reject_if(
+        insert.overwrite
+            || insert.ignore
+            || insert.replace_into
+            || insert.table_alias.is_some()
+            || insert.partitioned.is_some()
+            || !insert.assignments.is_empty()
+            || insert.on.is_some()
+            || insert.returning.is_some()
+            || insert.output.is_some()
+            || insert.settings.is_some()
+            || insert.or.is_some(),
+        "unsupported INSERT modifiers",
+    )?;
     let table = match insert.table {
         TableObject::TableName(name) => single_object_name(&name)?,
-        other => {
-            return Err(DBError::StorageError(format!(
-                "unsupported INSERT target: {other}"
-            )));
-        }
+        other => return Err(err(format!("unsupported INSERT target: {other}"))),
     };
     let columns = if insert.columns.is_empty() {
         None
     } else {
-        let mut names = Vec::with_capacity(insert.columns.len());
-        for col in &insert.columns {
-            names.push(single_object_name(col)?);
-        }
-        Some(names)
+        Some(
+            insert
+                .columns
+                .iter()
+                .map(single_object_name)
+                .collect::<Result<Vec<_>, _>>()?,
+        )
     };
-    let source = insert
-        .source
-        .ok_or_else(|| DBError::StorageError("INSERT requires VALUES".to_string()))?;
-    if source.with.is_some()
-        || source.order_by.is_some()
-        || source.limit_clause.is_some()
-        || source.fetch.is_some()
-        || !source.locks.is_empty()
-    {
-        return Err(DBError::StorageError(
-            "INSERT supports only plain VALUES clauses".to_string(),
-        ));
-    }
+    let source = insert.source.ok_or_else(|| err("INSERT requires VALUES"))?;
+    reject_if(
+        source.with.is_some()
+            || source.order_by.is_some()
+            || source.limit_clause.is_some()
+            || source.fetch.is_some()
+            || !source.locks.is_empty(),
+        "INSERT supports only plain VALUES clauses",
+    )?;
     let SetExpr::Values(values) = *source.body else {
-        return Err(DBError::StorageError(
-            "INSERT supports only VALUES clauses".to_string(),
-        ));
+        return Err(err("INSERT supports only VALUES clauses"));
     };
-    if values.rows.is_empty() {
-        return Err(DBError::StorageError(
-            "INSERT VALUES cannot be empty".to_string(),
-        ));
-    }
+    reject_if(values.rows.is_empty(), "INSERT VALUES cannot be empty")?;
     let mut rows = Vec::with_capacity(values.rows.len());
     for row in values.rows {
-        let mut parsed_row = Vec::with_capacity(row.content.len());
-        for expr in &row.content {
-            parsed_row.push(parse_literal(expr)?);
-        }
+        let parsed_row = parse_literals(&row.content)?;
         if let Some(cols) = &columns
             && parsed_row.len() != cols.len()
         {
-            return Err(DBError::StorageError(format!(
+            return Err(err(format!(
                 "INSERT row has {} values, expected {}",
                 parsed_row.len(),
                 cols.len()
@@ -778,121 +679,80 @@ fn parse_insert(insert: Insert) -> Result<SqlStatement, DBError> {
 }
 
 fn parse_select(query: Query) -> Result<SelectStmt, DBError> {
-    if query.with.is_some()
-        || query.fetch.is_some()
-        || !query.locks.is_empty()
-        || query.for_clause.is_some()
-        || query.settings.is_some()
-        || query.format_clause.is_some()
-        || !query.pipe_operators.is_empty()
-    {
-        return Err(DBError::StorageError(
-            "unsupported SELECT query modifiers".to_string(),
-        ));
-    }
+    reject_if(
+        query.with.is_some()
+            || query.fetch.is_some()
+            || !query.locks.is_empty()
+            || query.for_clause.is_some()
+            || query.settings.is_some()
+            || query.format_clause.is_some()
+            || !query.pipe_operators.is_empty(),
+        "unsupported SELECT query modifiers",
+    )?;
     let SetExpr::Select(select) = *query.body else {
-        return Err(DBError::StorageError(
-            "only simple SELECT queries are supported".to_string(),
-        ));
+        return Err(err("only simple SELECT queries are supported"));
     };
     let empty_group_by = match &select.group_by {
         GroupByExpr::Expressions(exprs, modifiers) => exprs.is_empty() && modifiers.is_empty(),
         GroupByExpr::All(_) => false,
     };
-    if select.distinct.is_some()
-        || select.top.is_some()
-        || select.into.is_some()
-        || select.prewhere.is_some()
-        || !select.lateral_views.is_empty()
-        || !select.connect_by.is_empty()
-        || !empty_group_by
-        || !select.cluster_by.is_empty()
-        || !select.distribute_by.is_empty()
-        || !select.sort_by.is_empty()
-        || select.having.is_some()
-        || !select.named_window.is_empty()
-        || select.qualify.is_some()
-    {
-        return Err(DBError::StorageError(
-            "unsupported SELECT clause".to_string(),
-        ));
-    }
-    if select.from.len() != 1 {
-        return Err(DBError::StorageError(
-            "SELECT requires exactly one table in FROM".to_string(),
-        ));
-    }
+    reject_if(
+        select.distinct.is_some()
+            || select.top.is_some()
+            || select.into.is_some()
+            || select.prewhere.is_some()
+            || !select.lateral_views.is_empty()
+            || !select.connect_by.is_empty()
+            || !empty_group_by
+            || !select.cluster_by.is_empty()
+            || !select.distribute_by.is_empty()
+            || !select.sort_by.is_empty()
+            || select.having.is_some()
+            || !select.named_window.is_empty()
+            || select.qualify.is_some(),
+        "unsupported SELECT clause",
+    )?;
+    reject_if(select.from.len() != 1, "SELECT requires exactly one table in FROM")?;
     let table = ensure_plain_table_factor(&select.from[0])?;
-    if select.projection.is_empty() {
-        return Err(DBError::StorageError(
-            "SELECT projection cannot be empty".to_string(),
-        ));
-    }
+    reject_if(select.projection.is_empty(), "SELECT projection cannot be empty")?;
     let mut projection = Vec::with_capacity(select.projection.len());
     for item in select.projection {
         match item {
             SelectItem::Wildcard(opts) => {
-                if opts.opt_ilike.is_some()
-                    || opts.opt_exclude.is_some()
-                    || opts.opt_except.is_some()
-                {
-                    return Err(DBError::StorageError(
-                        "unsupported wildcard options".to_string(),
-                    ));
-                }
+                reject_if(
+                    opts.opt_ilike.is_some()
+                        || opts.opt_exclude.is_some()
+                        || opts.opt_except.is_some(),
+                    "unsupported wildcard options",
+                )?;
                 projection.push(ProjectionItem::All);
             }
-            SelectItem::UnnamedExpr(expr) => {
-                projection.push(ProjectionItem::Column {
-                    name: single_column_name(&expr)?,
-                    alias: None,
-                });
-            }
-            SelectItem::ExprWithAlias { expr, alias } => {
-                projection.push(ProjectionItem::Column {
-                    name: single_column_name(&expr)?,
-                    alias: Some(normalize_ident(&alias)),
-                });
-            }
-            other => {
-                return Err(DBError::StorageError(format!(
-                    "unsupported SELECT projection item: {other}"
-                )));
-            }
+            SelectItem::UnnamedExpr(expr) => projection.push(ProjectionItem::Column {
+                name: single_column_name(&expr)?,
+                alias: None,
+            }),
+            SelectItem::ExprWithAlias { expr, alias } => projection.push(ProjectionItem::Column {
+                name: single_column_name(&expr)?,
+                alias: Some(normalize_ident(&alias)),
+            }),
+            other => return Err(err(format!("unsupported SELECT projection item: {other}"))),
         }
     }
-    let filter = match &select.selection {
-        Some(expr) => Some(parse_predicate(expr)?),
-        None => None,
-    };
+    let filter = select.selection.as_ref().map(parse_predicate).transpose()?;
     let order_by = match query.order_by {
         None => Vec::new(),
         Some(order) => {
-            if order.interpolate.is_some() {
-                return Err(DBError::StorageError(
-                    "unsupported ORDER BY INTERPOLATE".to_string(),
-                ));
-            }
+            reject_if(order.interpolate.is_some(), "unsupported ORDER BY INTERPOLATE")?;
             let OrderByKind::Expressions(items) = order.kind else {
-                return Err(DBError::StorageError(
-                    "ORDER BY ALL is not supported".to_string(),
-                ));
+                return Err(err("ORDER BY ALL is not supported"));
             };
             let mut parsed = Vec::with_capacity(items.len());
             for item in items {
-                if item.with_fill.is_some() {
-                    return Err(DBError::StorageError(
-                        "ORDER BY WITH FILL is not supported".to_string(),
-                    ));
-                }
+                reject_if(item.with_fill.is_some(), "ORDER BY WITH FILL is not supported")?;
                 let asc = match item.options.sort {
                     None | Some(OrderBySort::Asc) => true,
                     Some(OrderBySort::Desc) => false,
-                    Some(OrderBySort::Using(_)) => {
-                        return Err(DBError::StorageError(
-                            "ORDER BY USING is not supported".to_string(),
-                        ));
-                    }
+                    Some(OrderBySort::Using(_)) => return Err(err("ORDER BY USING is not supported")),
                 };
                 parsed.push(OrderByItem {
                     column: single_column_name(&item.expr)?,
@@ -910,19 +770,13 @@ fn parse_select(query: Query) -> Result<SelectStmt, DBError> {
             offset,
             limit_by,
         }) => {
-            if !limit_by.is_empty() {
-                return Err(DBError::StorageError(
-                    "LIMIT BY is not supported".to_string(),
-                ));
-            }
-            let limit = match limit {
-                Some(ref expr) => Some(parse_usize_literal(expr, "LIMIT")?),
-                None => None,
-            };
-            let offset = match offset {
-                Some(ref off) => parse_usize_literal(&off.value, "OFFSET")?,
-                None => 0,
-            };
+            reject_if(!limit_by.is_empty(), "LIMIT BY is not supported")?;
+            let limit = limit.as_ref().map(|e| parse_usize_literal(e, "LIMIT")).transpose()?;
+            let offset = offset
+                .as_ref()
+                .map(|off| parse_usize_literal(&off.value, "OFFSET"))
+                .transpose()?
+                .unwrap_or(0);
             (limit, offset)
         }
         Some(LimitClause::OffsetCommaLimit { offset, limit }) => (
@@ -941,41 +795,31 @@ fn parse_select(query: Query) -> Result<SelectStmt, DBError> {
 }
 
 fn parse_update(update: Update) -> Result<SqlStatement, DBError> {
-    if update.on_cluster.is_some()
-        || update.from.is_some()
-        || update.returning.is_some()
-        || update.output.is_some()
-        || update.or.is_some()
-        || !update.order_by.is_empty()
-        || update.limit.is_some()
-        || update.settings.is_some()
-    {
-        return Err(DBError::StorageError(
-            "unsupported UPDATE modifiers".to_string(),
-        ));
-    }
+    reject_if(
+        update.on_cluster.is_some()
+            || update.from.is_some()
+            || update.returning.is_some()
+            || update.output.is_some()
+            || update.or.is_some()
+            || !update.order_by.is_empty()
+            || update.limit.is_some()
+            || update.settings.is_some(),
+        "unsupported UPDATE modifiers",
+    )?;
     let table = ensure_plain_table_factor(&update.table)?;
-    if update.assignments.is_empty() {
-        return Err(DBError::StorageError(
-            "UPDATE requires at least one SET assignment".to_string(),
-        ));
-    }
+    reject_if(
+        update.assignments.is_empty(),
+        "UPDATE requires at least one SET assignment",
+    )?;
     let mut assignments = Vec::with_capacity(update.assignments.len());
     for assignment in update.assignments {
         let column = match assignment.target {
             AssignmentTarget::ColumnName(obj) => single_object_name(&obj)?,
-            other => {
-                return Err(DBError::StorageError(format!(
-                    "unsupported UPDATE assignment target: {other}"
-                )));
-            }
+            other => return Err(err(format!("unsupported UPDATE assignment target: {other}"))),
         };
         assignments.push((column, parse_literal(&assignment.value)?));
     }
-    let filter = match &update.selection {
-        Some(expr) => Some(parse_predicate(expr)?),
-        None => None,
-    };
+    let filter = update.selection.as_ref().map(parse_predicate).transpose()?;
     Ok(SqlStatement::Update {
         table,
         assignments,
@@ -984,47 +828,32 @@ fn parse_update(update: Update) -> Result<SqlStatement, DBError> {
 }
 
 fn parse_delete(delete: Delete) -> Result<SqlStatement, DBError> {
-    if !delete.tables.is_empty()
-        || delete.on_cluster.is_some()
-        || delete.using.is_some()
-        || delete.returning.is_some()
-        || delete.output.is_some()
-        || !delete.order_by.is_empty()
-        || delete.limit.is_some()
-        || delete.settings.is_some()
-    {
-        return Err(DBError::StorageError(
-            "unsupported DELETE modifiers".to_string(),
-        ));
-    }
-    let tables = match &delete.from {
-        FromTable::WithFromKeyword(tables) => tables,
-        FromTable::WithoutKeyword(_) => {
-            return Err(DBError::StorageError(
-                "DELETE requires FROM keyword".to_string(),
-            ));
-        }
+    reject_if(
+        !delete.tables.is_empty()
+            || delete.on_cluster.is_some()
+            || delete.using.is_some()
+            || delete.returning.is_some()
+            || delete.output.is_some()
+            || !delete.order_by.is_empty()
+            || delete.limit.is_some()
+            || delete.settings.is_some(),
+        "unsupported DELETE modifiers",
+    )?;
+    let FromTable::WithFromKeyword(tables) = &delete.from else {
+        return Err(err("DELETE requires FROM keyword"));
     };
-    if tables.len() != 1 {
-        return Err(DBError::StorageError(
-            "DELETE supports exactly one table".to_string(),
-        ));
-    }
+    reject_if(tables.len() != 1, "DELETE supports exactly one table")?;
     let table = ensure_plain_table_factor(&tables[0])?;
-    let filter = match &delete.selection {
-        Some(expr) => Some(parse_predicate(expr)?),
-        None => None,
-    };
+    let filter = delete.selection.as_ref().map(parse_predicate).transpose()?;
     Ok(SqlStatement::Delete { table, filter })
 }
 
 fn parse_usize_literal(expr: &Expr, clause: &str) -> Result<usize, DBError> {
     match parse_literal(expr)? {
-        LiteralExpr::Int(v) => usize::try_from(v)
-            .map_err(|_| DBError::StorageError(format!("{clause} must be a non-negative integer"))),
-        _ => Err(DBError::StorageError(format!(
-            "{clause} must be an integer literal"
-        ))),
+        LiteralExpr::Int(v) => {
+            usize::try_from(v).map_err(|_| err(format!("{clause} must be a non-negative integer")))
+        }
+        _ => Err(err(format!("{clause} must be an integer literal"))),
     }
 }
 
@@ -1050,25 +879,7 @@ fn parse_predicate(expr: &Expr) -> Result<Predicate, DBError> {
                 Box::new(parse_predicate(left)?),
                 Box::new(parse_predicate(right)?),
             )),
-            BinaryOperator::Eq
-            | BinaryOperator::NotEq
-            | BinaryOperator::Lt
-            | BinaryOperator::LtEq
-            | BinaryOperator::Gt
-            | BinaryOperator::GtEq => {
-                let cmp_op = match op {
-                    BinaryOperator::Eq => CompareOp::Eq,
-                    BinaryOperator::NotEq => CompareOp::NotEq,
-                    BinaryOperator::Lt => CompareOp::Lt,
-                    BinaryOperator::LtEq => CompareOp::LtEq,
-                    BinaryOperator::Gt => CompareOp::Gt,
-                    BinaryOperator::GtEq => CompareOp::GtEq,
-                    _ => {
-                        return Err(DBError::StorageError(
-                            "unsupported comparison operator".to_string(),
-                        ));
-                    }
-                };
+            op if let Some(cmp_op) = map_compare_op(op) => {
                 if let Expr::Identifier(ident) = left.as_ref() {
                     Ok(Predicate::Compare {
                         column: normalize_ident(ident),
@@ -1082,12 +893,10 @@ fn parse_predicate(expr: &Expr) -> Result<Predicate, DBError> {
                         value: parse_literal(left)?,
                     })
                 } else {
-                    Err(DBError::StorageError(
-                        "comparison must compare a column to a literal".to_string(),
-                    ))
+                    Err(err("comparison must compare a column to a literal"))
                 }
             }
-            other => Err(DBError::StorageError(format!(
+            other => Err(err(format!(
                 "unsupported binary operator in predicate: {other}"
             ))),
         },
@@ -1108,32 +917,18 @@ fn parse_predicate(expr: &Expr) -> Result<Predicate, DBError> {
             negated,
             global: false,
         } => {
-            if items.is_empty() {
-                return Err(DBError::StorageError(
-                    "IN list cannot be empty".to_string(),
-                ));
-            }
-            let mut values = Vec::with_capacity(items.len());
-            for item in items {
-                values.push(parse_literal(item)?);
-            }
+            reject_if(items.is_empty(), "IN list cannot be empty")?;
             Ok(Predicate::InList {
                 column: single_column_name(expr)?,
-                values,
+                values: parse_literals(items)?,
                 negated: *negated,
             })
         }
-        Expr::IsNull(inner) => Ok(Predicate::IsNull {
+        Expr::IsNull(inner) | Expr::IsNotNull(inner) => Ok(Predicate::IsNull {
             column: single_column_name(inner)?,
-            negated: false,
+            negated: matches!(expr, Expr::IsNotNull(_)),
         }),
-        Expr::IsNotNull(inner) => Ok(Predicate::IsNull {
-            column: single_column_name(inner)?,
-            negated: true,
-        }),
-        other => Err(DBError::StorageError(format!(
-            "unsupported predicate expression: {other}"
-        ))),
+        other => Err(err(format!("unsupported predicate expression: {other}"))),
     }
 }
 
@@ -1142,33 +937,29 @@ fn parse_literal(expr: &Expr) -> Result<LiteralExpr, DBError> {
         Expr::Nested(inner) => parse_literal(inner),
         Expr::Value(value) => parse_value_literal(&value.value),
         Expr::UnaryOp {
-            op: UnaryOperator::Minus,
+            op: op @ (UnaryOperator::Minus | UnaryOperator::Plus),
             expr,
-        } => match expr.as_ref() {
-            Expr::Value(v) => match &v.value {
-                Value::Number(raw, _) => parse_number_literal(&format!("-{raw}")),
-                other => Err(DBError::StorageError(format!(
-                    "unary minus requires numeric literal, got: {other}"
+        } => {
+            let label = if matches!(op, UnaryOperator::Minus) {
+                "minus"
+            } else {
+                "plus"
+            };
+            match expr.as_ref() {
+                Expr::Value(v) => match &v.value {
+                    Value::Number(raw, _) if matches!(op, UnaryOperator::Minus) => {
+                        parse_number_literal(&format!("-{raw}"))
+                    }
+                    Value::Number(raw, _) => parse_number_literal(raw),
+                    other => Err(err(format!(
+                        "unary {label} requires numeric literal, got: {other}"
+                    ))),
+                },
+                other => Err(err(format!(
+                    "unary {label} requires numeric literal, got: {other}"
                 ))),
-            },
-            other => Err(DBError::StorageError(format!(
-                "unary minus requires numeric literal, got: {other}"
-            ))),
-        },
-        Expr::UnaryOp {
-            op: UnaryOperator::Plus,
-            expr,
-        } => match expr.as_ref() {
-            Expr::Value(v) => match &v.value {
-                Value::Number(raw, _) => parse_number_literal(raw),
-                other => Err(DBError::StorageError(format!(
-                    "unary plus requires numeric literal, got: {other}"
-                ))),
-            },
-            other => Err(DBError::StorageError(format!(
-                "unary plus requires numeric literal, got: {other}"
-            ))),
-        },
+            }
+        }
         Expr::TypedString(ts) => match &ts.data_type {
             DataType::Timestamp(_, _) => match &ts.value.value {
                 Value::SingleQuotedString(s) => Ok(LiteralExpr::String(s.clone())),
@@ -1251,6 +1042,14 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
+    fn col(name: &str, data_type: SqlType, nullable: bool) -> ColumnDef {
+        ColumnDef {
+            name: name.to_string(),
+            data_type,
+            nullable,
+        }
+    }
+
     #[test]
     fn parses_create_table_types_constraints_and_partitions() {
         let stmt = parse_sql(
@@ -1262,41 +1061,13 @@ mod tests {
             SqlStatement::CreateTable {
                 name: "events".to_string(),
                 columns: vec![
-                    ColumnDef {
-                        name: "id".to_string(),
-                        data_type: SqlType::Int,
-                        nullable: false,
-                    },
-                    ColumnDef {
-                        name: "UserId".to_string(),
-                        data_type: SqlType::BigInt,
-                        nullable: false,
-                    },
-                    ColumnDef {
-                        name: "score".to_string(),
-                        data_type: SqlType::Double,
-                        nullable: true,
-                    },
-                    ColumnDef {
-                        name: "flag".to_string(),
-                        data_type: SqlType::Boolean,
-                        nullable: true,
-                    },
-                    ColumnDef {
-                        name: "name".to_string(),
-                        data_type: SqlType::Text,
-                        nullable: true,
-                    },
-                    ColumnDef {
-                        name: "body".to_string(),
-                        data_type: SqlType::Blob,
-                        nullable: true,
-                    },
-                    ColumnDef {
-                        name: "createdat".to_string(),
-                        data_type: SqlType::Timestamp,
-                        nullable: false,
-                    },
+                    col("id", SqlType::Int, false),
+                    col("UserId", SqlType::BigInt, false),
+                    col("score", SqlType::Double, true),
+                    col("flag", SqlType::Boolean, true),
+                    col("name", SqlType::Text, true),
+                    col("body", SqlType::Blob, true),
+                    col("createdat", SqlType::Timestamp, false),
                 ],
                 primary_key: vec!["id".to_string()],
                 partition_strategy: Some(PartitionStrategy::Range {
@@ -1440,16 +1211,20 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_sql_syntax() {
-        assert!(parse_sql("SELECT * FROM a JOIN b ON a.id = b.id").is_err());
-        assert!(parse_sql("SELECT COUNT(*) FROM a").is_err());
-        assert!(parse_sql("SELECT * FROM a WHERE id IN (SELECT id FROM b)").is_err());
-        assert!(parse_sql("SELECT * FROM a WHERE a = b").is_err());
-        assert!(parse_sql("SELECT 1; SELECT 2").is_err());
-        assert!(parse_sql("SELECT * FROM public.events").is_err());
-        assert!(parse_sql("CREATE TABLE p PARTITION OF t FOR VALUES WITH (MODULUS 4, REMAINDER 0)").is_err());
-        assert!(parse_sql("CREATE TABLE t (id INT, id INT)").is_err());
-        assert!(parse_sql("CREATE TABLE t (id INT NULL PRIMARY KEY)").is_err());
-        assert!(parse_sql("INSERT INTO t VALUES (X'abc')").is_err());
-        assert!(parse_sql("SELECT * FROM t LIMIT -1").is_err());
+        for sql in [
+            "SELECT * FROM a JOIN b ON a.id = b.id",
+            "SELECT COUNT(*) FROM a",
+            "SELECT * FROM a WHERE id IN (SELECT id FROM b)",
+            "SELECT * FROM a WHERE a = b",
+            "SELECT 1; SELECT 2",
+            "SELECT * FROM public.events",
+            "CREATE TABLE p PARTITION OF t FOR VALUES WITH (MODULUS 4, REMAINDER 0)",
+            "CREATE TABLE t (id INT, id INT)",
+            "CREATE TABLE t (id INT NULL PRIMARY KEY)",
+            "INSERT INTO t VALUES (X'abc')",
+            "SELECT * FROM t LIMIT -1",
+        ] {
+            assert!(parse_sql(sql).is_err(), "expected error for: {sql}");
+        }
     }
 }

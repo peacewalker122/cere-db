@@ -202,34 +202,23 @@ impl SqlConfig {
 
     pub fn paged_btree() -> Self {
         Self {
-            enabled: true,
             backend: SqlStorageBackend::PagedBTree,
-            lsm: CfLsmConfig::default(),
-            group_commit: GroupCommitConfig::default(),
-            secondary_indexes: SecondaryIndexConfig::default(),
-            binary_batch: BinaryBatchConfig::default(),
+            ..Self::enabled()
         }
     }
 
     pub fn column_family_lsm() -> Self {
         Self {
-            enabled: true,
             backend: SqlStorageBackend::ColumnFamilyLsm,
-            lsm: CfLsmConfig::default(),
-            group_commit: GroupCommitConfig::default(),
-            secondary_indexes: SecondaryIndexConfig::default(),
-            binary_batch: BinaryBatchConfig::default(),
+            ..Self::enabled()
         }
     }
 
     pub fn column_family_lsm_with(lsm: CfLsmConfig) -> Self {
         Self {
-            enabled: true,
             backend: SqlStorageBackend::ColumnFamilyLsm,
             lsm,
-            group_commit: GroupCommitConfig::default(),
-            secondary_indexes: SecondaryIndexConfig::default(),
-            binary_batch: BinaryBatchConfig::default(),
+            ..Self::enabled()
         }
     }
 
@@ -319,13 +308,13 @@ impl SqlWriteQueue {
         let Some(front) = state.requests.front() else {
             return true;
         };
-        if is_ddl(&front.statement) {
+        if is_ddl_statement(&front.statement) {
             return true;
         }
         let mut count = 0usize;
         let mut total_bytes = 0usize;
         for item in &state.requests {
-            if is_ddl(&item.statement) {
+            if is_ddl_statement(&item.statement) {
                 return true;
             }
             if count > 0
@@ -432,7 +421,7 @@ impl SqlWriteQueue {
             state.running = false;
             return Ok(None);
         };
-        if is_ddl(&front.statement) {
+        if is_ddl_statement(&front.statement) {
             let Some(ddl) = state.requests.pop_front() else {
                 state.running = false;
                 return Ok(None);
@@ -445,7 +434,7 @@ impl SqlWriteQueue {
             let Some(next) = state.requests.front() else {
                 break;
             };
-            if is_ddl(&next.statement) {
+            if is_ddl_statement(&next.statement) {
                 break;
             }
             if !batch.is_empty()
@@ -669,9 +658,10 @@ impl SqlDatabase {
                     })?;
                 }
                 let mut store = self.write_store()?;
-                let mut results = execute_write_batch(
+                let mut results = execute_independent_batch_with_options(
                     &mut store,
                     vec![write_stmt],
+                    None,
                     None,
                     self.secondary_indexes_enabled,
                 );
@@ -684,41 +674,42 @@ impl SqlDatabase {
         }
     }
 
+    async fn run_blocking<T: Send + 'static>(
+        &self,
+        label: &str,
+        work: impl FnOnce(Arc<RwLock<SqlStore>>) -> Result<T, DBError> + Send + 'static,
+    ) -> Result<T, DBError> {
+        let store_arc = Arc::clone(&self.store);
+        let (tx, rx) = oneshot::channel();
+        self.spawner.spawn_blocking(Box::new(move || {
+            let _ = tx.send(work(store_arc));
+        }));
+        rx.await.map_err(|_| {
+            DBError::StorageError(format!("SQL {label} task stopped before completion"))
+        })?
+    }
+
     pub async fn execute_async(&self, sql: &str) -> Result<QueryResult, DBError> {
         let statement = parse_sql(sql)?;
         match statement {
             SqlStatement::Select(stmt) => {
-                let store_arc = Arc::clone(&self.store);
-                let (tx, rx) = oneshot::channel();
-                self.spawner.spawn_blocking(Box::new(move || {
-                    let result = match store_arc.read() {
-                        Ok(store) => execute_select(&store, None, stmt),
-                        Err(_) => Err(DBError::MutexPoisoned(
-                            "SQL store read lock poisoned".to_string(),
-                        )),
-                    };
-                    let _ = tx.send(result);
-                }));
-                rx.await.map_err(|_| {
-                    DBError::StorageError("SQL read task stopped before completion".to_string())
-                })?
+                self.run_blocking("read", move |store_arc| {
+                    let store = store_arc.read().map_err(|_| {
+                        DBError::MutexPoisoned("SQL store read lock poisoned".to_string())
+                    })?;
+                    execute_select(&store, None, stmt)
+                })
+                .await
             }
             SqlStatement::Explain(stmt) => {
-                let store_arc = Arc::clone(&self.store);
-                let (tx, rx) = oneshot::channel();
-                self.spawner.spawn_blocking(Box::new(move || {
-                    let result = match store_arc.read() {
-                        Ok(store) => validate_and_plan_select(&store, None, &stmt)
-                            .map(|validated| QueryResult::Explain(validated.plan)),
-                        Err(_) => Err(DBError::MutexPoisoned(
-                            "SQL store read lock poisoned".to_string(),
-                        )),
-                    };
-                    let _ = tx.send(result);
-                }));
-                rx.await.map_err(|_| {
-                    DBError::StorageError("SQL explain task stopped before completion".to_string())
-                })?
+                self.run_blocking("explain", move |store_arc| {
+                    let store = store_arc.read().map_err(|_| {
+                        DBError::MutexPoisoned("SQL store read lock poisoned".to_string())
+                    })?;
+                    validate_and_plan_select(&store, None, &stmt)
+                        .map(|validated| QueryResult::Explain(validated.plan))
+                })
+                .await
             }
             SqlStatement::Begin | SqlStatement::Commit | SqlStatement::Rollback => {
                 Err(DBError::StorageError(
@@ -751,33 +742,25 @@ impl SqlDatabase {
                         )
                     })?;
                 }
-                let store_arc = Arc::clone(&self.store);
                 let secondary_indexes_enabled = self.secondary_indexes_enabled;
-                let (tx, rx) = oneshot::channel();
-                self.spawner.spawn_blocking(Box::new(move || {
-                    let result = match store_arc.write() {
-                        Ok(mut store) => {
-                            let mut results = execute_write_batch(
-                                &mut store,
-                                vec![write_stmt],
-                                None,
-                                secondary_indexes_enabled,
-                            );
-                            results.pop().unwrap_or_else(|| {
-                                Err(DBError::StorageError(
-                                    "SQL write execution returned no result".to_string(),
-                                ))
-                            })
-                        }
-                        Err(_) => Err(DBError::MutexPoisoned(
-                            "SQL store write lock poisoned".to_string(),
-                        )),
-                    };
-                    let _ = tx.send(result);
-                }));
-                rx.await.map_err(|_| {
-                    DBError::StorageError("SQL write task stopped before completion".to_string())
-                })?
+                self.run_blocking("write", move |store_arc| {
+                    let mut store = store_arc.write().map_err(|_| {
+                        DBError::MutexPoisoned("SQL store write lock poisoned".to_string())
+                    })?;
+                    let mut results = execute_independent_batch_with_options(
+                        &mut store,
+                        vec![write_stmt],
+                        None,
+                        None,
+                        secondary_indexes_enabled,
+                    );
+                    results.pop().unwrap_or_else(|| {
+                        Err(DBError::StorageError(
+                            "SQL write execution returned no result".to_string(),
+                        ))
+                    })
+                })
+                .await
             }
         }
     }
@@ -1153,10 +1136,6 @@ fn stage_drop_index(
 }
 
 pub(crate) fn is_ddl_statement(statement: &SqlStatement) -> bool {
-    is_ddl(statement)
-}
-
-fn is_ddl(statement: &SqlStatement) -> bool {
     matches!(
         statement,
         SqlStatement::CreateTable { .. }
@@ -1216,6 +1195,53 @@ fn clone_db_error(error: &DBError) -> DBError {
     }
 }
 
+fn fail_all_results(count: usize, err: &DBError) -> Vec<Result<QueryResult, DBError>> {
+    (0..count).map(|_| Err(clone_db_error(err))).collect()
+}
+
+fn drain_or_fail_batch(
+    queue: &SqlWriteQueue,
+    guard: &mut RunnerGuard,
+) -> Option<(Vec<SqlStatement>, Vec<WriteCompletion>)> {
+    let batch = match queue.drain_batch() {
+        Ok(Some(batch)) => batch,
+        Ok(None) => {
+            guard.mark_finished();
+            return None;
+        }
+        Err(err) => {
+            let stranded: Vec<QueuedWrite> = match queue.state.lock() {
+                Ok(mut state) => {
+                    state.running = false;
+                    state.requests.drain(..).collect()
+                }
+                Err(_) => Vec::new(),
+            };
+            for item in stranded {
+                item.completion.resolve(Err(clone_db_error(&err)));
+            }
+            guard.mark_finished();
+            return None;
+        }
+    };
+    let mut statements = Vec::with_capacity(batch.len());
+    let mut completions = Vec::with_capacity(batch.len());
+    for item in batch {
+        statements.push(item.statement);
+        completions.push(item.completion);
+    }
+    Some((statements, completions))
+}
+
+fn resolve_batch(
+    completions: Vec<WriteCompletion>,
+    results: Vec<Result<QueryResult, DBError>>,
+) {
+    for (completion, result) in completions.into_iter().zip(results) {
+        completion.resolve(result);
+    }
+}
+
 fn run_sync_commit_loop(
     store_arc: Arc<RwLock<SqlStore>>,
     queue: Arc<SqlWriteQueue>,
@@ -1224,51 +1250,23 @@ fn run_sync_commit_loop(
     let mut guard = RunnerGuard::new(Arc::clone(&queue));
     loop {
         queue.wait_for_coalesce_sync();
-        let batch = match queue.drain_batch() {
-            Ok(Some(batch)) => batch,
-            Ok(None) => {
-                guard.mark_finished();
-                return;
-            }
-            Err(err) => {
-                let stranded: Vec<QueuedWrite> = match queue.state.lock() {
-                    Ok(mut state) => {
-                        state.running = false;
-                        state.requests.drain(..).collect()
-                    }
-                    Err(_) => Vec::new(),
-                };
-                for item in stranded {
-                    item.completion.resolve(Err(clone_db_error(&err)));
-                }
-                guard.mark_finished();
-                return;
-            }
+        let Some((statements, completions)) = drain_or_fail_batch(&queue, &mut guard) else {
+            return;
         };
-        let mut statements = Vec::with_capacity(batch.len());
-        let mut completions = Vec::with_capacity(batch.len());
-        for item in batch {
-            statements.push(item.statement);
-            completions.push(item.completion);
-        }
         let results = match store_arc.write() {
-            Ok(mut store) => execute_write_batch(
+            Ok(mut store) => execute_independent_batch_with_options(
                 &mut store,
                 statements,
+                None,
                 Some(&metrics),
                 queue.secondary_indexes_enabled,
             ),
-            Err(_) => {
-                let err = DBError::MutexPoisoned("SQL store write lock poisoned".to_string());
-                completions
-                    .iter()
-                    .map(|_| Err(clone_db_error(&err)))
-                    .collect()
-            }
+            Err(_) => fail_all_results(
+                completions.len(),
+                &DBError::MutexPoisoned("SQL store write lock poisoned".to_string()),
+            ),
         };
-        for (completion, result) in completions.into_iter().zip(results) {
-            completion.resolve(result);
-        }
+        resolve_batch(completions, results);
     }
 }
 
@@ -1281,33 +1279,9 @@ async fn run_async_commit_loop(
     let mut guard = RunnerGuard::new(Arc::clone(&queue));
     loop {
         queue.wait_for_coalesce_async().await;
-        let batch = match queue.drain_batch() {
-            Ok(Some(batch)) => batch,
-            Ok(None) => {
-                guard.mark_finished();
-                return;
-            }
-            Err(err) => {
-                let stranded: Vec<QueuedWrite> = match queue.state.lock() {
-                    Ok(mut state) => {
-                        state.running = false;
-                        state.requests.drain(..).collect()
-                    }
-                    Err(_) => Vec::new(),
-                };
-                for item in stranded {
-                    item.completion.resolve(Err(clone_db_error(&err)));
-                }
-                guard.mark_finished();
-                return;
-            }
+        let Some((statements, completions)) = drain_or_fail_batch(&queue, &mut guard) else {
+            return;
         };
-        let mut statements = Vec::with_capacity(batch.len());
-        let mut completions = Vec::with_capacity(batch.len());
-        for item in batch {
-            statements.push(item.statement);
-            completions.push(item.completion);
-        }
         let count = completions.len();
         let store_ref = Arc::clone(&store_arc);
         let metrics_ref = Arc::clone(&metrics);
@@ -1315,29 +1289,27 @@ async fn run_async_commit_loop(
         let (tx, rx) = oneshot::channel();
         spawner.spawn_blocking(Box::new(move || {
             let results = match store_ref.write() {
-                Ok(mut store) => execute_write_batch(
+                Ok(mut store) => execute_independent_batch_with_options(
                     &mut store,
                     statements,
+                    None,
                     Some(&metrics_ref),
                     secondary_indexes_enabled,
                 ),
-                Err(_) => {
-                    let err = DBError::MutexPoisoned("SQL store write lock poisoned".to_string());
-                    (0..count).map(|_| Err(clone_db_error(&err))).collect()
-                }
+                Err(_) => fail_all_results(
+                    count,
+                    &DBError::MutexPoisoned("SQL store write lock poisoned".to_string()),
+                ),
             };
             let _ = tx.send(results);
         }));
-        let results = match rx.await {
-            Ok(results) => results,
-            Err(_) => {
-                let err = DBError::StorageError("SQL commit task stopped unexpectedly".to_string());
-                (0..count).map(|_| Err(clone_db_error(&err))).collect()
-            }
-        };
-        for (completion, result) in completions.into_iter().zip(results) {
-            completion.resolve(result);
-        }
+        let results = rx.await.unwrap_or_else(|_| {
+            fail_all_results(
+                count,
+                &DBError::StorageError("SQL commit task stopped unexpectedly".to_string()),
+            )
+        });
+        resolve_batch(completions, results);
     }
 }
 
@@ -1357,12 +1329,73 @@ pub(crate) fn execute_read_statement(
     }
 }
 
-pub(crate) fn execute_atomic_statements(
+fn stage_ddl(
+    store: &SqlStore,
+    txn: &mut SqlTxn,
+    stmt: SqlStatement,
+    secondary_indexes_enabled: bool,
+) -> Result<QueryResult, DBError> {
+    match stmt {
+        SqlStatement::CreateTable {
+            name,
+            columns,
+            primary_key,
+            partition_strategy,
+        } => stage_create_table(store, txn, name, columns, primary_key, partition_strategy),
+        SqlStatement::CreatePartition {
+            name,
+            parent,
+            bound,
+        } => stage_create_partition(store, txn, name, parent, bound),
+        SqlStatement::DropTable {
+            name,
+            cascade,
+            if_exists,
+        } => stage_drop_table(store, txn, name, cascade, if_exists),
+        SqlStatement::CreateIndex {
+            name,
+            table,
+            columns,
+            if_not_exists,
+        } => stage_create_index(
+            store,
+            txn,
+            name,
+            table,
+            columns,
+            if_not_exists,
+            secondary_indexes_enabled,
+        ),
+        SqlStatement::DropIndex { name, if_exists } => {
+            stage_drop_index(store, txn, name, if_exists, secondary_indexes_enabled)
+        }
+        _ => Err(DBError::StorageError(
+            "unexpected non-DDL statement".to_string(),
+        )),
+    }
+}
+
+fn commit_txn_with_meta(
     store: &mut SqlStore,
-    statements: Vec<SqlStatement>,
+    mut txn: SqlTxn,
     extra_catalog_meta: Option<(&[u8], &[u8])>,
-) -> Result<Vec<QueryResult>, DBError> {
-    execute_atomic_statements_with_options(store, statements, extra_catalog_meta, false)
+) -> Result<bool, DBError> {
+    if let Some((key, value)) = extra_catalog_meta {
+        store.put(&mut txn, CATALOG_ID, key, value)?;
+    }
+    if txn.is_empty() {
+        return Ok(false);
+    }
+    store.commit(txn)?;
+    Ok(true)
+}
+
+fn fail_ok_slots(results: &mut [Result<QueryResult, DBError>], err: &DBError) {
+    for slot in results {
+        if slot.is_ok() {
+            *slot = Err(clone_db_error(err));
+        }
+    }
 }
 
 pub(crate) fn execute_atomic_statements_with_options(
@@ -1376,38 +1409,12 @@ pub(crate) fn execute_atomic_statements_with_options(
 
     for stmt in statements {
         let result = match stmt {
-            SqlStatement::CreateTable {
-                name,
-                columns,
-                primary_key,
-                partition_strategy,
-            } => stage_create_table(store, &mut txn, name, columns, primary_key, partition_strategy),
-            SqlStatement::CreatePartition {
-                name,
-                parent,
-                bound,
-            } => stage_create_partition(store, &mut txn, name, parent, bound),
-            SqlStatement::DropTable {
-                name,
-                cascade,
-                if_exists,
-            } => stage_drop_table(store, &mut txn, name, cascade, if_exists),
-            SqlStatement::CreateIndex {
-                name,
-                table,
-                columns,
-                if_not_exists,
-            } => stage_create_index(
-                store,
-                &mut txn,
-                name,
-                table,
-                columns,
-                if_not_exists,
-                secondary_indexes_enabled,
-            ),
-            SqlStatement::DropIndex { name, if_exists } => {
-                stage_drop_index(store, &mut txn, name, if_exists, secondary_indexes_enabled)
+            ddl @ (SqlStatement::CreateTable { .. }
+            | SqlStatement::CreatePartition { .. }
+            | SqlStatement::DropTable { .. }
+            | SqlStatement::CreateIndex { .. }
+            | SqlStatement::DropIndex { .. }) => {
+                stage_ddl(store, &mut txn, ddl, secondary_indexes_enabled)
             }
             SqlStatement::Insert {
                 table,
@@ -1442,43 +1449,11 @@ pub(crate) fn execute_atomic_statements_with_options(
                 ))
             }
         };
-        match result {
-            Ok(query_result) => results.push(query_result),
-            Err(err) => return Err(err),
-        }
+        results.push(result?);
     }
 
-    if let Some((key, value)) = extra_catalog_meta {
-        store.put(&mut txn, CATALOG_ID, key, value)?;
-    }
-    if !txn.is_empty() {
-        store.commit(txn)?;
-    }
+    commit_txn_with_meta(store, txn, extra_catalog_meta)?;
     Ok(results)
-}
-
-fn execute_write_batch(
-    store: &mut SqlStore,
-    statements: Vec<SqlStatement>,
-    metrics: Option<&SqlCommitMetrics>,
-    secondary_indexes_enabled: bool,
-) -> Vec<Result<QueryResult, DBError>> {
-    execute_independent_batch_with_options(
-        store,
-        statements,
-        None,
-        metrics,
-        secondary_indexes_enabled,
-    )
-}
-
-pub(crate) fn execute_independent_batch(
-    store: &mut SqlStore,
-    statements: Vec<SqlStatement>,
-    extra_catalog_meta: Option<(&[u8], &[u8])>,
-    metrics: Option<&SqlCommitMetrics>,
-) -> Vec<Result<QueryResult, DBError>> {
-    execute_independent_batch_with_options(store, statements, extra_catalog_meta, metrics, false)
 }
 
 pub(crate) fn execute_independent_batch_with_options(
@@ -1488,65 +1463,15 @@ pub(crate) fn execute_independent_batch_with_options(
     metrics: Option<&SqlCommitMetrics>,
     secondary_indexes_enabled: bool,
 ) -> Vec<Result<QueryResult, DBError>> {
-    if statements.len() == 1 && is_ddl(&statements[0]) {
+    if statements.len() == 1 && is_ddl_statement(&statements[0]) {
         let Some(stmt) = statements.pop() else {
             return Vec::new();
         };
         let mut txn = store.begin_txn();
-        let staged = match stmt {
-            SqlStatement::CreateTable {
-                name,
-                columns,
-                primary_key,
-                partition_strategy,
-            } => stage_create_table(store, &mut txn, name, columns, primary_key, partition_strategy),
-            SqlStatement::CreatePartition {
-                name,
-                parent,
-                bound,
-            } => stage_create_partition(store, &mut txn, name, parent, bound),
-            SqlStatement::DropTable {
-                name,
-                cascade,
-                if_exists,
-            } => stage_drop_table(store, &mut txn, name, cascade, if_exists),
-            SqlStatement::CreateIndex {
-                name,
-                table,
-                columns,
-                if_not_exists,
-            } => stage_create_index(
-                store,
-                &mut txn,
-                name,
-                table,
-                columns,
-                if_not_exists,
-                secondary_indexes_enabled,
-            ),
-            SqlStatement::DropIndex { name, if_exists } => {
-                stage_drop_index(store, &mut txn, name, if_exists, secondary_indexes_enabled)
-            }
-            _ => Err(DBError::StorageError(
-                "unexpected non-DDL statement".to_string(),
-            )),
-        };
-        let result = match staged {
-            Ok(qr) => {
-                if let Some((key, value)) = extra_catalog_meta
-                    && let Err(err) = store.put(&mut txn, CATALOG_ID, key, value)
-                {
-                    return vec![Err(err)];
-                }
-                if !txn.is_empty()
-                    && let Err(err) = store.commit(txn)
-                {
-                    return vec![Err(err)];
-                }
-                Ok(qr)
-            }
-            Err(err) => Err(err),
-        };
+        let result = stage_ddl(store, &mut txn, stmt, secondary_indexes_enabled).and_then(|qr| {
+            commit_txn_with_meta(store, txn, extra_catalog_meta)?;
+            Ok(qr)
+        });
         if result.is_ok()
             && let Some(m) = metrics
         {
@@ -1593,45 +1518,108 @@ pub(crate) fn execute_independent_batch_with_options(
     }
 
     if let Some(err) = fatal_error {
-        for slot in &mut results {
-            if slot.is_ok() {
-                *slot = Err(clone_db_error(&err));
-            }
-        }
-        return results;
-    }
-
-    if let Some((key, value)) = extra_catalog_meta
-        && let Err(err) = store.put(&mut batch_txn, CATALOG_ID, key, value)
-    {
-        for slot in &mut results {
-            if slot.is_ok() {
-                *slot = Err(clone_db_error(&err));
-            }
-        }
+        fail_ok_slots(&mut results, &err);
         return results;
     }
 
     let ok_count = results.iter().filter(|r| r.is_ok()).count();
-    if !batch_txn.is_empty() {
-        if let Err(err) = store.commit(batch_txn) {
-            for slot in &mut results {
-                if slot.is_ok() {
-                    *slot = Err(clone_db_error(&err));
-                }
+    match commit_txn_with_meta(store, batch_txn, extra_catalog_meta) {
+        Ok(committed) => {
+            if (committed || ok_count > 0)
+                && let Some(m) = metrics
+            {
+                m.record_batch(if committed { ok_count.max(1) } else { ok_count });
             }
-            return results;
         }
-        if let Some(m) = metrics {
-            m.record_batch(ok_count.max(1));
-        }
-    } else if ok_count > 0
-        && let Some(m) = metrics
-    {
-        m.record_batch(ok_count);
+        Err(err) => fail_ok_slots(&mut results, &err),
     }
 
     results
+}
+
+struct StagedRowWrite {
+    file_id: FileId,
+    pk_bytes: Vec<u8>,
+    row_bytes: Vec<u8>,
+    index_keys: Vec<(FileId, Vec<u8>)>,
+}
+
+fn prepare_row_insert(
+    store: &SqlStore,
+    txn: &SqlTxn,
+    schema: &TableSchema,
+    values: &[SqlValue],
+    seen_pks: &mut HashSet<(FileId, Vec<u8>)>,
+) -> Result<StagedRowWrite, DBError> {
+    let file_id = resolve_row_file_id(schema, values)?;
+    let pk_bytes = encode_primary_key(schema, values)?;
+    if !seen_pks.insert((file_id, pk_bytes.clone()))
+        || store.get(Some(txn), file_id, &pk_bytes)?.is_some()
+    {
+        return Err(DBError::StorageError(format!(
+            "duplicate primary key in table {}",
+            schema.name
+        )));
+    }
+    let row_bytes = RowCodec::encode_row(schema.schema_version, values)?;
+    let index_keys = build_index_entries(schema, file_id, values, &pk_bytes)?;
+    Ok(StagedRowWrite {
+        file_id,
+        pk_bytes,
+        row_bytes,
+        index_keys,
+    })
+}
+
+fn apply_row_put(store: &SqlStore, txn: &mut SqlTxn, write: &StagedRowWrite) -> Result<(), DBError> {
+    store.put(txn, write.file_id, &write.pk_bytes, &write.row_bytes)?;
+    for (index_file_id, index_key) in &write.index_keys {
+        store.put(txn, *index_file_id, index_key, &write.pk_bytes)?;
+    }
+    Ok(())
+}
+
+fn apply_row_delete(
+    store: &SqlStore,
+    txn: &mut SqlTxn,
+    file_id: FileId,
+    pk_bytes: &[u8],
+    index_keys: &[(FileId, Vec<u8>)],
+) -> Result<(), DBError> {
+    store.delete(txn, file_id, pk_bytes)?;
+    for (index_file_id, index_key) in index_keys {
+        store.delete(txn, *index_file_id, index_key)?;
+    }
+    Ok(())
+}
+
+fn plan_insert(
+    store: &SqlStore,
+    txn: &SqlTxn,
+    table: &str,
+    columns: Option<&[String]>,
+    rows: &[Vec<LiteralExpr>],
+) -> Result<Vec<StagedRowWrite>, DBError> {
+    let schema = require_writable_table(store, Some(txn), table)?;
+    let col_positions = resolve_insert_columns(&schema, columns)?;
+    let mut staged_writes = Vec::with_capacity(rows.len());
+    let mut seen_pks = HashSet::with_capacity(rows.len());
+    for raw_row in rows {
+        if raw_row.len() != col_positions.len() {
+            return Err(DBError::StorageError(format!(
+                "INSERT row has {} values, expected {}",
+                raw_row.len(),
+                col_positions.len()
+            )));
+        }
+        let mut values = vec![SqlValue::Null; schema.columns.len()];
+        for (literal, &col_idx) in raw_row.iter().zip(&col_positions) {
+            values[col_idx] = coerce_literal(literal, schema.columns[col_idx].data_type)?;
+        }
+        enforce_not_null(&schema, &values)?;
+        staged_writes.push(prepare_row_insert(store, txn, &schema, &values, &mut seen_pks)?);
+    }
+    Ok(staged_writes)
 }
 
 fn stage_insert(
@@ -1641,140 +1629,45 @@ fn stage_insert(
     columns: Option<Vec<String>>,
     rows: Vec<Vec<LiteralExpr>>,
 ) -> StageOutcome<usize> {
-    let schema = match require_writable_table(store, Some(txn), &table) {
-        Ok(schema) => schema,
+    let staged_writes = match plan_insert(store, txn, &table, columns.as_deref(), &rows) {
+        Ok(writes) => writes,
         Err(err) => return StageOutcome::Rejected(err),
     };
-    let col_positions = match resolve_insert_columns(&schema, columns.as_deref()) {
-        Ok(positions) => positions,
-        Err(err) => return StageOutcome::Rejected(err),
-    };
-
-    let mut staged_writes = Vec::with_capacity(rows.len());
-    let mut seen_pks = HashSet::with_capacity(rows.len());
-
-    for raw_row in &rows {
-        if raw_row.len() != col_positions.len() {
-            return StageOutcome::Rejected(DBError::StorageError(format!(
-                "INSERT row has {} values, expected {}",
-                raw_row.len(),
-                col_positions.len()
-            )));
-        }
-        let mut values = vec![SqlValue::Null; schema.columns.len()];
-        for (literal, &col_idx) in raw_row.iter().zip(&col_positions) {
-            match coerce_literal(literal, schema.columns[col_idx].data_type) {
-                Ok(val) => values[col_idx] = val,
-                Err(err) => return StageOutcome::Rejected(err),
-            }
-        }
-        if let Err(err) = enforce_not_null(&schema, &values) {
-            return StageOutcome::Rejected(err);
-        }
-        let file_id = match resolve_row_file_id(&schema, &values) {
-            Ok(file_id) => file_id,
-            Err(err) => return StageOutcome::Rejected(err),
-        };
-        let pk_bytes = match encode_primary_key(&schema, &values) {
-            Ok(pk) => pk,
-            Err(err) => return StageOutcome::Rejected(err),
-        };
-        if !seen_pks.insert((file_id, pk_bytes.clone())) {
-            return StageOutcome::Rejected(DBError::StorageError(format!(
-                "duplicate primary key in table {}",
-                schema.name
-            )));
-        }
-        match store.get(Some(txn), file_id, &pk_bytes) {
-            Ok(Some(_)) => {
-                return StageOutcome::Rejected(DBError::StorageError(format!(
-                    "duplicate primary key in table {}",
-                    schema.name
-                )));
-            }
-            Ok(None) => {}
-            Err(err) => return StageOutcome::Rejected(err),
-        }
-        let row_bytes = match RowCodec::encode_row(schema.schema_version, &values) {
-            Ok(bytes) => bytes,
-            Err(err) => return StageOutcome::Rejected(err),
-        };
-        let index_writes = match build_index_entries(&schema, file_id, &values, &pk_bytes) {
-            Ok(entries) => entries,
-            Err(err) => return StageOutcome::Rejected(err),
-        };
-        staged_writes.push((file_id, pk_bytes, row_bytes, index_writes));
-    }
-
     let row_count = staged_writes.len();
-    for (file_id, pk_bytes, row_bytes, index_writes) in staged_writes {
-        if let Err(err) = store.put(txn, file_id, &pk_bytes, &row_bytes) {
+    for write in &staged_writes {
+        if let Err(err) = apply_row_put(store, txn, write) {
             return StageOutcome::Fatal(err);
-        }
-        for (index_file_id, index_key) in index_writes {
-            if let Err(err) = store.put(txn, index_file_id, &index_key, &pk_bytes) {
-                return StageOutcome::Fatal(err);
-            }
         }
     }
     StageOutcome::Staged(row_count)
 }
 
-fn stage_update(
+fn plan_update(
     store: &SqlStore,
-    txn: &mut SqlTxn,
-    table: String,
-    assignments: Vec<(String, LiteralExpr)>,
-    filter: Option<Predicate>,
-) -> StageOutcome<usize> {
-    let schema = match require_writable_table(store, Some(txn), &table) {
-        Ok(schema) => schema,
-        Err(err) => return StageOutcome::Rejected(err),
-    };
-    let coerced_assignments = match validate_assignments(&schema, &assignments) {
-        Ok(assignments) => assignments,
-        Err(err) => return StageOutcome::Rejected(err),
-    };
-    let plan = match plan_select(&schema, None, filter.as_ref()) {
-        Ok(plan) => plan,
-        Err(err) => return StageOutcome::Rejected(err),
-    };
+    txn: &SqlTxn,
+    table: &str,
+    assignments: &[(String, LiteralExpr)],
+    filter: Option<&Predicate>,
+) -> Result<Vec<PlannedUpdate>, DBError> {
+    let schema = require_writable_table(store, Some(txn), table)?;
+    let coerced_assignments = validate_assignments(&schema, assignments)?;
+    let plan = plan_select(&schema, None, filter)?;
 
     let mut planned = Vec::new();
     for part_plan in &plan.scanned_partitions {
-        let rows = match scan_partition(store, Some(txn), &schema, part_plan, filter.as_ref()) {
-            Ok(rows) => rows,
-            Err(err) => return StageOutcome::Rejected(err),
-        };
+        let rows = scan_partition(store, Some(txn), &schema, part_plan, filter)?;
         for (old_pk, old_values) in rows {
             let old_index_keys =
-                match build_index_entries(&schema, part_plan.file_id, &old_values, &old_pk) {
-                    Ok(entries) => entries,
-                    Err(err) => return StageOutcome::Rejected(err),
-                };
+                build_index_entries(&schema, part_plan.file_id, &old_values, &old_pk)?;
             let mut values = old_values;
             for (col_idx, new_value) in &coerced_assignments {
                 values[*col_idx] = new_value.clone();
             }
-            if let Err(err) = enforce_not_null(&schema, &values) {
-                return StageOutcome::Rejected(err);
-            }
-            let new_file_id = match resolve_row_file_id(&schema, &values) {
-                Ok(file_id) => file_id,
-                Err(err) => return StageOutcome::Rejected(err),
-            };
-            let new_pk = match encode_primary_key(&schema, &values) {
-                Ok(pk) => pk,
-                Err(err) => return StageOutcome::Rejected(err),
-            };
-            let new_row_bytes = match RowCodec::encode_row(schema.schema_version, &values) {
-                Ok(bytes) => bytes,
-                Err(err) => return StageOutcome::Rejected(err),
-            };
-            let new_index_keys = match build_index_entries(&schema, new_file_id, &values, &new_pk) {
-                Ok(entries) => entries,
-                Err(err) => return StageOutcome::Rejected(err),
-            };
+            enforce_not_null(&schema, &values)?;
+            let new_file_id = resolve_row_file_id(&schema, &values)?;
+            let new_pk = encode_primary_key(&schema, &values)?;
+            let new_row_bytes = RowCodec::encode_row(schema.schema_version, &values)?;
+            let new_index_keys = build_index_entries(&schema, new_file_id, &values, &new_pk)?;
             planned.push(PlannedUpdate {
                 old_file_id: part_plan.file_id,
                 old_pk,
@@ -1788,7 +1681,7 @@ fn stage_update(
     }
 
     if planned.is_empty() {
-        return StageOutcome::Staged(0);
+        return Ok(planned);
     }
 
     let old_keys: HashSet<(FileId, Vec<u8>)> = planned
@@ -1798,49 +1691,73 @@ fn stage_update(
     let mut new_keys: HashSet<(FileId, Vec<u8>)> = HashSet::with_capacity(planned.len());
     for update in &planned {
         let key = (update.new_file_id, update.new_pk.clone());
-        if !new_keys.insert(key.clone()) {
-            return StageOutcome::Rejected(DBError::StorageError(format!(
+        if !new_keys.insert(key.clone())
+            || (!old_keys.contains(&key)
+                && store.get(Some(txn), update.new_file_id, &update.new_pk)?.is_some())
+        {
+            return Err(DBError::StorageError(format!(
                 "duplicate primary key in table {}",
                 schema.name
             )));
         }
-        if !old_keys.contains(&key) {
-            match store.get(Some(txn), update.new_file_id, &update.new_pk) {
-                Ok(Some(_)) => {
-                    return StageOutcome::Rejected(DBError::StorageError(format!(
-                        "duplicate primary key in table {}",
-                        schema.name
-                    )));
-                }
-                Ok(None) => {}
-                Err(err) => return StageOutcome::Rejected(err),
-            }
-        }
     }
+    Ok(planned)
+}
 
+fn stage_update(
+    store: &SqlStore,
+    txn: &mut SqlTxn,
+    table: String,
+    assignments: Vec<(String, LiteralExpr)>,
+    filter: Option<Predicate>,
+) -> StageOutcome<usize> {
+    let planned = match plan_update(store, txn, &table, &assignments, filter.as_ref()) {
+        Ok(planned) => planned,
+        Err(err) => return StageOutcome::Rejected(err),
+    };
     let affected = planned.len();
     for update in &planned {
-        if let Err(err) = store.delete(txn, update.old_file_id, &update.old_pk) {
+        if let Err(err) = apply_row_delete(
+            store,
+            txn,
+            update.old_file_id,
+            &update.old_pk,
+            &update.old_index_keys,
+        ) {
             return StageOutcome::Fatal(err);
-        }
-        for (index_file_id, index_key) in &update.old_index_keys {
-            if let Err(err) = store.delete(txn, *index_file_id, index_key) {
-                return StageOutcome::Fatal(err);
-            }
         }
     }
-    for update in &planned {
-        if let Err(err) = store.put(txn, update.new_file_id, &update.new_pk, &update.new_row_bytes)
-        {
+    for update in planned {
+        let write = StagedRowWrite {
+            file_id: update.new_file_id,
+            pk_bytes: update.new_pk,
+            row_bytes: update.new_row_bytes,
+            index_keys: update.new_index_keys,
+        };
+        if let Err(err) = apply_row_put(store, txn, &write) {
             return StageOutcome::Fatal(err);
-        }
-        for (index_file_id, index_key) in &update.new_index_keys {
-            if let Err(err) = store.put(txn, *index_file_id, index_key, &update.new_pk) {
-                return StageOutcome::Fatal(err);
-            }
         }
     }
     StageOutcome::Staged(affected)
+}
+
+fn plan_delete(
+    store: &SqlStore,
+    txn: &SqlTxn,
+    table: &str,
+    filter: Option<&Predicate>,
+) -> Result<Vec<(FileId, Vec<u8>, Vec<(FileId, Vec<u8>)>)>, DBError> {
+    let schema = require_writable_table(store, Some(txn), table)?;
+    let plan = plan_select(&schema, None, filter)?;
+    let mut targets = Vec::new();
+    for part_plan in &plan.scanned_partitions {
+        for (pk_bytes, row_values) in scan_partition(store, Some(txn), &schema, part_plan, filter)? {
+            let old_index_keys =
+                build_index_entries(&schema, part_plan.file_id, &row_values, &pk_bytes)?;
+            targets.push((part_plan.file_id, pk_bytes, old_index_keys));
+        }
+    }
+    Ok(targets)
 }
 
 fn stage_delete(
@@ -1849,41 +1766,30 @@ fn stage_delete(
     table: String,
     filter: Option<Predicate>,
 ) -> StageOutcome<usize> {
-    let schema = match require_writable_table(store, Some(txn), &table) {
-        Ok(schema) => schema,
+    let targets = match plan_delete(store, txn, &table, filter.as_ref()) {
+        Ok(targets) => targets,
         Err(err) => return StageOutcome::Rejected(err),
     };
-    let plan = match plan_select(&schema, None, filter.as_ref()) {
-        Ok(plan) => plan,
-        Err(err) => return StageOutcome::Rejected(err),
-    };
-    let mut targets = Vec::new();
-    for part_plan in &plan.scanned_partitions {
-        let rows = match scan_partition(store, Some(txn), &schema, part_plan, filter.as_ref()) {
-            Ok(rows) => rows,
-            Err(err) => return StageOutcome::Rejected(err),
-        };
-        for (pk_bytes, row_values) in rows {
-            let old_index_keys =
-                match build_index_entries(&schema, part_plan.file_id, &row_values, &pk_bytes) {
-                    Ok(entries) => entries,
-                    Err(err) => return StageOutcome::Rejected(err),
-                };
-            targets.push((part_plan.file_id, pk_bytes, old_index_keys));
-        }
-    }
     let affected = targets.len();
-    for (file_id, pk_bytes, old_index_keys) in targets {
-        if let Err(err) = store.delete(txn, file_id, &pk_bytes) {
+    for (file_id, pk_bytes, old_index_keys) in &targets {
+        if let Err(err) = apply_row_delete(store, txn, *file_id, pk_bytes, old_index_keys) {
             return StageOutcome::Fatal(err);
-        }
-        for (index_file_id, index_key) in old_index_keys {
-            if let Err(err) = store.delete(txn, index_file_id, &index_key) {
-                return StageOutcome::Fatal(err);
-            }
         }
     }
     StageOutcome::Staged(affected)
+}
+
+fn decode_and_filter_row(
+    schema: &TableSchema,
+    value_bytes: &[u8],
+    filter: Option<&Predicate>,
+) -> Result<Option<Vec<SqlValue>>, DBError> {
+    let row = RowCodec::decode_row(schema, value_bytes)?;
+    let keep = match filter {
+        Some(pred) => eval_predicate(schema, &row, pred)?,
+        None => true,
+    };
+    Ok(keep.then_some(row))
 }
 
 fn execute_select(
@@ -1925,12 +1831,9 @@ fn execute_select(
                 let Some(value_bytes) = store.get(txn, data_file_id, &pk_bytes)? else {
                     continue;
                 };
-                let row = RowCodec::decode_row(&validated.schema, &value_bytes)?;
-                let keep = match stmt.filter.as_ref() {
-                    Some(pred) => eval_predicate(&validated.schema, &row, pred)?,
-                    None => true,
-                };
-                if keep {
+                if let Some(row) =
+                    decode_and_filter_row(&validated.schema, &value_bytes, stmt.filter.as_ref())?
+                {
                     matched.push((pk_bytes, row));
                     if matched.len() >= target {
                         break;
@@ -1974,28 +1877,18 @@ fn execute_select(
         .iter()
         .map(|(_, label)| label.clone())
         .collect();
-    let iter = matched.into_iter().skip(stmt.offset);
-    let rows = match stmt.limit {
-        Some(limit) => iter
-            .take(limit)
-            .map(|(_, row)| {
-                validated
-                    .projection
-                    .iter()
-                    .map(|(col_idx, _)| row[*col_idx].clone())
-                    .collect()
-            })
-            .collect(),
-        None => iter
-            .map(|(_, row)| {
-                validated
-                    .projection
-                    .iter()
-                    .map(|(col_idx, _)| row[*col_idx].clone())
-                    .collect()
-            })
-            .collect(),
-    };
+    let rows = matched
+        .into_iter()
+        .skip(stmt.offset)
+        .take(stmt.limit.unwrap_or(usize::MAX))
+        .map(|(_, row)| {
+            validated
+                .projection
+                .iter()
+                .map(|(col_idx, _)| row[*col_idx].clone())
+                .collect()
+        })
+        .collect();
     Ok(QueryResult::Rows { columns, rows })
 }
 
@@ -2252,38 +2145,20 @@ pub(crate) fn execute_binary_append(
 
     for row in &batch.rows {
         validate_row_types(&schema, &row.values)?;
-        let file_id = resolve_row_file_id(&schema, &row.values)?;
-        let pk_bytes = encode_primary_key(&schema, &row.values)?;
-        if !seen_pks.insert((file_id, pk_bytes.clone())) {
-            return Err(DBError::StorageError(format!(
-                "duplicate primary key in table {}",
-                schema.name
-            )));
-        }
-        if store.get(Some(&txn), file_id, &pk_bytes)?.is_some() {
-            return Err(DBError::StorageError(format!(
-                "duplicate primary key in table {}",
-                schema.name
-            )));
-        }
-        let row_bytes = RowCodec::encode_row(schema.schema_version, &row.values)?;
-        let index_writes = build_index_entries(&schema, file_id, &row.values, &pk_bytes)?;
-        staged_writes.push((file_id, pk_bytes, row_bytes, index_writes));
+        staged_writes.push(prepare_row_insert(
+            store,
+            &txn,
+            &schema,
+            &row.values,
+            &mut seen_pks,
+        )?);
     }
 
     let row_count = staged_writes.len();
-    for (file_id, pk_bytes, row_bytes, index_writes) in staged_writes {
-        store.put(&mut txn, file_id, &pk_bytes, &row_bytes)?;
-        for (index_file_id, index_key) in index_writes {
-            store.put(&mut txn, index_file_id, &index_key, &pk_bytes)?;
-        }
+    for write in &staged_writes {
+        apply_row_put(store, &mut txn, write)?;
     }
-    if let Some((key, value)) = extra_catalog_meta {
-        store.put(&mut txn, CATALOG_ID, key, value)?;
-    }
-    if !txn.is_empty() {
-        store.commit(txn)?;
-    }
+    commit_txn_with_meta(store, txn, extra_catalog_meta)?;
     Ok(row_count)
 }
 
@@ -2431,12 +2306,7 @@ fn scan_partition(
             let Some(value_bytes) = store.get(txn, part_plan.file_id, &pk_bytes)? else {
                 continue;
             };
-            let row = RowCodec::decode_row(schema, &value_bytes)?;
-            let keep = match filter {
-                Some(pred) => eval_predicate(schema, &row, pred)?,
-                None => true,
-            };
-            if keep {
+            if let Some(row) = decode_and_filter_row(schema, &value_bytes, filter)? {
                 matched.push((pk_bytes, row));
             }
         }
@@ -2457,14 +2327,9 @@ fn scan_partition(
             store.scan_range(txn, part_plan.file_id, Bound::Unbounded, Bound::Unbounded)?
         }
     };
-    let mut matched = Vec::with_capacity(raw_entries.len());
+    let mut matched = Vec::new();
     for (pk_bytes, value_bytes) in raw_entries {
-        let row = RowCodec::decode_row(schema, &value_bytes)?;
-        let keep = match filter {
-            Some(pred) => eval_predicate(schema, &row, pred)?,
-            None => true,
-        };
-        if keep {
+        if let Some(row) = decode_and_filter_row(schema, &value_bytes, filter)? {
             matched.push((pk_bytes, row));
         }
     }
@@ -2506,12 +2371,101 @@ mod tests {
         (dir, db)
     }
 
+    fn exec_all(db: &SqlDatabase, stmts: &[&str]) {
+        for sql in stmts {
+            db.execute(sql).unwrap();
+        }
+    }
+
+    fn rows_result(cols: &[&str], rows: Vec<Vec<SqlValue>>) -> QueryResult {
+        QueryResult::Rows {
+            columns: cols.iter().map(|c| (*c).to_string()).collect(),
+            rows,
+        }
+    }
+
+    fn assert_rows(db: &SqlDatabase, sql: &str, cols: &[&str], rows: Vec<Vec<SqlValue>>) {
+        assert_eq!(db.execute(sql).unwrap(), rows_result(cols, rows));
+    }
+
+    fn assert_all_err(db: &SqlDatabase, stmts: &[&str]) {
+        for sql in stmts {
+            assert!(db.execute(sql).is_err(), "expected error for: {sql}");
+        }
+    }
+
+    fn assert_explain_partitions(
+        db: &SqlDatabase,
+        sql: &str,
+        expected_scanned: &[&str],
+        expected_pruned: &[&str],
+    ) {
+        match db.execute(sql).unwrap() {
+            QueryResult::Explain(plan) => {
+                let scanned: Vec<&str> = plan
+                    .scanned_partitions
+                    .iter()
+                    .map(|p| p.partition_name.as_str())
+                    .collect();
+                assert_eq!(scanned, expected_scanned);
+                assert_eq!(plan.pruned_partitions, expected_pruned);
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    fn assert_json_roundtrip<T>(value: &T)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let json = serde_json::to_string(value).unwrap();
+        let decoded: T = serde_json::from_str(&json).unwrap();
+        assert_eq!(&decoded, value);
+    }
+
+    fn outbox_row(shard: i32, txid: i64, id: i64, payload: Option<&str>) -> BinaryRow {
+        BinaryRow {
+            values: vec![
+                SqlValue::Int(shard),
+                SqlValue::BigInt(txid),
+                SqlValue::BigInt(id),
+                payload.map_or(SqlValue::Null, |p| SqlValue::Text(p.into())),
+            ],
+        }
+    }
+
+    fn outbox_fetch(shard: i32, after_cursor: Vec<SqlValue>, limit: usize) -> BinaryIndexFetch {
+        BinaryIndexFetch {
+            table: "outbox".to_string(),
+            index_name: "idx_outbox_cursor".to_string(),
+            prefix_values: vec![SqlValue::Int(shard)],
+            after_cursor,
+            limit,
+        }
+    }
+
+    fn setup_outbox_table(db: &SqlDatabase, with_p1: bool) {
+        exec_all(
+            db,
+            &[
+                "CREATE TABLE outbox (shard_key INT NOT NULL, txid BIGINT NOT NULL, id BIGINT NOT NULL, payload TEXT, PRIMARY KEY (shard_key, id)) PARTITION BY RANGE (shard_key)",
+                "CREATE TABLE outbox_p0 PARTITION OF outbox FOR VALUES FROM (0) TO (10)",
+            ],
+        );
+        if with_p1 {
+            db.execute("CREATE TABLE outbox_p1 PARTITION OF outbox FOR VALUES FROM (10) TO (20)")
+                .unwrap();
+        }
+    }
+
     #[test]
     fn disabled_config_fails_closed_without_creating_files() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("sql-data");
-        let err = SqlDatabase::open(&target, SqlConfig::default());
-        assert!(matches!(err, Err(DBError::StorageError(_))));
+        assert!(matches!(
+            SqlDatabase::open(&target, SqlConfig::default()),
+            Err(DBError::StorageError(_))
+        ));
         assert!(!target.exists());
     }
 
@@ -2530,61 +2484,39 @@ mod tests {
             .unwrap(),
             QueryResult::AffectedRows(4)
         );
-
-        let asc = db
-            .execute("SELECT name, score FROM users ORDER BY score ASC, name ASC")
-            .unwrap();
-        assert_eq!(
-            asc,
-            QueryResult::Rows {
-                columns: vec!["name".into(), "score".into()],
-                rows: vec![
-                    vec![SqlValue::Text("dave".into()), SqlValue::Int(10)],
-                    vec![SqlValue::Text("alice".into()), SqlValue::Int(20)],
-                    vec![SqlValue::Text("carol".into()), SqlValue::Int(20)],
-                    vec![SqlValue::Text("bob".into()), SqlValue::Null],
-                ],
-            }
+        assert_rows(
+            &db,
+            "SELECT name, score FROM users ORDER BY score ASC, name ASC",
+            &["name", "score"],
+            vec![
+                vec![SqlValue::Text("dave".into()), SqlValue::Int(10)],
+                vec![SqlValue::Text("alice".into()), SqlValue::Int(20)],
+                vec![SqlValue::Text("carol".into()), SqlValue::Int(20)],
+                vec![SqlValue::Text("bob".into()), SqlValue::Null],
+            ],
         );
-
-        let desc = db
-            .execute("SELECT name AS user_name FROM users ORDER BY score DESC LIMIT 2 OFFSET 1")
-            .unwrap();
-        assert_eq!(
-            desc,
-            QueryResult::Rows {
-                columns: vec!["user_name".into()],
-                rows: vec![
-                    vec![SqlValue::Text("alice".into())],
-                    vec![SqlValue::Text("carol".into())],
-                ],
-            }
+        assert_rows(
+            &db,
+            "SELECT name AS user_name FROM users ORDER BY score DESC LIMIT 2 OFFSET 1",
+            &["user_name"],
+            vec![
+                vec![SqlValue::Text("alice".into())],
+                vec![SqlValue::Text("carol".into())],
+            ],
         );
-
-        let nulls_first = db
-            .execute("SELECT id FROM users ORDER BY score ASC NULLS FIRST LIMIT 1")
-            .unwrap();
-        assert_eq!(
-            nulls_first,
-            QueryResult::Rows {
-                columns: vec!["id".into()],
-                rows: vec![vec![SqlValue::Int(2)]],
-            }
+        assert_rows(
+            &db,
+            "SELECT id FROM users ORDER BY score ASC NULLS FIRST LIMIT 1",
+            &["id"],
+            vec![vec![SqlValue::Int(2)]],
         );
-
-        let nulls_last = db
-            .execute("SELECT id FROM users ORDER BY score DESC NULLS LAST LIMIT 1 OFFSET 3")
-            .unwrap();
-        assert_eq!(
-            nulls_last,
-            QueryResult::Rows {
-                columns: vec!["id".into()],
-                rows: vec![vec![SqlValue::Int(2)]],
-            }
+        assert_rows(
+            &db,
+            "SELECT id FROM users ORDER BY score DESC NULLS LAST LIMIT 1 OFFSET 3",
+            &["id"],
+            vec![vec![SqlValue::Int(2)]],
         );
-
-        let explain = db.execute("EXPLAIN SELECT * FROM users WHERE id = 3").unwrap();
-        match explain {
+        match db.execute("EXPLAIN SELECT * FROM users WHERE id = 3").unwrap() {
             QueryResult::Explain(plan) => {
                 assert_eq!(plan.scanned_partitions.len(), 1);
                 assert!(matches!(
@@ -2594,7 +2526,6 @@ mod tests {
             }
             other => panic!("unexpected result: {other:?}"),
         }
-
         assert_eq!(
             db.execute("UPDATE users SET score = 30 WHERE id = 2").unwrap(),
             QueryResult::AffectedRows(1)
@@ -2603,293 +2534,212 @@ mod tests {
             db.execute("DELETE FROM users WHERE score = 20").unwrap(),
             QueryResult::AffectedRows(2)
         );
-        assert_eq!(
-            db.execute("SELECT id, score FROM users ORDER BY id ASC").unwrap(),
-            QueryResult::Rows {
-                columns: vec!["id".into(), "score".into()],
-                rows: vec![
-                    vec![SqlValue::Int(2), SqlValue::Int(30)],
-                    vec![SqlValue::Int(4), SqlValue::Int(10)],
-                ],
-            }
+        assert_rows(
+            &db,
+            "SELECT id, score FROM users ORDER BY id ASC",
+            &["id", "score"],
+            vec![
+                vec![SqlValue::Int(2), SqlValue::Int(30)],
+                vec![SqlValue::Int(4), SqlValue::Int(10)],
+            ],
         );
     }
 
     #[test]
     fn range_and_list_partition_routing_explain_and_child_access() {
         let (_dir, db) = enabled_db();
-
-        db.execute(
-            "CREATE TABLE events (id BIGINT NOT NULL, ts BIGINT NOT NULL, PRIMARY KEY (ts, id)) PARTITION BY RANGE (ts)",
-        )
-        .unwrap();
-        db.execute("CREATE TABLE events_p1 PARTITION OF events FOR VALUES FROM (100) TO (200)")
-            .unwrap();
-        db.execute("CREATE TABLE events_p2 PARTITION OF events FOR VALUES FROM (200) TO (300)")
-            .unwrap();
-        db.execute("CREATE TABLE events_def PARTITION OF events DEFAULT")
-            .unwrap();
-        db.execute("INSERT INTO events VALUES (1, 150), (2, 250), (3, 900)")
-            .unwrap();
-
-        match db
-            .execute("EXPLAIN SELECT * FROM events WHERE ts >= 120 AND ts < 180")
-            .unwrap()
-        {
-            QueryResult::Explain(plan) => {
-                let scanned: Vec<&str> = plan
-                    .scanned_partitions
-                    .iter()
-                    .map(|p| p.partition_name.as_str())
-                    .collect();
-                assert_eq!(scanned, vec!["events_p1"]);
-                assert_eq!(plan.pruned_partitions, vec!["events_p2", "events_def"]);
-            }
-            other => panic!("unexpected result: {other:?}"),
-        }
-
-        assert_eq!(
-            db.execute("SELECT id, ts FROM events_p1").unwrap(),
-            QueryResult::Rows {
-                columns: vec!["id".into(), "ts".into()],
-                rows: vec![vec![SqlValue::BigInt(1), SqlValue::BigInt(150)]],
-            }
+        exec_all(
+            &db,
+            &[
+                "CREATE TABLE events (id BIGINT NOT NULL, ts BIGINT NOT NULL, PRIMARY KEY (ts, id)) PARTITION BY RANGE (ts)",
+                "CREATE TABLE events_p1 PARTITION OF events FOR VALUES FROM (100) TO (200)",
+                "CREATE TABLE events_p2 PARTITION OF events FOR VALUES FROM (200) TO (300)",
+                "CREATE TABLE events_def PARTITION OF events DEFAULT",
+                "INSERT INTO events VALUES (1, 150), (2, 250), (3, 900)",
+            ],
         );
-        assert!(db.execute("INSERT INTO events_p1 VALUES (4, 160)").is_err());
-        assert!(db.execute("UPDATE events_p1 SET ts = 160").is_err());
-        assert!(db.execute("DELETE FROM events_p1 WHERE id = 1").is_err());
-
-        db.execute(
-            "CREATE TABLE audit (ts TIMESTAMP NOT NULL, id INT NOT NULL, PRIMARY KEY (ts, id)) PARTITION BY RANGE (ts)",
-        )
-        .unwrap();
-        db.execute(
-            "CREATE TABLE audit_jan PARTITION OF audit FOR VALUES FROM ('2025-01-01T00:00:00Z') TO ('2025-02-01T00:00:00Z')",
-        )
-        .unwrap();
-        db.execute(
-            "CREATE TABLE audit_feb PARTITION OF audit FOR VALUES FROM ('2025-02-01T00:00:00Z') TO ('2025-03-01T00:00:00Z')",
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO audit VALUES ('2025-01-15T12:00:00Z', 1), ('2025-02-10T00:00:00Z', 2)",
-        )
-        .unwrap();
-        match db
-            .execute("EXPLAIN SELECT * FROM audit WHERE ts = '2025-01-15T12:00:00Z'")
-            .unwrap()
-        {
-            QueryResult::Explain(plan) => {
-                assert_eq!(plan.scanned_partitions.len(), 1);
-                assert_eq!(plan.scanned_partitions[0].partition_name, "audit_jan");
-                assert_eq!(plan.pruned_partitions, vec!["audit_feb"]);
-            }
-            other => panic!("unexpected result: {other:?}"),
-        }
-
-        db.execute(
-            "CREATE TABLE docs (slug TEXT NOT NULL, id INT NOT NULL, PRIMARY KEY (slug, id)) PARTITION BY RANGE (slug)",
-        )
-        .unwrap();
-        db.execute("CREATE TABLE docs_am PARTITION OF docs FOR VALUES FROM ('a') TO ('n')")
-            .unwrap();
-        db.execute("CREATE TABLE docs_nz PARTITION OF docs FOR VALUES FROM ('n') TO (MAXVALUE)")
-            .unwrap();
-        db.execute("INSERT INTO docs VALUES ('alpha', 1), ('zeta', 2)")
-            .unwrap();
-        assert_eq!(
-            db.execute("SELECT slug FROM docs_nz").unwrap(),
-            QueryResult::Rows {
-                columns: vec!["slug".into()],
-                rows: vec![vec![SqlValue::Text("zeta".into())]],
-            }
+        assert_explain_partitions(
+            &db,
+            "EXPLAIN SELECT * FROM events WHERE ts >= 120 AND ts < 180",
+            &["events_p1"],
+            &["events_p2", "events_def"],
+        );
+        assert_rows(
+            &db,
+            "SELECT id, ts FROM events_p1",
+            &["id", "ts"],
+            vec![vec![SqlValue::BigInt(1), SqlValue::BigInt(150)]],
+        );
+        assert_all_err(
+            &db,
+            &[
+                "INSERT INTO events_p1 VALUES (4, 160)",
+                "UPDATE events_p1 SET ts = 160",
+                "DELETE FROM events_p1 WHERE id = 1",
+            ],
         );
 
-        db.execute(
-            "CREATE TABLE regions (code TEXT NOT NULL, id INT NOT NULL, PRIMARY KEY (code, id)) PARTITION BY LIST (code)",
-        )
-        .unwrap();
-        db.execute("CREATE TABLE regions_apac PARTITION OF regions FOR VALUES IN ('sg', 'jp')")
-            .unwrap();
-        db.execute("CREATE TABLE regions_other PARTITION OF regions DEFAULT")
-            .unwrap();
-        db.execute("INSERT INTO regions VALUES ('sg', 1), ('us', 2)")
-            .unwrap();
-        assert_eq!(
-            db.execute("SELECT code FROM regions_other").unwrap(),
-            QueryResult::Rows {
-                columns: vec!["code".into()],
-                rows: vec![vec![SqlValue::Text("us".into())]],
-            }
+        exec_all(
+            &db,
+            &[
+                "CREATE TABLE audit (ts TIMESTAMP NOT NULL, id INT NOT NULL, PRIMARY KEY (ts, id)) PARTITION BY RANGE (ts)",
+                "CREATE TABLE audit_jan PARTITION OF audit FOR VALUES FROM ('2025-01-01T00:00:00Z') TO ('2025-02-01T00:00:00Z')",
+                "CREATE TABLE audit_feb PARTITION OF audit FOR VALUES FROM ('2025-02-01T00:00:00Z') TO ('2025-03-01T00:00:00Z')",
+                "INSERT INTO audit VALUES ('2025-01-15T12:00:00Z', 1), ('2025-02-10T00:00:00Z', 2)",
+            ],
+        );
+        assert_explain_partitions(
+            &db,
+            "EXPLAIN SELECT * FROM audit WHERE ts = '2025-01-15T12:00:00Z'",
+            &["audit_jan"],
+            &["audit_feb"],
+        );
+
+        exec_all(
+            &db,
+            &[
+                "CREATE TABLE docs (slug TEXT NOT NULL, id INT NOT NULL, PRIMARY KEY (slug, id)) PARTITION BY RANGE (slug)",
+                "CREATE TABLE docs_am PARTITION OF docs FOR VALUES FROM ('a') TO ('n')",
+                "CREATE TABLE docs_nz PARTITION OF docs FOR VALUES FROM ('n') TO (MAXVALUE)",
+                "INSERT INTO docs VALUES ('alpha', 1), ('zeta', 2)",
+            ],
+        );
+        assert_rows(
+            &db,
+            "SELECT slug FROM docs_nz",
+            &["slug"],
+            vec![vec![SqlValue::Text("zeta".into())]],
+        );
+
+        exec_all(
+            &db,
+            &[
+                "CREATE TABLE regions (code TEXT NOT NULL, id INT NOT NULL, PRIMARY KEY (code, id)) PARTITION BY LIST (code)",
+                "CREATE TABLE regions_apac PARTITION OF regions FOR VALUES IN ('sg', 'jp')",
+                "CREATE TABLE regions_other PARTITION OF regions DEFAULT",
+                "INSERT INTO regions VALUES ('sg', 1), ('us', 2)",
+            ],
+        );
+        assert_rows(
+            &db,
+            "SELECT code FROM regions_other",
+            &["code"],
+            vec![vec![SqlValue::Text("us".into())]],
         );
     }
 
     #[test]
     fn default_partition_conflict_and_overlap_rejected() {
         let (_dir, db) = enabled_db();
-        db.execute(
-            "CREATE TABLE logs (bucket BIGINT NOT NULL, id INT NOT NULL, PRIMARY KEY (bucket, id)) PARTITION BY RANGE (bucket)",
-        )
-        .unwrap();
-        db.execute("CREATE TABLE logs_p1 PARTITION OF logs FOR VALUES FROM (0) TO (10)")
-            .unwrap();
-        db.execute("CREATE TABLE logs_def PARTITION OF logs DEFAULT")
-            .unwrap();
-        db.execute("INSERT INTO logs VALUES (15, 1)").unwrap();
-
-        assert!(
-            db.execute("CREATE TABLE logs_p2 PARTITION OF logs FOR VALUES FROM (10) TO (20)")
-                .is_err()
+        exec_all(
+            &db,
+            &[
+                "CREATE TABLE logs (bucket BIGINT NOT NULL, id INT NOT NULL, PRIMARY KEY (bucket, id)) PARTITION BY RANGE (bucket)",
+                "CREATE TABLE logs_p1 PARTITION OF logs FOR VALUES FROM (0) TO (10)",
+                "CREATE TABLE logs_def PARTITION OF logs DEFAULT",
+                "INSERT INTO logs VALUES (15, 1)",
+            ],
         );
         assert!(
             db.execute("CREATE TABLE logs_p3 PARTITION OF logs FOR VALUES FROM (20) TO (30)")
                 .is_ok()
         );
-        assert!(
-            db.execute("CREATE TABLE logs_overlap PARTITION OF logs FOR VALUES FROM (5) TO (15)")
-                .is_err()
-        );
-        assert!(
-            db.execute("CREATE TABLE logs_def2 PARTITION OF logs DEFAULT")
-                .is_err()
-        );
-        assert!(
-            db.execute("CREATE TABLE logs_p1 (id INT PRIMARY KEY)")
-                .is_err()
+        assert_all_err(
+            &db,
+            &[
+                "CREATE TABLE logs_p2 PARTITION OF logs FOR VALUES FROM (10) TO (20)",
+                "CREATE TABLE logs_overlap PARTITION OF logs FOR VALUES FROM (5) TO (15)",
+                "CREATE TABLE logs_def2 PARTITION OF logs DEFAULT",
+                "CREATE TABLE logs_p1 (id INT PRIMARY KEY)",
+            ],
         );
     }
 
     #[test]
     fn cross_partition_update_swapped_pk_and_duplicate_rollback() {
         let (_dir, db) = enabled_db();
-        db.execute(
-            "CREATE TABLE items (bucket INT NOT NULL, id INT NOT NULL, label TEXT NOT NULL, PRIMARY KEY (bucket, id)) PARTITION BY RANGE (bucket)",
-        )
-        .unwrap();
-        db.execute("CREATE TABLE items_low PARTITION OF items FOR VALUES FROM (0) TO (10)")
-            .unwrap();
-        db.execute("CREATE TABLE items_high PARTITION OF items FOR VALUES FROM (10) TO (20)")
-            .unwrap();
-        db.execute("INSERT INTO items VALUES (1, 10, 'one'), (2, 20, 'two')")
-            .unwrap();
-
+        exec_all(
+            &db,
+            &[
+                "CREATE TABLE items (bucket INT NOT NULL, id INT NOT NULL, label TEXT NOT NULL, PRIMARY KEY (bucket, id)) PARTITION BY RANGE (bucket)",
+                "CREATE TABLE items_low PARTITION OF items FOR VALUES FROM (0) TO (10)",
+                "CREATE TABLE items_high PARTITION OF items FOR VALUES FROM (10) TO (20)",
+                "INSERT INTO items VALUES (1, 10, 'one'), (2, 20, 'two')",
+            ],
+        );
         assert_eq!(
             db.execute("UPDATE items SET bucket = 15 WHERE bucket = 1 AND id = 10")
                 .unwrap(),
             QueryResult::AffectedRows(1)
         );
-        assert_eq!(
-            db.execute("SELECT id, label FROM items_low").unwrap(),
-            QueryResult::Rows {
-                columns: vec!["id".into(), "label".into()],
-                rows: vec![vec![SqlValue::Int(20), SqlValue::Text("two".into())]],
-            }
+        assert_rows(
+            &db,
+            "SELECT id, label FROM items_low",
+            &["id", "label"],
+            vec![vec![SqlValue::Int(20), SqlValue::Text("two".into())]],
         );
-        assert_eq!(
-            db.execute("SELECT bucket, id, label FROM items_high").unwrap(),
-            QueryResult::Rows {
-                columns: vec!["bucket".into(), "id".into(), "label".into()],
-                rows: vec![vec![
-                    SqlValue::Int(15),
-                    SqlValue::Int(10),
-                    SqlValue::Text("one".into()),
-                ]],
-            }
+        let row_one = vec![SqlValue::Int(15), SqlValue::Int(10), SqlValue::Text("one".into())];
+        let row_two = vec![SqlValue::Int(2), SqlValue::Int(20), SqlValue::Text("two".into())];
+        assert_rows(&db, "SELECT bucket, id, label FROM items_high", &["bucket", "id", "label"], vec![row_one.clone()]);
+        assert_all_err(
+            &db,
+            &[
+                "INSERT INTO items VALUES (3, 30, 'ok'), (2, 20, 'dup')",
+                "UPDATE items SET bucket = 15, id = 10",
+            ],
         );
-
-        assert!(
-            db.execute("INSERT INTO items VALUES (3, 30, 'ok'), (2, 20, 'dup')")
-                .is_err()
-        );
-        assert_eq!(
-            db.execute("SELECT id FROM items WHERE bucket = 3").unwrap(),
-            QueryResult::Rows {
-                columns: vec!["id".into()],
-                rows: vec![],
-            }
+        assert_rows(&db, "SELECT id FROM items WHERE bucket = 3", &["id"], vec![]);
+        assert_rows(
+            &db,
+            "SELECT bucket, id, label FROM items ORDER BY id ASC",
+            &["bucket", "id", "label"],
+            vec![row_one, row_two],
         );
 
-        assert!(db.execute("UPDATE items SET bucket = 15, id = 10").is_err());
-        assert_eq!(
-            db.execute("SELECT bucket, id, label FROM items ORDER BY id ASC")
-                .unwrap(),
-            QueryResult::Rows {
-                columns: vec!["bucket".into(), "id".into(), "label".into()],
-                rows: vec![
-                    vec![
-                        SqlValue::Int(15),
-                        SqlValue::Int(10),
-                        SqlValue::Text("one".into()),
-                    ],
-                    vec![
-                        SqlValue::Int(2),
-                        SqlValue::Int(20),
-                        SqlValue::Text("two".into()),
-                    ],
-                ],
-            }
+        exec_all(
+            &db,
+            &[
+                "CREATE TABLE swap_t (id INT PRIMARY KEY, v INT NOT NULL)",
+                "INSERT INTO swap_t VALUES (1, 100), (2, 200)",
+            ],
         );
-
-        db.execute("CREATE TABLE swap_t (id INT PRIMARY KEY, v INT NOT NULL)")
-            .unwrap();
-        db.execute("INSERT INTO swap_t VALUES (1, 100), (2, 200)")
-            .unwrap();
-        assert_eq!(
-            db.execute("UPDATE swap_t SET id = 3 WHERE id = 1").unwrap(),
-            QueryResult::AffectedRows(1)
-        );
-        assert_eq!(
-            db.execute("UPDATE swap_t SET id = 1 WHERE id = 2").unwrap(),
-            QueryResult::AffectedRows(1)
-        );
-        assert_eq!(
-            db.execute("UPDATE swap_t SET id = 2 WHERE id = 3").unwrap(),
-            QueryResult::AffectedRows(1)
-        );
-        assert_eq!(
-            db.execute("SELECT id, v FROM swap_t ORDER BY id ASC")
-                .unwrap(),
-            QueryResult::Rows {
-                columns: vec!["id".into(), "v".into()],
-                rows: vec![
-                    vec![SqlValue::Int(1), SqlValue::Int(200)],
-                    vec![SqlValue::Int(2), SqlValue::Int(100)],
-                ],
-            }
+        for sql in [
+            "UPDATE swap_t SET id = 3 WHERE id = 1",
+            "UPDATE swap_t SET id = 1 WHERE id = 2",
+            "UPDATE swap_t SET id = 2 WHERE id = 3",
+        ] {
+            assert_eq!(db.execute(sql).unwrap(), QueryResult::AffectedRows(1));
+        }
+        assert_rows(
+            &db,
+            "SELECT id, v FROM swap_t ORDER BY id ASC",
+            &["id", "v"],
+            vec![
+                vec![SqlValue::Int(1), SqlValue::Int(200)],
+                vec![SqlValue::Int(2), SqlValue::Int(100)],
+            ],
         );
     }
 
     #[test]
     fn drop_table_cascade_and_physical_file_removal() {
         let (_dir, db) = enabled_db();
-        db.execute(
-            "CREATE TABLE orders (day INT NOT NULL, id INT NOT NULL, PRIMARY KEY (day, id)) PARTITION BY RANGE (day)",
-        )
-        .unwrap();
-        db.execute("CREATE TABLE orders_d1 PARTITION OF orders FOR VALUES FROM (1) TO (2)")
-            .unwrap();
-        db.execute("CREATE TABLE orders_d2 PARTITION OF orders FOR VALUES FROM (2) TO (3)")
-            .unwrap();
+        exec_all(
+            &db,
+            &[
+                "CREATE TABLE orders (day INT NOT NULL, id INT NOT NULL, PRIMARY KEY (day, id)) PARTITION BY RANGE (day)",
+                "CREATE TABLE orders_d1 PARTITION OF orders FOR VALUES FROM (1) TO (2)",
+                "CREATE TABLE orders_d2 PARTITION OF orders FOR VALUES FROM (2) TO (3)",
+            ],
+        );
         assert_eq!(db.list_partition_files().unwrap().len(), 2);
-
         assert!(db.execute("DROP TABLE orders").is_err());
         assert_eq!(db.list_partition_files().unwrap().len(), 2);
-
-        assert_eq!(
-            db.execute("DROP TABLE orders_d1").unwrap(),
-            QueryResult::DdlOk
-        );
+        assert_eq!(db.execute("DROP TABLE orders_d1").unwrap(), QueryResult::DdlOk);
         assert_eq!(db.list_partition_files().unwrap().len(), 1);
-
-        assert_eq!(
-            db.execute("DROP TABLE orders CASCADE").unwrap(),
-            QueryResult::DdlOk
-        );
+        assert_eq!(db.execute("DROP TABLE orders CASCADE").unwrap(), QueryResult::DdlOk);
         assert!(db.list_partition_files().unwrap().is_empty());
-        assert_eq!(
-            db.execute("DROP TABLE IF EXISTS orders").unwrap(),
-            QueryResult::DdlOk
-        );
+        assert_eq!(db.execute("DROP TABLE IF EXISTS orders").unwrap(), QueryResult::DdlOk);
         assert!(db.execute("DROP TABLE orders").is_err());
     }
 
@@ -2898,34 +2748,33 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         {
             let db = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
-            db.execute(
-                "CREATE TABLE kv (bucket INT NOT NULL, id INT NOT NULL, body TEXT, PRIMARY KEY (bucket, id)) PARTITION BY RANGE (bucket)",
-            )
-            .unwrap();
-            db.execute("CREATE TABLE kv_p0 PARTITION OF kv FOR VALUES FROM (0) TO (100)")
-                .unwrap();
-            db.execute("INSERT INTO kv VALUES (1, 1, 'hello'), (2, 2, 'world')")
-                .unwrap();
+            exec_all(
+                &db,
+                &[
+                    "CREATE TABLE kv (bucket INT NOT NULL, id INT NOT NULL, body TEXT, PRIMARY KEY (bucket, id)) PARTITION BY RANGE (bucket)",
+                    "CREATE TABLE kv_p0 PARTITION OF kv FOR VALUES FROM (0) TO (100)",
+                    "INSERT INTO kv VALUES (1, 1, 'hello'), (2, 2, 'world')",
+                ],
+            );
             let stats = db.verify_all_trees().unwrap();
             assert!(stats.contains_key(&CATALOG_FILE_ID));
             assert_eq!(stats.len(), 2);
         }
 
         let reopened = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
-        assert_eq!(
-            reopened
-                .execute("SELECT id, body FROM kv ORDER BY id ASC")
-                .unwrap(),
-            QueryResult::Rows {
-                columns: vec!["id".into(), "body".into()],
-                rows: vec![
-                    vec![SqlValue::Int(1), SqlValue::Text("hello".into())],
-                    vec![SqlValue::Int(2), SqlValue::Text("world".into())],
-                ],
-            }
+        assert_rows(
+            &reopened,
+            "SELECT id, body FROM kv ORDER BY id ASC",
+            &["id", "body"],
+            vec![
+                vec![SqlValue::Int(1), SqlValue::Text("hello".into())],
+                vec![SqlValue::Int(2), SqlValue::Text("world".into())],
+            ],
         );
-        let stats = reopened.verify_all_trees().unwrap();
-        assert_eq!(stats.len(), reopened.live_file_ids().unwrap().len());
+        assert_eq!(
+            reopened.verify_all_trees().unwrap().len(),
+            reopened.live_file_ids().unwrap().len()
+        );
         assert_eq!(reopened.list_partition_files().unwrap().len(), 1);
     }
 
@@ -2935,68 +2784,48 @@ mod tests {
         let big_text = "x".repeat(6000);
         let big_blob = vec![0xABu8; 6100];
         let hex_blob = "AB".repeat(6100);
+        let table_fid = |db: &SqlDatabase| {
+            *db.live_file_ids()
+                .unwrap()
+                .iter()
+                .find(|&&id| id != CATALOG_FILE_ID)
+                .unwrap()
+        };
         {
             let db = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
             db.execute("CREATE TABLE blobs (id INT PRIMARY KEY, body TEXT NOT NULL, raw BLOB NOT NULL)")
                 .unwrap();
-            let insert_sql = format!(
-                "INSERT INTO blobs VALUES (1, '{big_text}', X'{hex_blob}')"
-            );
+            let insert_sql = format!("INSERT INTO blobs VALUES (1, '{big_text}', X'{hex_blob}')");
             assert_eq!(db.execute(&insert_sql).unwrap(), QueryResult::AffectedRows(1));
-            let stats = db.verify_all_trees().unwrap();
-            let table_file_id = *db
-                .live_file_ids()
-                .unwrap()
-                .iter()
-                .find(|&&id| id != CATALOG_FILE_ID)
-                .unwrap();
-            assert!(stats[&table_file_id].overflow_pages > 0);
+            assert!(db.verify_all_trees().unwrap()[&table_fid(&db)].overflow_pages > 0);
         }
 
         let reopened = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
-        assert_eq!(
-            reopened.execute("SELECT body, raw FROM blobs WHERE id = 1").unwrap(),
-            QueryResult::Rows {
-                columns: vec!["body".into(), "raw".into()],
-                rows: vec![vec![SqlValue::Text(big_text), SqlValue::Blob(big_blob)]],
-            }
+        assert_rows(
+            &reopened,
+            "SELECT body, raw FROM blobs WHERE id = 1",
+            &["body", "raw"],
+            vec![vec![SqlValue::Text(big_text), SqlValue::Blob(big_blob)]],
         );
         assert_eq!(
             reopened.execute("DELETE FROM blobs WHERE id = 1").unwrap(),
             QueryResult::AffectedRows(1)
         );
-        let stats = reopened.verify_all_trees().unwrap();
-        let table_file_id = *reopened
-            .live_file_ids()
-            .unwrap()
-            .iter()
-            .find(|&&id| id != CATALOG_FILE_ID)
-            .unwrap();
-        assert_eq!(stats[&table_file_id].overflow_pages, 0);
+        assert_eq!(reopened.verify_all_trees().unwrap()[&table_fid(&reopened)].overflow_pages, 0);
     }
 
     #[test]
     fn create_table_rejects_invalid_keys() {
         let (_dir, db) = enabled_db();
-        assert!(db.execute("CREATE TABLE no_pk (id INT)").is_err());
-        assert!(db.execute("CREATE TABLE dbl_pk (id DOUBLE PRIMARY KEY)").is_err());
-        assert!(
-            db.execute(
-                "CREATE TABLE nullable_part (id INT PRIMARY KEY, k INT) PARTITION BY RANGE (k)"
-            )
-            .is_err()
-        );
-        assert!(
-            db.execute(
-                "CREATE TABLE part_not_in_pk (id INT PRIMARY KEY, k INT NOT NULL) PARTITION BY RANGE (k)"
-            )
-            .is_err()
-        );
-        assert!(
-            db.execute(
-                "CREATE TABLE dbl_part (id INT NOT NULL, k DOUBLE NOT NULL, PRIMARY KEY (id, k)) PARTITION BY RANGE (k)"
-            )
-            .is_err()
+        assert_all_err(
+            &db,
+            &[
+                "CREATE TABLE no_pk (id INT)",
+                "CREATE TABLE dbl_pk (id DOUBLE PRIMARY KEY)",
+                "CREATE TABLE nullable_part (id INT PRIMARY KEY, k INT) PARTITION BY RANGE (k)",
+                "CREATE TABLE part_not_in_pk (id INT PRIMARY KEY, k INT NOT NULL) PARTITION BY RANGE (k)",
+                "CREATE TABLE dbl_part (id INT NOT NULL, k DOUBLE NOT NULL, PRIMARY KEY (id, k)) PARTITION BY RANGE (k)",
+            ],
         );
     }
 
@@ -3019,56 +2848,37 @@ mod tests {
                 SqlDatabase::open(dir.path(), SqlConfig::column_family_lsm_with(lsm.clone()))
                     .unwrap();
             assert!(db.verify_all_trees().is_err());
-            db.execute(
-                "CREATE TABLE orders (id BIGINT NOT NULL, region TEXT NOT NULL, note TEXT, PRIMARY KEY (id, region)) PARTITION BY RANGE (id)",
-            )
-            .unwrap();
-            db.execute("CREATE TABLE orders_low PARTITION OF orders FOR VALUES FROM (0) TO (100)")
-                .unwrap();
-            db.execute(
-                "CREATE TABLE orders_high PARTITION OF orders FOR VALUES FROM (100) TO (200)",
-            )
-            .unwrap();
-            db.execute("INSERT INTO orders VALUES (10, 'us', 'first'), (150, 'eu', 'second')")
-                .unwrap();
-            db.execute("UPDATE orders SET id = 120 WHERE id = 10")
-                .unwrap();
-            assert!(matches!(
-                db.verify_storage().unwrap(),
-                SqlStorageStats::ColumnFamilyLsm(_)
-            ));
+            exec_all(
+                &db,
+                &[
+                    "CREATE TABLE orders (id BIGINT NOT NULL, region TEXT NOT NULL, note TEXT, PRIMARY KEY (id, region)) PARTITION BY RANGE (id)",
+                    "CREATE TABLE orders_low PARTITION OF orders FOR VALUES FROM (0) TO (100)",
+                    "CREATE TABLE orders_high PARTITION OF orders FOR VALUES FROM (100) TO (200)",
+                    "INSERT INTO orders VALUES (10, 'us', 'first'), (150, 'eu', 'second')",
+                    "UPDATE orders SET id = 120 WHERE id = 10",
+                ],
+            );
+            assert!(matches!(db.verify_storage().unwrap(), SqlStorageStats::ColumnFamilyLsm(_)));
         }
 
         let reopened =
             SqlDatabase::open(dir.path(), SqlConfig::column_family_lsm_with(lsm)).unwrap();
-        assert_eq!(
-            reopened
-                .execute("SELECT id, region, note FROM orders ORDER BY id ASC")
-                .unwrap(),
-            QueryResult::Rows {
-                columns: vec!["id".into(), "region".into(), "note".into()],
-                rows: vec![
-                    vec![
-                        SqlValue::BigInt(120),
-                        SqlValue::Text("us".into()),
-                        SqlValue::Text("first".into()),
-                    ],
-                    vec![
-                        SqlValue::BigInt(150),
-                        SqlValue::Text("eu".into()),
-                        SqlValue::Text("second".into()),
-                    ],
-                ],
-            }
+        assert_rows(
+            &reopened,
+            "SELECT id, region, note FROM orders ORDER BY id ASC",
+            &["id", "region", "note"],
+            vec![
+                vec![SqlValue::BigInt(120), SqlValue::Text("us".into()), SqlValue::Text("first".into())],
+                vec![SqlValue::BigInt(150), SqlValue::Text("eu".into()), SqlValue::Text("second".into())],
+            ],
         );
-        assert!(matches!(
-            reopened.execute("EXPLAIN SELECT id FROM orders WHERE id = 150").unwrap(),
-            QueryResult::Explain(plan) if plan.pruned_partitions == vec!["orders_low".to_string()]
-        ));
-        assert!(matches!(
-            reopened.verify_storage().unwrap(),
-            SqlStorageStats::ColumnFamilyLsm(_)
-        ));
+        assert_explain_partitions(
+            &reopened,
+            "EXPLAIN SELECT id FROM orders WHERE id = 150",
+            &["orders_high"],
+            &["orders_low"],
+        );
+        assert!(matches!(reopened.verify_storage().unwrap(), SqlStorageStats::ColumnFamilyLsm(_)));
     }
 
     #[test]
@@ -3081,19 +2891,19 @@ mod tests {
         assert_eq!(batch[0], SqlStatement::Begin);
         assert_eq!(batch[3], SqlStatement::Commit);
         assert_eq!(batch[4], SqlStatement::Rollback);
-
         let (_dir, db) = enabled_db();
-        assert!(db.execute("BEGIN").is_err());
-        assert!(db.execute("COMMIT").is_err());
-        assert!(db.execute("ROLLBACK").is_err());
+        assert_all_err(&db, &["BEGIN", "COMMIT", "ROLLBACK"]);
     }
 
     #[test]
     fn execute_transaction_atomic_commit_and_rollback_both_backends() {
+        let expected_rows = vec![
+            vec![SqlValue::Int(1), SqlValue::Int(150)],
+            vec![SqlValue::Int(2), SqlValue::Int(200)],
+        ];
         for config in [SqlConfig::paged_btree(), SqlConfig::column_family_lsm()] {
             let dir = tempfile::tempdir().unwrap();
             let db = SqlDatabase::open(dir.path(), config).unwrap();
-
             let results = db
                 .execute_transaction(&[
                     "CREATE TABLE acct (id INT PRIMARY KEY, bal INT NOT NULL)",
@@ -3103,35 +2913,17 @@ mod tests {
                 ])
                 .unwrap();
             assert_eq!(results.len(), 4);
-            assert_eq!(
-                results[3],
-                QueryResult::Rows {
-                    columns: vec!["id".into(), "bal".into()],
-                    rows: vec![
-                        vec![SqlValue::Int(1), SqlValue::Int(150)],
-                        vec![SqlValue::Int(2), SqlValue::Int(200)],
-                    ],
-                }
+            assert_eq!(results[3], rows_result(&["id", "bal"], expected_rows.clone()));
+            assert!(
+                db.execute_transaction(&[
+                    "CREATE TABLE ghost (id INT PRIMARY KEY, v INT NOT NULL)",
+                    "INSERT INTO ghost VALUES (1, 10)",
+                    "INSERT INTO acct VALUES (3, 300), (1, 999)",
+                ])
+                .is_err()
             );
-
-            let rollback_err = db.execute_transaction(&[
-                "CREATE TABLE ghost (id INT PRIMARY KEY, v INT NOT NULL)",
-                "INSERT INTO ghost VALUES (1, 10)",
-                "INSERT INTO acct VALUES (3, 300), (1, 999)",
-            ]);
-            assert!(rollback_err.is_err());
             assert!(db.execute("SELECT * FROM ghost").is_err());
-            assert_eq!(
-                db.execute("SELECT id, bal FROM acct ORDER BY id ASC")
-                    .unwrap(),
-                QueryResult::Rows {
-                    columns: vec!["id".into(), "bal".into()],
-                    rows: vec![
-                        vec![SqlValue::Int(1), SqlValue::Int(150)],
-                        vec![SqlValue::Int(2), SqlValue::Int(200)],
-                    ],
-                }
-            );
+            assert_rows(&db, "SELECT id, bal FROM acct ORDER BY id ASC", &["id", "bal"], expected_rows.clone());
             let _ = db.verify_storage().unwrap();
         }
     }
@@ -3150,44 +2942,47 @@ mod tests {
             "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL); INSERT INTO items VALUES (1, 'a');",
         )
         .unwrap();
-        let _ = execute_atomic_statements(&mut store, ok_stmts, Some((b"raft:state", b"v1")))
-            .unwrap();
-        assert_eq!(
-            store.get_catalog_meta(b"raft:state").unwrap(),
-            Some(b"v1".to_vec())
-        );
+        let _ = execute_atomic_statements_with_options(
+            &mut store,
+            ok_stmts,
+            Some((b"raft:state", b"v1")),
+            false,
+        )
+        .unwrap();
+        assert_eq!(store.get_catalog_meta(b"raft:state").unwrap(), Some(b"v1".to_vec()));
 
         let fail_stmts = crate::sql::parser::parse_sql_batch(
             "INSERT INTO items VALUES (2, 'b'); INSERT INTO items VALUES (1, 'dup');",
         )
         .unwrap();
         assert!(
-            execute_atomic_statements(&mut store, fail_stmts, Some((b"raft:state", b"v2"))).is_err()
+            execute_atomic_statements_with_options(
+                &mut store,
+                fail_stmts,
+                Some((b"raft:state", b"v2")),
+                false,
+            )
+            .is_err()
         );
-        assert_eq!(
-            store.get_catalog_meta(b"raft:state").unwrap(),
-            Some(b"v1".to_vec())
-        );
+        assert_eq!(store.get_catalog_meta(b"raft:state").unwrap(), Some(b"v1".to_vec()));
 
         let ind_stmts =
             crate::sql::parser::parse_sql_batch("INSERT INTO items VALUES (3, 'c');").unwrap();
-        let ind_res = execute_independent_batch(
+        let ind_res = execute_independent_batch_with_options(
             &mut store,
             ind_stmts,
             Some((b"raft:state", b"v3")),
             None,
+            false,
         );
         assert_eq!(ind_res.len(), 1);
         assert!(ind_res[0].is_ok());
-        assert_eq!(
-            store.get_catalog_meta(b"raft:state").unwrap(),
-            Some(b"v3".to_vec())
-        );
+        assert_eq!(store.get_catalog_meta(b"raft:state").unwrap(), Some(b"v3".to_vec()));
     }
 
     #[test]
     fn sql_wire_types_serde_json_roundtrip() {
-        let values = vec![
+        assert_json_roundtrip(&vec![
             SqlValue::Null,
             SqlValue::Int(-7),
             SqlValue::BigInt(42),
@@ -3196,12 +2991,8 @@ mod tests {
             SqlValue::Text("hello".to_string()),
             SqlValue::Blob(vec![1, 2, 3]),
             SqlValue::Timestamp(1_700_000_000_000_000),
-        ];
-        let val_json = serde_json::to_string(&values).unwrap();
-        let val_decoded: Vec<SqlValue> = serde_json::from_str(&val_json).unwrap();
-        assert_eq!(val_decoded, values);
-
-        let plan = ExplainPlan {
+        ]);
+        assert_json_roundtrip(&ExplainPlan {
             table: "events".to_string(),
             scanned_partitions: vec![PartitionScanPlan {
                 partition_name: "events_p1".to_string(),
@@ -3212,18 +3003,11 @@ mod tests {
                 },
             }],
             pruned_partitions: vec!["events_p2".to_string()],
-        };
-        let plan_json = serde_json::to_string(&plan).unwrap();
-        let plan_decoded: ExplainPlan = serde_json::from_str(&plan_json).unwrap();
-        assert_eq!(plan_decoded, plan);
-
-        let result = QueryResult::Rows {
-            columns: vec!["id".to_string(), "name".to_string()],
-            rows: vec![vec![SqlValue::Int(1), SqlValue::Text("alice".to_string())]],
-        };
-        let res_json = serde_json::to_string(&result).unwrap();
-        let res_decoded: QueryResult = serde_json::from_str(&res_json).unwrap();
-        assert_eq!(res_decoded, result);
+        });
+        assert_json_roundtrip(&rows_result(
+            &["id", "name"],
+            vec![vec![SqlValue::Int(1), SqlValue::Text("alice".to_string())]],
+        ));
     }
 
     #[test]
@@ -3233,17 +3017,15 @@ mod tests {
         assert!(!SqlConfig::default().secondary_indexes.enabled);
         assert!(!SqlConfig::default().binary_batch.enabled);
 
-        let dir = tempfile::tempdir().unwrap();
-        let db = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
+        let (_dir, db) = enabled_db();
         db.execute("CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL)")
             .unwrap();
-        assert!(
-            db.execute("CREATE INDEX idx_items_grp ON items (grp)")
-                .is_err()
-        );
-        assert!(
-            db.execute("DROP INDEX IF EXISTS idx_items_grp")
-                .is_err()
+        assert_all_err(
+            &db,
+            &[
+                "CREATE INDEX idx_items_grp ON items (grp)",
+                "DROP INDEX IF EXISTS idx_items_grp",
+            ],
         );
         assert!(
             db.append_binary_batch(BinaryAppendBatch {
@@ -3273,19 +3055,11 @@ mod tests {
             .with_secondary_indexes(SecondaryIndexConfig::enabled());
         {
             let db = SqlDatabase::open(dir.path(), cfg.clone()).unwrap();
-            db.execute(
-                "CREATE TABLE outbox (shard_key INT NOT NULL, txid BIGINT NOT NULL, id BIGINT NOT NULL, payload TEXT, PRIMARY KEY (shard_key, id)) PARTITION BY RANGE (shard_key)",
-            )
-            .unwrap();
-            db.execute("CREATE TABLE outbox_p0 PARTITION OF outbox FOR VALUES FROM (0) TO (10)")
-                .unwrap();
-            db.execute("CREATE TABLE outbox_p1 PARTITION OF outbox FOR VALUES FROM (10) TO (20)")
-                .unwrap();
+            setup_outbox_table(&db, true);
             db.execute(
                 "INSERT INTO outbox VALUES (9, 100, 1, 'a'), (9, 100, 2, 'b'), (9, 101, 3, 'c'), (12, 50, 4, 'd')",
             )
             .unwrap();
-
             assert_eq!(
                 db.execute("CREATE INDEX idx_outbox_cursor ON outbox (shard_key, txid, id)")
                     .unwrap(),
@@ -3320,73 +3094,54 @@ mod tests {
                 other => panic!("unexpected explain result: {other:?}"),
             }
 
-            assert_eq!(
-                db.execute(
-                    "SELECT id, txid FROM outbox WHERE shard_key = 9 AND (txid > 100 OR (txid = 100 AND id > 1)) ORDER BY txid ASC, id ASC LIMIT 2",
-                )
-                .unwrap(),
-                QueryResult::Rows {
-                    columns: vec!["id".into(), "txid".into()],
-                    rows: vec![
-                        vec![SqlValue::BigInt(2), SqlValue::BigInt(100)],
-                        vec![SqlValue::BigInt(3), SqlValue::BigInt(101)],
-                    ],
-                }
+            assert_rows(
+                &db,
+                "SELECT id, txid FROM outbox WHERE shard_key = 9 AND (txid > 100 OR (txid = 100 AND id > 1)) ORDER BY txid ASC, id ASC LIMIT 2",
+                &["id", "txid"],
+                vec![
+                    vec![SqlValue::BigInt(2), SqlValue::BigInt(100)],
+                    vec![SqlValue::BigInt(3), SqlValue::BigInt(101)],
+                ],
             );
-
-            db.execute("CREATE TABLE outbox_p2 PARTITION OF outbox FOR VALUES FROM (20) TO (30)")
-                .unwrap();
-            db.execute("INSERT INTO outbox VALUES (9, 99, 5, 'e')")
-                .unwrap();
-            db.execute("UPDATE outbox SET shard_key = 25, txid = 200 WHERE shard_key = 9 AND id = 2")
-                .unwrap();
-            db.execute("DELETE FROM outbox WHERE shard_key = 9 AND id = 1")
-                .unwrap();
-
-            assert_eq!(
-                db.execute("SELECT id, txid FROM outbox WHERE shard_key = 9 AND txid >= 0 ORDER BY txid ASC, id ASC")
-                    .unwrap(),
-                QueryResult::Rows {
-                    columns: vec!["id".into(), "txid".into()],
-                    rows: vec![
-                        vec![SqlValue::BigInt(5), SqlValue::BigInt(99)],
-                        vec![SqlValue::BigInt(3), SqlValue::BigInt(101)],
-                    ],
-                }
+            exec_all(
+                &db,
+                &[
+                    "CREATE TABLE outbox_p2 PARTITION OF outbox FOR VALUES FROM (20) TO (30)",
+                    "INSERT INTO outbox VALUES (9, 99, 5, 'e')",
+                    "UPDATE outbox SET shard_key = 25, txid = 200 WHERE shard_key = 9 AND id = 2",
+                    "DELETE FROM outbox WHERE shard_key = 9 AND id = 1",
+                ],
             );
-            assert_eq!(
-                db.execute("SELECT id, txid FROM outbox WHERE shard_key = 25 AND txid >= 0 ORDER BY txid ASC, id ASC")
-                    .unwrap(),
-                QueryResult::Rows {
-                    columns: vec!["id".into(), "txid".into()],
-                    rows: vec![vec![SqlValue::BigInt(2), SqlValue::BigInt(200)]],
-                }
+            assert_rows(
+                &db,
+                "SELECT id, txid FROM outbox WHERE shard_key = 9 AND txid >= 0 ORDER BY txid ASC, id ASC",
+                &["id", "txid"],
+                vec![
+                    vec![SqlValue::BigInt(5), SqlValue::BigInt(99)],
+                    vec![SqlValue::BigInt(3), SqlValue::BigInt(101)],
+                ],
             );
-
+            assert_rows(
+                &db,
+                "SELECT id, txid FROM outbox WHERE shard_key = 25 AND txid >= 0 ORDER BY txid ASC, id ASC",
+                &["id", "txid"],
+                vec![vec![SqlValue::BigInt(2), SqlValue::BigInt(200)]],
+            );
             db.execute("DROP TABLE outbox_p1").unwrap();
             assert_eq!(db.live_file_ids().unwrap().len(), 5);
         }
 
         let reopened = SqlDatabase::open(dir.path(), cfg).unwrap();
         assert_eq!(reopened.live_file_ids().unwrap().len(), 5);
-        assert_eq!(
-            reopened
-                .execute("SELECT id FROM outbox WHERE shard_key = 25 AND txid = 200")
-                .unwrap(),
-            QueryResult::Rows {
-                columns: vec!["id".into()],
-                rows: vec![vec![SqlValue::BigInt(2)]],
-            }
+        assert_rows(
+            &reopened,
+            "SELECT id FROM outbox WHERE shard_key = 25 AND txid = 200",
+            &["id"],
+            vec![vec![SqlValue::BigInt(2)]],
         );
-
+        assert_eq!(reopened.execute("DROP INDEX idx_outbox_cursor").unwrap(), QueryResult::DdlOk);
         assert_eq!(
-            reopened.execute("DROP INDEX idx_outbox_cursor").unwrap(),
-            QueryResult::DdlOk
-        );
-        assert_eq!(
-            reopened
-                .execute("DROP INDEX IF EXISTS idx_outbox_cursor")
-                .unwrap(),
+            reopened.execute("DROP INDEX IF EXISTS idx_outbox_cursor").unwrap(),
             QueryResult::DdlOk
         );
         assert_eq!(reopened.live_file_ids().unwrap().len(), 3);
@@ -3399,13 +3154,7 @@ mod tests {
             .with_secondary_indexes(SecondaryIndexConfig::enabled())
             .with_binary_batch(BinaryBatchConfig::enabled());
         let db = SqlDatabase::open(dir.path(), cfg).unwrap();
-
-        db.execute(
-            "CREATE TABLE outbox (shard_key INT NOT NULL, txid BIGINT NOT NULL, id BIGINT NOT NULL, payload TEXT, PRIMARY KEY (shard_key, id)) PARTITION BY RANGE (shard_key)",
-        )
-        .unwrap();
-        db.execute("CREATE TABLE outbox_p0 PARTITION OF outbox FOR VALUES FROM (0) TO (10)")
-            .unwrap();
+        setup_outbox_table(&db, false);
         db.execute("CREATE INDEX idx_outbox_cursor ON outbox (shard_key, txid, id)")
             .unwrap();
 
@@ -3413,38 +3162,10 @@ mod tests {
             .append_binary_batch(BinaryAppendBatch {
                 table: "outbox".to_string(),
                 rows: vec![
-                    BinaryRow {
-                        values: vec![
-                            SqlValue::Int(9),
-                            SqlValue::BigInt(100),
-                            SqlValue::BigInt(2),
-                            SqlValue::Text("b".into()),
-                        ],
-                    },
-                    BinaryRow {
-                        values: vec![
-                            SqlValue::Int(9),
-                            SqlValue::BigInt(100),
-                            SqlValue::BigInt(1),
-                            SqlValue::Text("a".into()),
-                        ],
-                    },
-                    BinaryRow {
-                        values: vec![
-                            SqlValue::Int(9),
-                            SqlValue::BigInt(105),
-                            SqlValue::BigInt(3),
-                            SqlValue::Null,
-                        ],
-                    },
-                    BinaryRow {
-                        values: vec![
-                            SqlValue::Int(9),
-                            SqlValue::BigInt(110),
-                            SqlValue::BigInt(4),
-                            SqlValue::Text("d".into()),
-                        ],
-                    },
+                    outbox_row(9, 100, 2, Some("b")),
+                    outbox_row(9, 100, 1, Some("a")),
+                    outbox_row(9, 105, 3, None),
+                    outbox_row(9, 110, 4, Some("d")),
                 ],
             })
             .unwrap();
@@ -3454,73 +3175,32 @@ mod tests {
             db.append_binary_batch(BinaryAppendBatch {
                 table: "outbox".to_string(),
                 rows: vec![
-                    BinaryRow {
-                        values: vec![
-                            SqlValue::Int(9),
-                            SqlValue::BigInt(200),
-                            SqlValue::BigInt(99),
-                            SqlValue::Text("ok".into()),
-                        ],
-                    },
-                    BinaryRow {
-                        values: vec![
-                            SqlValue::Int(9),
-                            SqlValue::BigInt(201),
-                            SqlValue::BigInt(1),
-                            SqlValue::Text("dup".into()),
-                        ],
-                    },
+                    outbox_row(9, 200, 99, Some("ok")),
+                    outbox_row(9, 201, 1, Some("dup")),
                 ],
             })
             .is_err()
         );
-        assert_eq!(
-            db.execute("SELECT id FROM outbox WHERE shard_key = 9 AND id = 99")
-                .unwrap(),
-            QueryResult::Rows {
-                columns: vec!["id".into()],
-                rows: vec![],
-            }
-        );
+        assert_rows(&db, "SELECT id FROM outbox WHERE shard_key = 9 AND id = 99", &["id"], vec![]);
 
-        let page1 = db
-            .fetch_binary_indexed(BinaryIndexFetch {
-                table: "outbox".to_string(),
-                index_name: "idx_outbox_cursor".to_string(),
-                prefix_values: vec![SqlValue::Int(9)],
-                after_cursor: Vec::new(),
-                limit: 2,
-            })
-            .unwrap();
-        let sql_page1 = db
-            .execute("SELECT shard_key, txid, id, payload FROM outbox WHERE shard_key = 9 ORDER BY txid ASC, id ASC LIMIT 2")
-            .unwrap();
-        match sql_page1 {
-            QueryResult::Rows { rows, .. } => {
-                let page1_vals: Vec<Vec<SqlValue>> = page1.into_iter().map(|r| r.values).collect();
-                assert_eq!(page1_vals, rows);
+        for (cursor, sql) in [
+            (
+                Vec::new(),
+                "SELECT shard_key, txid, id, payload FROM outbox WHERE shard_key = 9 ORDER BY txid ASC, id ASC LIMIT 2",
+            ),
+            (
+                vec![SqlValue::BigInt(100), SqlValue::BigInt(2)],
+                "SELECT shard_key, txid, id, payload FROM outbox WHERE shard_key = 9 AND (txid > 100 OR (txid = 100 AND id > 2)) ORDER BY txid ASC, id ASC LIMIT 2",
+            ),
+        ] {
+            let page = db.fetch_binary_indexed(outbox_fetch(9, cursor, 2)).unwrap();
+            match db.execute(sql).unwrap() {
+                QueryResult::Rows { rows, .. } => {
+                    let vals: Vec<Vec<SqlValue>> = page.into_iter().map(|r| r.values).collect();
+                    assert_eq!(vals, rows);
+                }
+                other => panic!("unexpected result: {other:?}"),
             }
-            other => panic!("unexpected result: {other:?}"),
-        }
-
-        let page2 = db
-            .fetch_binary_indexed(BinaryIndexFetch {
-                table: "outbox".to_string(),
-                index_name: "idx_outbox_cursor".to_string(),
-                prefix_values: vec![SqlValue::Int(9)],
-                after_cursor: vec![SqlValue::BigInt(100), SqlValue::BigInt(2)],
-                limit: 2,
-            })
-            .unwrap();
-        let sql_page2 = db
-            .execute("SELECT shard_key, txid, id, payload FROM outbox WHERE shard_key = 9 AND (txid > 100 OR (txid = 100 AND id > 2)) ORDER BY txid ASC, id ASC LIMIT 2")
-            .unwrap();
-        match sql_page2 {
-            QueryResult::Rows { rows, .. } => {
-                let page2_vals: Vec<Vec<SqlValue>> = page2.into_iter().map(|r| r.values).collect();
-                assert_eq!(page2_vals, rows);
-            }
-            other => panic!("unexpected result: {other:?}"),
         }
     }
 }

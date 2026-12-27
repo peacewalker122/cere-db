@@ -103,14 +103,6 @@ impl Listener for ChannelHttpListener {
     }
 }
 
-pub(crate) async fn start_sql_raft_http_server(
-    raft: Raft<SqlRaftTypeConfig>,
-    forward_handler: ForwardHandler,
-    bind_addr: SocketAddr,
-) -> Result<(SocketAddr, CancellationToken, JoinHandle<()>), DBError> {
-    start_sql_raft_server(raft, forward_handler, bind_addr, BinaryRpcConfig::default()).await
-}
-
 pub(crate) async fn start_sql_raft_server(
     raft: Raft<SqlRaftTypeConfig>,
     forward_handler: ForwardHandler,
@@ -239,45 +231,38 @@ async fn handle_binary_connection(
     let _ = writer_handle.await;
 }
 
+async fn dispatch_bincode_rpc<Req, Resp, E, F, Fut>(payload: &[u8], call: F) -> Result<Vec<u8>, String>
+where
+    Req: serde::de::DeserializeOwned,
+    Resp: serde::Serialize,
+    E: std::fmt::Display,
+    F: FnOnce(Req) -> Fut,
+    Fut: Future<Output = Result<Resp, E>>,
+{
+    let req = bincode::deserialize::<Req>(payload).map_err(|e| e.to_string())?;
+    let resp = call(req).await.map_err(|e| e.to_string())?;
+    bincode::serialize(&resp).map_err(|e| e.to_string())
+}
+
 async fn dispatch_binary_frame(
     state: &ServerState,
     frame: DecodedFrame,
     max_frame_bytes: usize,
 ) -> Result<Vec<u8>, DBError> {
-    let result: Result<Vec<u8>, String> = match frame.op {
+    let result = match frame.op {
         RpcOp::AppendEntries => {
-            match bincode::deserialize::<AppendEntriesRequest<SqlRaftTypeConfig>>(&frame.payload) {
-                Ok(req) => match state.raft.append_entries(req).await {
-                    Ok(resp) => bincode::serialize(&resp).map_err(|e| e.to_string()),
-                    Err(err) => Err(err.to_string()),
-                },
-                Err(err) => Err(err.to_string()),
-            }
+            dispatch_bincode_rpc(&frame.payload, |req| state.raft.append_entries(req)).await
         }
-        RpcOp::Vote => match bincode::deserialize::<VoteRequest<u64>>(&frame.payload) {
-            Ok(req) => match state.raft.vote(req).await {
-                Ok(resp) => bincode::serialize(&resp).map_err(|e| e.to_string()),
-                Err(err) => Err(err.to_string()),
-            },
-            Err(err) => Err(err.to_string()),
-        },
+        RpcOp::Vote => dispatch_bincode_rpc(&frame.payload, |req| state.raft.vote(req)).await,
         RpcOp::InstallSnapshot => {
-            match bincode::deserialize::<InstallSnapshotRequest<SqlRaftTypeConfig>>(&frame.payload)
-            {
-                Ok(req) => match state.raft.install_snapshot(req).await {
-                    Ok(resp) => bincode::serialize(&resp).map_err(|e| e.to_string()),
-                    Err(err) => Err(err.to_string()),
-                },
-                Err(err) => Err(err.to_string()),
-            }
+            dispatch_bincode_rpc(&frame.payload, |req| state.raft.install_snapshot(req)).await
         }
-        RpcOp::Forward => match bincode::deserialize::<ForwardRequest>(&frame.payload) {
-            Ok(req) => {
-                let resp = (state.forward_handler)(req).await;
-                bincode::serialize(&resp).map_err(|e| e.to_string())
-            }
-            Err(err) => Err(err.to_string()),
-        },
+        RpcOp::Forward => {
+            dispatch_bincode_rpc(&frame.payload, |req| async {
+                Ok::<_, std::convert::Infallible>((state.forward_handler)(req).await)
+            })
+            .await
+        }
     };
 
     match result {
@@ -286,34 +271,34 @@ async fn dispatch_binary_frame(
     }
 }
 
+fn raft_rpc_response<Resp: serde::Serialize, E: std::fmt::Display>(
+    res: Result<Resp, E>,
+) -> axum::response::Response {
+    match res {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
 async fn handle_append_entries(
     State(state): State<ServerState>,
     Json(req): Json<AppendEntriesRequest<SqlRaftTypeConfig>>,
 ) -> impl IntoResponse {
-    match state.raft.append_entries(req).await {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
-    }
+    raft_rpc_response(state.raft.append_entries(req).await)
 }
 
 async fn handle_vote(
     State(state): State<ServerState>,
     Json(req): Json<VoteRequest<u64>>,
 ) -> impl IntoResponse {
-    match state.raft.vote(req).await {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
-    }
+    raft_rpc_response(state.raft.vote(req).await)
 }
 
 async fn handle_install_snapshot(
     State(state): State<ServerState>,
     Json(req): Json<InstallSnapshotRequest<SqlRaftTypeConfig>>,
 ) -> impl IntoResponse {
-    match state.raft.install_snapshot(req).await {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
-    }
+    raft_rpc_response(state.raft.install_snapshot(req).await)
 }
 
 async fn handle_metrics(State(state): State<ServerState>) -> impl IntoResponse {

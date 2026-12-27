@@ -257,6 +257,46 @@ impl SimNetwork {
         }
     }
 
+    async fn transmit_frame(
+        &self,
+        from: u64,
+        to: u64,
+        mut encoded: Vec<u8>,
+        faults: SimFaultConfig,
+        drop_label: &str,
+    ) -> Result<crate::sql::raft::transport::DecodedFrame, DBError> {
+        if self.is_blocked(from, to) {
+            {
+                let mut state = lock_unpoisoned(&self.inner.state);
+                state.metrics.partition_blocked =
+                    state.metrics.partition_blocked.saturating_add(1);
+            }
+            SimRuntime::sleep(Duration::from_millis(faults.min_latency_ms)).await;
+            return Err(DBError::StorageError(
+                "sim network partition blocked link".to_string(),
+            ));
+        }
+
+        let delay = self
+            .inner
+            .core
+            .gen_range_u64(faults.min_latency_ms, faults.max_latency_ms);
+        SimRuntime::sleep(Duration::from_millis(delay)).await;
+
+        let active_faults = self.current_faults();
+        if self.should_inject(active_faults.drop_rate_ppm) {
+            let mut state = lock_unpoisoned(&self.inner.state);
+            state.metrics.dropped = state.metrics.dropped.saturating_add(1);
+            return Err(DBError::StorageError(format!(
+                "sim network dropped {drop_label}"
+            )));
+        }
+        if self.should_inject(active_faults.corrupt_rate_ppm) {
+            return Err(self.corrupt_and_decode(&mut encoded, active_faults.max_frame_bytes));
+        }
+        decode_frame(&encoded, active_faults.max_frame_bytes)
+    }
+
     pub async fn send_rpc_frame(
         &self,
         from_node: u64,
@@ -274,88 +314,29 @@ impl SimNetwork {
             .core
             .record_trace(TRACE_NET, from_node, (to_node << 8) | (op as u64));
 
-        let mut encoded_req =
-            encode_frame(req_id, op, FLAG_OK, &payload, faults.max_frame_bytes)?;
-
-        if self.is_blocked(from_node, to_node) {
-            {
-                let mut state = lock_unpoisoned(&self.inner.state);
-                state.metrics.partition_blocked =
-                    state.metrics.partition_blocked.saturating_add(1);
-            }
-            SimRuntime::sleep(Duration::from_millis(faults.min_latency_ms)).await;
-            return Err(DBError::StorageError(
-                "sim network partition blocked link".to_string(),
-            ));
-        }
-
-        let req_delay = self
-            .inner
-            .core
-            .gen_range_u64(faults.min_latency_ms, faults.max_latency_ms);
-        SimRuntime::sleep(Duration::from_millis(req_delay)).await;
-
-        let req_faults = self.current_faults();
-        if self.should_inject(req_faults.drop_rate_ppm) {
-            let mut state = lock_unpoisoned(&self.inner.state);
-            state.metrics.dropped = state.metrics.dropped.saturating_add(1);
-            return Err(DBError::StorageError(
-                "sim network dropped request".to_string(),
-            ));
-        }
-        if self.should_inject(req_faults.corrupt_rate_ppm) {
-            return Err(self.corrupt_and_decode(&mut encoded_req, req_faults.max_frame_bytes));
-        }
-
-        let decoded_req = decode_frame(&encoded_req, req_faults.max_frame_bytes)?;
+        let encoded_req = encode_frame(req_id, op, FLAG_OK, &payload, faults.max_frame_bytes)?;
+        let decoded_req = self
+            .transmit_frame(from_node, to_node, encoded_req, faults, "request")
+            .await?;
         let Some(endpoint) = self.lookup_endpoint(to_node) else {
             return Err(DBError::StorageError(
                 "sim target node offline".to_string(),
             ));
         };
 
-        let (resp_flags, resp_payload) = dispatch_frame(&endpoint, decoded_req.op, &decoded_req.payload).await;
-
+        let (resp_flags, resp_payload) =
+            dispatch_frame(&endpoint, decoded_req.op, &decoded_req.payload).await;
         let resp_faults = self.current_faults();
-        let mut encoded_resp = encode_frame(
+        let encoded_resp = encode_frame(
             decoded_req.req_id,
             decoded_req.op,
             resp_flags,
             &resp_payload,
             resp_faults.max_frame_bytes,
         )?;
-
-        if self.is_blocked(to_node, from_node) {
-            {
-                let mut state = lock_unpoisoned(&self.inner.state);
-                state.metrics.partition_blocked =
-                    state.metrics.partition_blocked.saturating_add(1);
-            }
-            SimRuntime::sleep(Duration::from_millis(resp_faults.min_latency_ms)).await;
-            return Err(DBError::StorageError(
-                "sim network partition blocked link".to_string(),
-            ));
-        }
-
-        let resp_delay = self
-            .inner
-            .core
-            .gen_range_u64(resp_faults.min_latency_ms, resp_faults.max_latency_ms);
-        SimRuntime::sleep(Duration::from_millis(resp_delay)).await;
-
-        let post_faults = self.current_faults();
-        if self.should_inject(post_faults.drop_rate_ppm) {
-            let mut state = lock_unpoisoned(&self.inner.state);
-            state.metrics.dropped = state.metrics.dropped.saturating_add(1);
-            return Err(DBError::StorageError(
-                "sim network dropped response".to_string(),
-            ));
-        }
-        if self.should_inject(post_faults.corrupt_rate_ppm) {
-            return Err(self.corrupt_and_decode(&mut encoded_resp, post_faults.max_frame_bytes));
-        }
-
-        let decoded_resp = decode_frame(&encoded_resp, post_faults.max_frame_bytes)?;
+        let decoded_resp = self
+            .transmit_frame(to_node, from_node, encoded_resp, resp_faults, "response")
+            .await?;
         if decoded_resp.flags == FLAG_ERR {
             return Err(DBError::StorageError(
                 String::from_utf8_lossy(&decoded_resp.payload).into_owned(),
@@ -411,40 +392,25 @@ impl SimNetwork {
 
 async fn dispatch_frame(endpoint: &SimEndpoint, op: RpcOp, payload: &[u8]) -> (u8, Vec<u8>) {
     match op {
-        RpcOp::AppendEntries => {
-            let req = match bincode::deserialize::<AppendEntriesRequest<SimRaftTypeConfig>>(payload)
-            {
-                Ok(req) => req,
-                Err(err) => return (FLAG_ERR, err.to_string().into_bytes()),
-            };
-            encode_bincode_result(endpoint.raft.append_entries(req).await)
-        }
-        RpcOp::Vote => {
-            let req = match bincode::deserialize::<VoteRequest<u64>>(payload) {
-                Ok(req) => req,
-                Err(err) => return (FLAG_ERR, err.to_string().into_bytes()),
-            };
-            encode_bincode_result(endpoint.raft.vote(req).await)
-        }
-        RpcOp::InstallSnapshot => {
-            let req =
-                match bincode::deserialize::<InstallSnapshotRequest<SimRaftTypeConfig>>(payload) {
-                    Ok(req) => req,
-                    Err(err) => return (FLAG_ERR, err.to_string().into_bytes()),
-                };
-            encode_bincode_result(endpoint.raft.install_snapshot(req).await)
-        }
-        RpcOp::Forward => {
-            let req = match bincode::deserialize::<ForwardRequest>(payload) {
-                Ok(req) => req,
-                Err(err) => return (FLAG_ERR, err.to_string().into_bytes()),
-            };
-            let resp = (endpoint.forward_handler)(req).await;
-            match bincode::serialize(&resp) {
-                Ok(bytes) => (FLAG_OK, bytes),
-                Err(err) => (FLAG_ERR, err.to_string().into_bytes()),
+        RpcOp::AppendEntries => match bincode::deserialize(payload) {
+            Ok(req) => encode_bincode_result(endpoint.raft.append_entries(req).await),
+            Err(err) => (FLAG_ERR, err.to_string().into_bytes()),
+        },
+        RpcOp::Vote => match bincode::deserialize(payload) {
+            Ok(req) => encode_bincode_result(endpoint.raft.vote(req).await),
+            Err(err) => (FLAG_ERR, err.to_string().into_bytes()),
+        },
+        RpcOp::InstallSnapshot => match bincode::deserialize(payload) {
+            Ok(req) => encode_bincode_result(endpoint.raft.install_snapshot(req).await),
+            Err(err) => (FLAG_ERR, err.to_string().into_bytes()),
+        },
+        RpcOp::Forward => match bincode::deserialize::<ForwardRequest>(payload) {
+            Ok(req) => {
+                let resp = (endpoint.forward_handler)(req).await;
+                encode_bincode_result(Ok::<_, std::convert::Infallible>(resp))
             }
-        }
+            Err(err) => (FLAG_ERR, err.to_string().into_bytes()),
+        },
     }
 }
 

@@ -190,11 +190,10 @@ fn parse_timestamp_utc_micros(raw: &str) -> Result<i64, DBError> {
             return Ok(dt.with_timezone(&Utc).timestamp_micros());
         }
     }
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f") {
-        return Ok(ndt.and_utc().timestamp_micros());
-    }
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f") {
-        return Ok(ndt.and_utc().timestamp_micros());
+    for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(raw, fmt) {
+            return Ok(ndt.and_utc().timestamp_micros());
+        }
     }
     if let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
         && let Some(ndt) = date.and_hms_opt(0, 0, 0)
@@ -317,10 +316,7 @@ impl TableSchema {
             out.push(col.data_type.tag());
             out.push(u8::from(col.nullable));
         }
-        write_len(&mut out, self.primary_key.len())?;
-        for col_name in &self.primary_key {
-            write_string(&mut out, col_name)?;
-        }
+        write_strings(&mut out, &self.primary_key)?;
         match &self.partition_strategy {
             None => out.push(0),
             Some(PartitionStrategy::Range { column }) => {
@@ -363,10 +359,7 @@ impl TableSchema {
             write_len(&mut out, self.indexes.len())?;
             for index in &self.indexes {
                 write_string(&mut out, &index.name)?;
-                write_len(&mut out, index.columns.len())?;
-                for col_name in &index.columns {
-                    write_string(&mut out, col_name)?;
-                }
+                write_strings(&mut out, &index.columns)?;
                 write_len(&mut out, index.partition_files.len())?;
                 for (&data_file_id, &index_file_id) in &index.partition_files {
                     write_u64(&mut out, data_file_id);
@@ -387,23 +380,14 @@ impl TableSchema {
         }
         let name = reader.read_string()?;
         let schema_version = reader.read_u32()?;
-        let col_count = reader.read_count(3)?;
-        let mut columns = Vec::with_capacity(col_count);
-        for _ in 0..col_count {
-            let col_name = reader.read_string()?;
-            let data_type = SqlType::from_tag(reader.read_u8()?)?;
-            let nullable = reader.read_bool()?;
-            columns.push(ColumnDef {
-                name: col_name,
-                data_type,
-                nullable,
-            });
-        }
-        let pk_count = reader.read_count(4)?;
-        let mut primary_key = Vec::with_capacity(pk_count);
-        for _ in 0..pk_count {
-            primary_key.push(reader.read_string()?);
-        }
+        let columns = reader.read_vec(3, |r| {
+            Ok(ColumnDef {
+                name: r.read_string()?,
+                data_type: SqlType::from_tag(r.read_u8()?)?,
+                nullable: r.read_bool()?,
+            })
+        })?;
+        let primary_key = reader.read_strings()?;
         let partition_strategy = match reader.read_u8()? {
             0 => None,
             1 => Some(PartitionStrategy::Range {
@@ -427,24 +411,17 @@ impl TableSchema {
                 )));
             }
         };
-        let part_count = reader.read_count(13)?;
-        let mut partitions = Vec::with_capacity(part_count);
-        for _ in 0..part_count {
-            let part_name = reader.read_string()?;
-            let file_id = reader.read_u64()?;
-            let bound = match reader.read_u8()? {
+        let partitions = reader.read_vec(13, |r| {
+            let part_name = r.read_string()?;
+            let file_id = r.read_u64()?;
+            let bound = match r.read_u8()? {
                 1 => PartitionBound::Range {
-                    from: read_range_bound(&mut reader)?,
-                    to: read_range_bound(&mut reader)?,
+                    from: read_range_bound(r)?,
+                    to: read_range_bound(r)?,
                 },
-                2 => {
-                    let value_count = reader.read_count(1)?;
-                    let mut values = Vec::with_capacity(value_count);
-                    for _ in 0..value_count {
-                        values.push(read_value(&mut reader)?);
-                    }
-                    PartitionBound::List { values }
-                }
+                2 => PartitionBound::List {
+                    values: r.read_vec(1, read_value)?,
+                },
                 3 => PartitionBound::Default,
                 tag => {
                     return Err(DBError::Corrupted(format!(
@@ -452,36 +429,29 @@ impl TableSchema {
                     )));
                 }
             };
-            partitions.push(PartitionInfo {
+            Ok(PartitionInfo {
                 name: part_name,
                 file_id,
                 bound,
-            });
-        }
+            })
+        })?;
         let indexes = if version == SCHEMA_CODEC_VERSION_V2 {
-            let index_count = reader.read_count(12)?;
-            let mut decoded_indexes = Vec::with_capacity(index_count);
-            for _ in 0..index_count {
-                let index_name = reader.read_string()?;
-                let col_count = reader.read_count(4)?;
-                let mut columns = Vec::with_capacity(col_count);
-                for _ in 0..col_count {
-                    columns.push(reader.read_string()?);
-                }
-                let map_count = reader.read_count(16)?;
+            reader.read_vec(12, |r| {
+                let index_name = r.read_string()?;
+                let columns = r.read_strings()?;
+                let map_count = r.read_count(16)?;
                 let mut partition_files = BTreeMap::new();
                 for _ in 0..map_count {
-                    let data_file_id = reader.read_u64()?;
-                    let index_file_id = reader.read_u64()?;
+                    let data_file_id = r.read_u64()?;
+                    let index_file_id = r.read_u64()?;
                     partition_files.insert(data_file_id, index_file_id);
                 }
-                decoded_indexes.push(IndexDef {
+                Ok(IndexDef {
                     name: index_name,
                     columns,
                     partition_files,
-                });
-            }
-            decoded_indexes
+                })
+            })?
         } else {
             Vec::new()
         };
@@ -664,6 +634,14 @@ fn write_string(out: &mut Vec<u8>, s: &str) -> Result<(), DBError> {
     write_bytes(out, s.as_bytes())
 }
 
+fn write_strings(out: &mut Vec<u8>, values: &[String]) -> Result<(), DBError> {
+    write_len(out, values.len())?;
+    for s in values {
+        write_string(out, s)?;
+    }
+    Ok(())
+}
+
 fn write_range_bound(out: &mut Vec<u8>, bound: &RangeBoundValue) -> Result<(), DBError> {
     match bound {
         RangeBoundValue::MinValue => out.push(0),
@@ -830,6 +808,23 @@ impl<'a> ByteReader<'a> {
             .map_err(|err| DBError::Corrupted(format!("invalid utf-8 string: {err}")))
     }
 
+    fn read_vec<T>(
+        &mut self,
+        min_item_bytes: usize,
+        mut read_item: impl FnMut(&mut Self) -> Result<T, DBError>,
+    ) -> Result<Vec<T>, DBError> {
+        let count = self.read_count(min_item_bytes)?;
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            items.push(read_item(self)?);
+        }
+        Ok(items)
+    }
+
+    fn read_strings(&mut self) -> Result<Vec<String>, DBError> {
+        self.read_vec(4, Self::read_string)
+    }
+
     fn finish(&self) -> Result<(), DBError> {
         if self.pos != self.bytes.len() {
             return Err(DBError::Corrupted(format!(
@@ -845,46 +840,32 @@ impl<'a> ByteReader<'a> {
 mod tests {
     use super::*;
 
+    fn col(name: &str, data_type: SqlType, nullable: bool) -> ColumnDef {
+        ColumnDef {
+            name: name.to_string(),
+            data_type,
+            nullable,
+        }
+    }
+
+    fn assert_strictly_increasing(items: &[Vec<u8>]) {
+        for pair in items.windows(2) {
+            assert!(pair[0] < pair[1]);
+        }
+    }
+
     fn sample_schema() -> TableSchema {
         TableSchema {
             name: "events".to_string(),
             schema_version: 3,
             columns: vec![
-                ColumnDef {
-                    name: "id".to_string(),
-                    data_type: SqlType::BigInt,
-                    nullable: false,
-                },
-                ColumnDef {
-                    name: "bucket".to_string(),
-                    data_type: SqlType::Int,
-                    nullable: false,
-                },
-                ColumnDef {
-                    name: "score".to_string(),
-                    data_type: SqlType::Double,
-                    nullable: true,
-                },
-                ColumnDef {
-                    name: "active".to_string(),
-                    data_type: SqlType::Boolean,
-                    nullable: false,
-                },
-                ColumnDef {
-                    name: "tag".to_string(),
-                    data_type: SqlType::Text,
-                    nullable: true,
-                },
-                ColumnDef {
-                    name: "payload".to_string(),
-                    data_type: SqlType::Blob,
-                    nullable: true,
-                },
-                ColumnDef {
-                    name: "ts".to_string(),
-                    data_type: SqlType::Timestamp,
-                    nullable: false,
-                },
+                col("id", SqlType::BigInt, false),
+                col("bucket", SqlType::Int, false),
+                col("score", SqlType::Double, true),
+                col("active", SqlType::Boolean, false),
+                col("tag", SqlType::Text, true),
+                col("payload", SqlType::Blob, true),
+                col("ts", SqlType::Timestamp, false),
             ],
             primary_key: vec!["bucket".to_string(), "id".to_string()],
             partition_strategy: Some(PartitionStrategy::Range {
@@ -912,39 +893,31 @@ mod tests {
 
     #[test]
     fn key_ordering_signed_ints_and_composite_escaped_text() {
-        let ints = [i32::MIN, -100, -1, 0, 1, 100, i32::MAX];
-        let encoded_ints: Vec<Vec<u8>> = ints
-            .iter()
-            .map(|&v| KeyCodec::encode_key(&[SqlValue::Int(v)]).unwrap())
+        let encoded_ints: Vec<Vec<u8>> = [i32::MIN, -100, -1, 0, 1, 100, i32::MAX]
+            .into_iter()
+            .map(|v| KeyCodec::encode_key(&[SqlValue::Int(v)]).unwrap())
             .collect();
-        for pair in encoded_ints.windows(2) {
-            assert!(pair[0] < pair[1]);
-        }
+        assert_strictly_increasing(&encoded_ints);
 
-        let bigints = [i64::MIN, -1, 0, 1, i64::MAX];
-        let encoded_bigints: Vec<Vec<u8>> = bigints
-            .iter()
-            .map(|&v| KeyCodec::encode_key(&[SqlValue::BigInt(v)]).unwrap())
+        let encoded_bigints: Vec<Vec<u8>> = [i64::MIN, -1, 0, 1, i64::MAX]
+            .into_iter()
+            .map(|v| KeyCodec::encode_key(&[SqlValue::BigInt(v)]).unwrap())
             .collect();
-        for pair in encoded_bigints.windows(2) {
-            assert!(pair[0] < pair[1]);
-        }
+        assert_strictly_increasing(&encoded_bigints);
 
         let composite = [
-            (SqlValue::Text("a".to_string()), SqlValue::Int(-1)),
-            (SqlValue::Text("a".to_string()), SqlValue::Int(0)),
-            (SqlValue::Text("a\0".to_string()), SqlValue::Int(-10)),
-            (SqlValue::Text("a\0b".to_string()), SqlValue::Int(0)),
-            (SqlValue::Text("a\x01".to_string()), SqlValue::Int(-5)),
-            (SqlValue::Text("ab".to_string()), SqlValue::Int(0)),
+            ("a", -1),
+            ("a", 0),
+            ("a\0", -10),
+            ("a\0b", 0),
+            ("a\x01", -5),
+            ("ab", 0),
         ];
         let encoded_composite: Vec<Vec<u8>> = composite
-            .iter()
-            .map(|(a, b)| KeyCodec::encode_key(&[a.clone(), b.clone()]).unwrap())
+            .into_iter()
+            .map(|(a, b)| KeyCodec::encode_key(&[SqlValue::Text(a.to_string()), SqlValue::Int(b)]).unwrap())
             .collect();
-        for pair in encoded_composite.windows(2) {
-            assert!(pair[0] < pair[1]);
-        }
+        assert_strictly_increasing(&encoded_composite);
 
         assert!(KeyCodec::encode_key(&[SqlValue::Double(1.0)]).is_err());
         assert!(KeyCodec::encode_key(&[SqlValue::Null]).is_err());
@@ -981,13 +954,19 @@ mod tests {
         };
         assert_eq!(offset, SqlValue::Timestamp(base_us + 500_000));
 
-        assert!(coerce_literal(&LiteralExpr::String("12".to_string()), SqlType::Int).is_err());
-        assert!(coerce_literal(&LiteralExpr::Int(12), SqlType::Text).is_err());
-        assert!(coerce_literal(&LiteralExpr::Boolean(true), SqlType::Int).is_err());
-        assert!(coerce_literal(&LiteralExpr::Float(f64::NAN), SqlType::Double).is_err());
-        assert!(coerce_literal(&LiteralExpr::Float(f64::INFINITY), SqlType::Double).is_err());
-        assert!(coerce_literal(&LiteralExpr::Int(i64::MAX as i128 + 1), SqlType::BigInt).is_err());
-        assert!(coerce_literal(&LiteralExpr::Int(i32::MAX as i128 + 1), SqlType::Int).is_err());
+        let invalid = [
+            (LiteralExpr::String("12".to_string()), SqlType::Int),
+            (LiteralExpr::Int(12), SqlType::Text),
+            (LiteralExpr::Boolean(true), SqlType::Int),
+            (LiteralExpr::Float(f64::NAN), SqlType::Double),
+            (LiteralExpr::Float(f64::INFINITY), SqlType::Double),
+            (LiteralExpr::Int(i64::MAX as i128 + 1), SqlType::BigInt),
+            (LiteralExpr::Int(i32::MAX as i128 + 1), SqlType::Int),
+            (LiteralExpr::String("not-a-date".to_string()), SqlType::Timestamp),
+        ];
+        for (lit, ty) in invalid {
+            assert!(coerce_literal(&lit, ty).is_err());
+        }
         assert_eq!(
             coerce_literal(&LiteralExpr::Int(7), SqlType::Double).unwrap(),
             SqlValue::Double(7.0)
@@ -995,13 +974,6 @@ mod tests {
         assert_eq!(
             coerce_literal(&LiteralExpr::Null, SqlType::Int).unwrap(),
             SqlValue::Null
-        );
-        assert!(
-            coerce_literal(
-                &LiteralExpr::String("not-a-date".to_string()),
-                SqlType::Timestamp
-            )
-            .is_err()
         );
     }
 
@@ -1012,14 +984,9 @@ mod tests {
         assert_eq!(TableSchema::decode(&encoded_schema).unwrap(), schema);
         let mut bad_schema = encoded_schema.clone();
         bad_schema.push(0);
-        assert!(matches!(
-            TableSchema::decode(&bad_schema),
-            Err(DBError::Corrupted(_))
-        ));
-        assert!(matches!(
-            TableSchema::decode(&encoded_schema[..encoded_schema.len() - 1]),
-            Err(DBError::Corrupted(_))
-        ));
+        for raw in [bad_schema.as_slice(), &encoded_schema[..encoded_schema.len() - 1]] {
+            assert!(matches!(TableSchema::decode(raw), Err(DBError::Corrupted(_))));
+        }
 
         let row = vec![
             SqlValue::BigInt(42),
@@ -1033,34 +1000,24 @@ mod tests {
         let encoded = RowCodec::encode_row(schema.schema_version, &row).unwrap();
         assert_eq!(RowCodec::decode_row(&schema, &encoded).unwrap(), row);
 
-        let wrong_version = RowCodec::encode_row(schema.schema_version + 1, &row).unwrap();
-        assert!(matches!(
-            RowCodec::decode_row(&schema, &wrong_version),
-            Err(DBError::Corrupted(_))
-        ));
-
         let mut null_in_non_null = row.clone();
         null_in_non_null[0] = SqlValue::Null;
-        let encoded_null = RowCodec::encode_row(schema.schema_version, &null_in_non_null).unwrap();
-        assert!(matches!(
-            RowCodec::decode_row(&schema, &encoded_null),
-            Err(DBError::Corrupted(_))
-        ));
-
         let mut wrong_type = row.clone();
         wrong_type[1] = SqlValue::BigInt(-7);
-        let encoded_type = RowCodec::encode_row(schema.schema_version, &wrong_type).unwrap();
-        assert!(matches!(
-            RowCodec::decode_row(&schema, &encoded_type),
-            Err(DBError::Corrupted(_))
-        ));
-
         let mut trailing = encoded.clone();
         trailing.push(0x99);
-        assert!(matches!(
-            RowCodec::decode_row(&schema, &trailing),
-            Err(DBError::Corrupted(_))
-        ));
+        let invalid_rows = [
+            RowCodec::encode_row(schema.schema_version + 1, &row).unwrap(),
+            RowCodec::encode_row(schema.schema_version, &null_in_non_null).unwrap(),
+            RowCodec::encode_row(schema.schema_version, &wrong_type).unwrap(),
+            trailing,
+        ];
+        for raw in &invalid_rows {
+            assert!(matches!(
+                RowCodec::decode_row(&schema, raw),
+                Err(DBError::Corrupted(_))
+            ));
+        }
     }
 
     #[test]

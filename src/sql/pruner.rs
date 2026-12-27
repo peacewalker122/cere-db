@@ -260,6 +260,14 @@ pub fn eval_predicate(
     Ok(matches!(eval_3vl(schema, row, predicate)?, Some(true)))
 }
 
+fn and_3vl(l: Option<bool>, r: Option<bool>) -> Option<bool> {
+    match (l, r) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
 fn eval_3vl(
     schema: &TableSchema,
     row: &[SqlValue],
@@ -268,15 +276,10 @@ fn eval_3vl(
     match predicate {
         Predicate::BoolLiteral(b) => Ok(Some(*b)),
         Predicate::Not(inner) => Ok(eval_3vl(schema, row, inner)?.map(|v| !v)),
-        Predicate::And(left, right) => {
-            let l = eval_3vl(schema, row, left)?;
-            let r = eval_3vl(schema, row, right)?;
-            Ok(match (l, r) {
-                (Some(false), _) | (_, Some(false)) => Some(false),
-                (Some(true), Some(true)) => Some(true),
-                _ => None,
-            })
-        }
+        Predicate::And(left, right) => Ok(and_3vl(
+            eval_3vl(schema, row, left)?,
+            eval_3vl(schema, row, right)?,
+        )),
         Predicate::Or(left, right) => {
             let l = eval_3vl(schema, row, left)?;
             let r = eval_3vl(schema, row, right)?;
@@ -305,13 +308,10 @@ fn eval_3vl(
             let (idx, col) = require_column_with_index(schema, column)?;
             let low_val = coerce_literal(low, col.data_type)?;
             let high_val = coerce_literal(high, col.data_type)?;
-            let ge_low = eval_compare(&row[idx], CompareOp::GtEq, &low_val);
-            let le_high = eval_compare(&row[idx], CompareOp::LtEq, &high_val);
-            let inside = match (ge_low, le_high) {
-                (Some(false), _) | (_, Some(false)) => Some(false),
-                (Some(true), Some(true)) => Some(true),
-                _ => None,
-            };
+            let inside = and_3vl(
+                eval_compare(&row[idx], CompareOp::GtEq, &low_val),
+                eval_compare(&row[idx], CompareOp::LtEq, &high_val),
+            );
             Ok(if *negated { inside.map(|v| !v) } else { inside })
         }
         Predicate::InList {
@@ -719,7 +719,7 @@ impl ValueInterval {
             return vec![self.clone()];
         }
         let mut out = Vec::new();
-        if let Some(left_end) = invert_lower_bound(&cut.start) {
+        if let Some(left_end) = invert_bound(&cut.start) {
             let left = Self {
                 start: self.start.clone(),
                 end: left_end,
@@ -728,7 +728,7 @@ impl ValueInterval {
                 out.push(left);
             }
         }
-        if let Some(right_start) = invert_upper_bound(&cut.end) {
+        if let Some(right_start) = invert_bound(&cut.end) {
             let right = Self {
                 start: right_start,
                 end: self.end.clone(),
@@ -767,7 +767,7 @@ fn bounds_touch(left_end: &Bound<SqlValue>, right_start: &Bound<SqlValue>, col_t
     }
 }
 
-fn invert_lower_bound(bound: &Bound<SqlValue>) -> Option<Bound<SqlValue>> {
+fn invert_bound(bound: &Bound<SqlValue>) -> Option<Bound<SqlValue>> {
     match bound {
         Bound::Unbounded => None,
         Bound::Included(v) => Some(Bound::Excluded(v.clone())),
@@ -775,147 +775,59 @@ fn invert_lower_bound(bound: &Bound<SqlValue>) -> Option<Bound<SqlValue>> {
     }
 }
 
-fn invert_upper_bound(bound: &Bound<SqlValue>) -> Option<Bound<SqlValue>> {
-    match bound {
-        Bound::Unbounded => None,
-        Bound::Included(v) => Some(Bound::Excluded(v.clone())),
-        Bound::Excluded(v) => Some(Bound::Included(v.clone())),
+fn cmp_lower_bound(a: &Bound<SqlValue>, b: &Bound<SqlValue>) -> Ordering {
+    match (a, b) {
+        (Bound::Unbounded, Bound::Unbounded) => Ordering::Equal,
+        (Bound::Unbounded, _) => Ordering::Less,
+        (_, Bound::Unbounded) => Ordering::Greater,
+        (Bound::Included(va), Bound::Included(vb))
+        | (Bound::Excluded(va), Bound::Excluded(vb)) => cmp_values(va, vb),
+        (Bound::Included(va), Bound::Excluded(vb)) => cmp_values(va, vb).then(Ordering::Less),
+        (Bound::Excluded(va), Bound::Included(vb)) => cmp_values(va, vb).then(Ordering::Greater),
+    }
+}
+
+fn cmp_upper_bound(a: &Bound<SqlValue>, b: &Bound<SqlValue>) -> Ordering {
+    match (a, b) {
+        (Bound::Unbounded, Bound::Unbounded) => Ordering::Equal,
+        (Bound::Unbounded, _) => Ordering::Greater,
+        (_, Bound::Unbounded) => Ordering::Less,
+        (Bound::Included(va), Bound::Included(vb))
+        | (Bound::Excluded(va), Bound::Excluded(vb)) => cmp_values(va, vb),
+        (Bound::Included(va), Bound::Excluded(vb)) => cmp_values(va, vb).then(Ordering::Greater),
+        (Bound::Excluded(va), Bound::Included(vb)) => cmp_values(va, vb).then(Ordering::Less),
     }
 }
 
 fn max_lower_bound(a: &Bound<SqlValue>, b: &Bound<SqlValue>) -> Bound<SqlValue> {
-    match (a, b) {
-        (Bound::Unbounded, other) | (other, Bound::Unbounded) => other.clone(),
-        (Bound::Included(va), Bound::Included(vb)) => {
-            if cmp_values(va, vb) == Ordering::Less {
-                b.clone()
-            } else {
-                a.clone()
-            }
-        }
-        (Bound::Excluded(va), Bound::Excluded(vb)) => {
-            if cmp_values(va, vb) == Ordering::Less {
-                b.clone()
-            } else {
-                a.clone()
-            }
-        }
-        (Bound::Included(va), Bound::Excluded(vb)) => {
-            if cmp_values(va, vb) == Ordering::Greater {
-                a.clone()
-            } else {
-                b.clone()
-            }
-        }
-        (Bound::Excluded(va), Bound::Included(vb)) => {
-            if cmp_values(va, vb) == Ordering::Less {
-                b.clone()
-            } else {
-                a.clone()
-            }
-        }
+    if cmp_lower_bound(a, b) == Ordering::Less {
+        b.clone()
+    } else {
+        a.clone()
     }
 }
 
 fn min_lower_bound(a: &Bound<SqlValue>, b: &Bound<SqlValue>) -> Bound<SqlValue> {
-    match (a, b) {
-        (Bound::Unbounded, _) | (_, Bound::Unbounded) => Bound::Unbounded,
-        (Bound::Included(va), Bound::Included(vb)) => {
-            if cmp_values(va, vb) == Ordering::Greater {
-                b.clone()
-            } else {
-                a.clone()
-            }
-        }
-        (Bound::Excluded(va), Bound::Excluded(vb)) => {
-            if cmp_values(va, vb) == Ordering::Greater {
-                b.clone()
-            } else {
-                a.clone()
-            }
-        }
-        (Bound::Included(va), Bound::Excluded(vb)) => {
-            if cmp_values(va, vb) == Ordering::Greater {
-                b.clone()
-            } else {
-                a.clone()
-            }
-        }
-        (Bound::Excluded(va), Bound::Included(vb)) => {
-            if cmp_values(va, vb) == Ordering::Less {
-                a.clone()
-            } else {
-                b.clone()
-            }
-        }
+    if cmp_lower_bound(a, b) == Ordering::Greater {
+        b.clone()
+    } else {
+        a.clone()
     }
 }
 
 fn min_upper_bound(a: &Bound<SqlValue>, b: &Bound<SqlValue>) -> Bound<SqlValue> {
-    match (a, b) {
-        (Bound::Unbounded, other) | (other, Bound::Unbounded) => other.clone(),
-        (Bound::Included(va), Bound::Included(vb)) => {
-            if cmp_values(va, vb) == Ordering::Greater {
-                b.clone()
-            } else {
-                a.clone()
-            }
-        }
-        (Bound::Excluded(va), Bound::Excluded(vb)) => {
-            if cmp_values(va, vb) == Ordering::Greater {
-                b.clone()
-            } else {
-                a.clone()
-            }
-        }
-        (Bound::Included(va), Bound::Excluded(vb)) => {
-            if cmp_values(va, vb) == Ordering::Less {
-                a.clone()
-            } else {
-                b.clone()
-            }
-        }
-        (Bound::Excluded(va), Bound::Included(vb)) => {
-            if cmp_values(va, vb) == Ordering::Greater {
-                b.clone()
-            } else {
-                a.clone()
-            }
-        }
+    if cmp_upper_bound(a, b) == Ordering::Greater {
+        b.clone()
+    } else {
+        a.clone()
     }
 }
 
 fn max_upper_bound(a: &Bound<SqlValue>, b: &Bound<SqlValue>) -> Bound<SqlValue> {
-    match (a, b) {
-        (Bound::Unbounded, _) | (_, Bound::Unbounded) => Bound::Unbounded,
-        (Bound::Included(va), Bound::Included(vb)) => {
-            if cmp_values(va, vb) == Ordering::Less {
-                b.clone()
-            } else {
-                a.clone()
-            }
-        }
-        (Bound::Excluded(va), Bound::Excluded(vb)) => {
-            if cmp_values(va, vb) == Ordering::Less {
-                b.clone()
-            } else {
-                a.clone()
-            }
-        }
-        (Bound::Included(va), Bound::Excluded(vb)) => {
-            if cmp_values(va, vb) == Ordering::Less {
-                b.clone()
-            } else {
-                a.clone()
-            }
-        }
-        (Bound::Excluded(va), Bound::Included(vb)) => {
-            if cmp_values(va, vb) == Ordering::Greater {
-                a.clone()
-            } else {
-                b.clone()
-            }
-        }
+    if cmp_upper_bound(a, b) == Ordering::Less {
+        b.clone()
+    } else {
+        a.clone()
     }
 }
 
@@ -946,17 +858,8 @@ impl KeyDomain {
 
     fn normalize(mut self, col_type: SqlType) -> Self {
         self.intervals.retain(|iv| !iv.is_empty(col_type));
-        self.intervals.sort_by(|a, b| match (&a.start, &b.start) {
-            (Bound::Unbounded, Bound::Unbounded) => Ordering::Equal,
-            (Bound::Unbounded, _) => Ordering::Less,
-            (_, Bound::Unbounded) => Ordering::Greater,
-            (Bound::Included(va), Bound::Included(vb))
-            | (Bound::Excluded(va), Bound::Excluded(vb)) => cmp_values(va, vb),
-            (Bound::Included(va), Bound::Excluded(vb)) => cmp_values(va, vb).then(Ordering::Less),
-            (Bound::Excluded(va), Bound::Included(vb)) => {
-                cmp_values(va, vb).then(Ordering::Greater)
-            }
-        });
+        self.intervals
+            .sort_by(|a, b| cmp_lower_bound(&a.start, &b.start));
         let mut merged: Vec<ValueInterval> = Vec::with_capacity(self.intervals.len());
         for iv in self.intervals {
             if let Some(last) = merged.last_mut()
@@ -1127,6 +1030,20 @@ struct ColumnKeyBounds {
     conflicting_eq: bool,
 }
 
+fn tighten_upper(slot: &mut Option<Bound<SqlValue>>, bound: Bound<SqlValue>) {
+    *slot = Some(match slot.as_ref() {
+        Some(existing) => min_upper_bound(existing, &bound),
+        None => bound,
+    });
+}
+
+fn tighten_lower(slot: &mut Option<Bound<SqlValue>>, bound: Bound<SqlValue>) {
+    *slot = Some(match slot.as_ref() {
+        Some(existing) => max_lower_bound(existing, &bound),
+        None => bound,
+    });
+}
+
 fn collect_top_level_bounds<'a>(
     nnf: &'a Nnf,
     out: &mut BTreeMap<&'a str, ColumnKeyBounds>,
@@ -1148,34 +1065,10 @@ fn collect_top_level_bounds<'a>(
                         entry.eq = Some(value.clone());
                     }
                 }
-                CompareOp::Lt => {
-                    let bound = Bound::Excluded(value.clone());
-                    entry.upper = Some(match &entry.upper {
-                        Some(existing) => min_upper_bound(existing, &bound),
-                        None => bound,
-                    });
-                }
-                CompareOp::LtEq => {
-                    let bound = Bound::Included(value.clone());
-                    entry.upper = Some(match &entry.upper {
-                        Some(existing) => min_upper_bound(existing, &bound),
-                        None => bound,
-                    });
-                }
-                CompareOp::Gt => {
-                    let bound = Bound::Excluded(value.clone());
-                    entry.lower = Some(match &entry.lower {
-                        Some(existing) => max_lower_bound(existing, &bound),
-                        None => bound,
-                    });
-                }
-                CompareOp::GtEq => {
-                    let bound = Bound::Included(value.clone());
-                    entry.lower = Some(match &entry.lower {
-                        Some(existing) => max_lower_bound(existing, &bound),
-                        None => bound,
-                    });
-                }
+                CompareOp::Lt => tighten_upper(&mut entry.upper, Bound::Excluded(value.clone())),
+                CompareOp::LtEq => tighten_upper(&mut entry.upper, Bound::Included(value.clone())),
+                CompareOp::Gt => tighten_lower(&mut entry.lower, Bound::Excluded(value.clone())),
+                CompareOp::GtEq => tighten_lower(&mut entry.lower, Bound::Included(value.clone())),
                 CompareOp::NotEq => {}
             }
         }
@@ -1183,22 +1076,18 @@ fn collect_top_level_bounds<'a>(
     }
 }
 
-fn extract_pk_access(schema: &TableSchema, nnf: &Nnf) -> Result<ScanAccess, DBError> {
-    if schema.primary_key.is_empty() {
-        return Ok(ScanAccess::FullScan);
-    }
-    let mut bounds_by_col = BTreeMap::new();
-    collect_top_level_bounds(nnf, &mut bounds_by_col);
-
+fn extract_eq_prefix(
+    schema: &TableSchema,
+    key_cols: &[String],
+    bounds_by_col: &BTreeMap<&str, ColumnKeyBounds>,
+) -> Option<Vec<SqlValue>> {
     let mut eq_values = Vec::new();
-    for pk_col in &schema.primary_key {
-        let Some(col_def) = schema.column(pk_col) else {
-            return Ok(ScanAccess::FullScan);
-        };
+    for col_name in key_cols {
+        let col_def = schema.column(col_name)?;
         if col_def.data_type == SqlType::Double {
             break;
         }
-        match bounds_by_col.get(pk_col.as_str()) {
+        match bounds_by_col.get(col_name.as_str()) {
             Some(cb) if !cb.conflicting_eq => {
                 if let Some(eq_val) = &cb.eq {
                     eq_values.push(eq_val.clone());
@@ -1209,26 +1098,121 @@ fn extract_pk_access(schema: &TableSchema, nnf: &Nnf) -> Result<ScanAccess, DBEr
             _ => break,
         }
     }
+    Some(eq_values)
+}
 
+fn next_col_bounds<'a>(
+    schema: &TableSchema,
+    key_cols: &[String],
+    eq_len: usize,
+    bounds_by_col: &'a BTreeMap<&str, ColumnKeyBounds>,
+) -> Option<&'a ColumnKeyBounds> {
+    let next_col = key_cols.get(eq_len)?;
+    let col_def = schema.column(next_col)?;
+    if col_def.data_type == SqlType::Double {
+        return None;
+    }
+    bounds_by_col.get(next_col.as_str())
+}
+
+fn order_matches_key_suffix(
+    schema: &TableSchema,
+    key_cols: &[String],
+    eq_len: usize,
+    order_by: &[(usize, bool, bool)],
+) -> bool {
+    !order_by.is_empty()
+        && order_by.len() <= key_cols.len().saturating_sub(eq_len)
+        && order_by.iter().enumerate().all(|(offset, &(col_idx, asc, _))| {
+            asc && schema
+                .columns
+                .get(col_idx)
+                .map(|c| c.name.as_str() == key_cols[eq_len + offset].as_str())
+                .unwrap_or(false)
+        })
+}
+
+fn prefix_upper_bound(eq_len: usize, prefix_bytes: &[u8]) -> Bound<Vec<u8>> {
+    if eq_len == 0 {
+        Bound::Unbounded
+    } else {
+        KeyCodec::encode_prefix_upper_bound(prefix_bytes)
+            .map_or(Bound::Unbounded, Bound::Excluded)
+    }
+}
+
+fn encode_range_bounds(
+    eq_values: &[SqlValue],
+    prefix_bytes: &[u8],
+    next_lower: Option<&Bound<SqlValue>>,
+    next_upper: Option<&Bound<SqlValue>>,
+    exact_last_col: bool,
+    fallback_start_excluded: bool,
+    encode_fn: fn(&[SqlValue]) -> Result<Vec<u8>, DBError>,
+) -> Result<(Bound<Vec<u8>>, Bound<Vec<u8>>), DBError> {
+    let eq_len = eq_values.len();
+    let encode_with = |val: &SqlValue| -> Result<Vec<u8>, DBError> {
+        let mut key_vals = eq_values.to_vec();
+        key_vals.push(val.clone());
+        encode_fn(&key_vals)
+    };
+    let start = match next_lower {
+        None | Some(Bound::Unbounded) => {
+            if eq_len == 0 {
+                Bound::Unbounded
+            } else {
+                Bound::Included(prefix_bytes.to_vec())
+            }
+        }
+        Some(Bound::Included(val)) => Bound::Included(encode_with(val)?),
+        Some(Bound::Excluded(val)) => {
+            let encoded = encode_with(val)?;
+            if exact_last_col {
+                Bound::Excluded(encoded)
+            } else if let Some(upper) = KeyCodec::encode_prefix_upper_bound(&encoded) {
+                Bound::Included(upper)
+            } else if fallback_start_excluded {
+                Bound::Excluded(encoded)
+            } else {
+                Bound::Included(encoded)
+            }
+        }
+    };
+    let end = match next_upper {
+        None | Some(Bound::Unbounded) => prefix_upper_bound(eq_len, prefix_bytes),
+        Some(Bound::Excluded(val)) => Bound::Excluded(encode_with(val)?),
+        Some(Bound::Included(val)) => {
+            let encoded = encode_with(val)?;
+            if exact_last_col {
+                Bound::Included(encoded)
+            } else {
+                KeyCodec::encode_prefix_upper_bound(&encoded)
+                    .map_or(Bound::Unbounded, Bound::Excluded)
+            }
+        }
+    };
+    Ok((start, end))
+}
+
+fn extract_pk_access(schema: &TableSchema, nnf: &Nnf) -> Result<ScanAccess, DBError> {
+    if schema.primary_key.is_empty() {
+        return Ok(ScanAccess::FullScan);
+    }
+    let mut bounds_by_col = BTreeMap::new();
+    collect_top_level_bounds(nnf, &mut bounds_by_col);
+
+    let Some(eq_values) = extract_eq_prefix(schema, &schema.primary_key, &bounds_by_col) else {
+        return Ok(ScanAccess::FullScan);
+    };
     if eq_values.len() == schema.primary_key.len() {
         return Ok(ScanAccess::PointLookup(KeyCodec::encode_key(&eq_values)?));
     }
 
     let eq_len = eq_values.len();
-    let next_col_name = &schema.primary_key[eq_len];
     let next_col_is_last = eq_len + 1 == schema.primary_key.len();
-    let next_col_type = schema
-        .column(next_col_name)
-        .map(|c| c.data_type)
-        .unwrap_or(SqlType::Double);
-    let next_bounds = if next_col_type == SqlType::Double {
-        None
-    } else {
-        bounds_by_col.get(next_col_name.as_str())
-    };
+    let next_bounds = next_col_bounds(schema, &schema.primary_key, eq_len, &bounds_by_col);
     let next_lower = next_bounds.and_then(|cb| cb.lower.as_ref());
     let next_upper = next_bounds.and_then(|cb| cb.upper.as_ref());
-
     if eq_len == 0 && next_lower.is_none() && next_upper.is_none() {
         return Ok(ScanAccess::FullScan);
     }
@@ -1238,85 +1222,18 @@ fn extract_pk_access(schema: &TableSchema, nnf: &Nnf) -> Result<ScanAccess, DBEr
     } else {
         KeyCodec::encode_key(&eq_values)?
     };
-
-    let start = match next_lower {
-        None => {
-            if eq_len == 0 {
-                Bound::Unbounded
-            } else {
-                Bound::Included(prefix_bytes.clone())
-            }
-        }
-        Some(Bound::Included(val)) => {
-            let mut key_vals = eq_values.clone();
-            key_vals.push(val.clone());
-            Bound::Included(KeyCodec::encode_key(&key_vals)?)
-        }
-        Some(Bound::Excluded(val)) => {
-            let mut key_vals = eq_values.clone();
-            key_vals.push(val.clone());
-            let encoded = KeyCodec::encode_key(&key_vals)?;
-            if next_col_is_last {
-                Bound::Excluded(encoded)
-            } else if let Some(upper) = KeyCodec::encode_prefix_upper_bound(&encoded) {
-                Bound::Included(upper)
-            } else {
-                Bound::Included(encoded)
-            }
-        }
-        Some(Bound::Unbounded) => {
-            if eq_len == 0 {
-                Bound::Unbounded
-            } else {
-                Bound::Included(prefix_bytes.clone())
-            }
-        }
-    };
-
-    let end = match next_upper {
-        None => {
-            if eq_len == 0 {
-                Bound::Unbounded
-            } else {
-                match KeyCodec::encode_prefix_upper_bound(&prefix_bytes) {
-                    Some(upper) => Bound::Excluded(upper),
-                    None => Bound::Unbounded,
-                }
-            }
-        }
-        Some(Bound::Excluded(val)) => {
-            let mut key_vals = eq_values.clone();
-            key_vals.push(val.clone());
-            Bound::Excluded(KeyCodec::encode_key(&key_vals)?)
-        }
-        Some(Bound::Included(val)) => {
-            let mut key_vals = eq_values.clone();
-            key_vals.push(val.clone());
-            let encoded = KeyCodec::encode_key(&key_vals)?;
-            if next_col_is_last {
-                Bound::Included(encoded)
-            } else if let Some(upper) = KeyCodec::encode_prefix_upper_bound(&encoded) {
-                Bound::Excluded(upper)
-            } else {
-                Bound::Unbounded
-            }
-        }
-        Some(Bound::Unbounded) => {
-            if eq_len == 0 {
-                Bound::Unbounded
-            } else {
-                match KeyCodec::encode_prefix_upper_bound(&prefix_bytes) {
-                    Some(upper) => Bound::Excluded(upper),
-                    None => Bound::Unbounded,
-                }
-            }
-        }
-    };
-
+    let (start, end) = encode_range_bounds(
+        &eq_values,
+        &prefix_bytes,
+        next_lower,
+        next_upper,
+        next_col_is_last,
+        false,
+        KeyCodec::encode_key,
+    )?;
     if !byte_bounds_ordered(&start, &end) {
         return Ok(ScanAccess::FullScan);
     }
-
     Ok(ScanAccess::RangeScan { start, end })
 }
 
@@ -1398,39 +1315,11 @@ fn count_key_matches(
     bounds_by_col: &BTreeMap<&str, ColumnKeyBounds>,
     order_by: &[(usize, bool, bool)],
 ) -> (usize, bool) {
-    let mut eq_len = 0usize;
-    for col_name in key_cols {
-        let Some(col_def) = schema.column(col_name) else {
-            break;
-        };
-        if col_def.data_type == SqlType::Double {
-            break;
-        }
-        match bounds_by_col.get(col_name.as_str()) {
-            Some(cb) if !cb.conflicting_eq && cb.eq.is_some() => eq_len += 1,
-            _ => break,
-        }
-    }
-    let has_next_range = key_cols
-        .get(eq_len)
-        .and_then(|next_col| {
-            let col_def = schema.column(next_col)?;
-            if col_def.data_type == SqlType::Double {
-                return None;
-            }
-            bounds_by_col.get(next_col.as_str())
-        })
-        .map(|cb| cb.lower.is_some() || cb.upper.is_some())
-        .unwrap_or(false);
-    let order_matches = !order_by.is_empty()
-        && order_by.len() <= key_cols.len().saturating_sub(eq_len)
-        && order_by.iter().enumerate().all(|(offset, &(col_idx, asc, _))| {
-            asc && schema
-                .columns
-                .get(col_idx)
-                .map(|c| c.name.as_str() == key_cols[eq_len + offset].as_str())
-                .unwrap_or(false)
-        });
+    let eq_len = extract_eq_prefix(schema, key_cols, bounds_by_col)
+        .map_or(0, |vals| vals.len());
+    let has_next_range = next_col_bounds(schema, key_cols, eq_len, bounds_by_col)
+        .is_some_and(|cb| cb.lower.is_some() || cb.upper.is_some());
+    let order_matches = order_matches_key_suffix(schema, key_cols, eq_len, order_by);
     (eq_len + usize::from(has_next_range), order_matches)
 }
 
@@ -1494,17 +1383,14 @@ fn extract_keyset_cursor(
         let Nnf::Or(left, right) = conjunct else {
             continue;
         };
-        if let (Some(gt1), Some((eq1, gt2))) =
-            (match_gt_compare(left, col1), match_eq_and_gt(right, col1, col2))
-            && eq_values(gt1, eq1)
-        {
-            return Some((gt1.clone(), gt2.clone()));
-        }
-        if let (Some(gt1), Some((eq1, gt2))) =
-            (match_gt_compare(right, col1), match_eq_and_gt(left, col1, col2))
-            && eq_values(gt1, eq1)
-        {
-            return Some((gt1.clone(), gt2.clone()));
+        for (gt_branch, and_branch) in [(left, right), (right, left)] {
+            if let (Some(gt1), Some((eq1, gt2))) = (
+                match_gt_compare(gt_branch, col1),
+                match_eq_and_gt(and_branch, col1, col2),
+            ) && eq_values(gt1, eq1)
+            {
+                return Some((gt1.clone(), gt2.clone()));
+            }
         }
     }
     None
@@ -1522,73 +1408,37 @@ fn plan_index_candidate(
         return Ok(None);
     }
 
-    let mut eq_values = Vec::new();
-    for col_name in &index.columns {
-        let Some(col_def) = schema.column(col_name) else {
-            return Ok(None);
-        };
-        if col_def.data_type == SqlType::Double {
-            break;
-        }
-        match bounds_by_col.get(col_name.as_str()) {
-            Some(cb) if !cb.conflicting_eq => {
-                if let Some(eq_val) = &cb.eq {
-                    eq_values.push(eq_val.clone());
-                } else {
-                    break;
-                }
-            }
-            _ => break,
-        }
-    }
-
+    let Some(eq_values) = extract_eq_prefix(schema, &index.columns, bounds_by_col) else {
+        return Ok(None);
+    };
     let eq_len = eq_values.len();
-    let order_matches = !order_by.is_empty()
-        && order_by.len() <= index.columns.len().saturating_sub(eq_len)
-        && order_by.iter().enumerate().all(|(offset, &(col_idx, asc, _))| {
-            asc && schema
-                .columns
-                .get(col_idx)
-                .map(|c| c.name.as_str() == index.columns[eq_len + offset].as_str())
-                .unwrap_or(false)
-        });
+    let order_matches = order_matches_key_suffix(schema, &index.columns, eq_len, order_by);
 
     let prefix_bytes = if eq_len == 0 {
         Vec::new()
     } else {
         KeyCodec::encode_nullable_key(&eq_values)?
     };
-    let prefix_end = if eq_len == 0 {
-        Bound::Unbounded
-    } else {
-        match KeyCodec::encode_prefix_upper_bound(&prefix_bytes) {
-            Some(upper) => Bound::Excluded(upper),
-            None => Bound::Unbounded,
-        }
-    };
+    let prefix_end = prefix_upper_bound(eq_len, &prefix_bytes);
 
     if eq_len + 1 < index.columns.len() {
         let col1 = &index.columns[eq_len];
         let col2 = &index.columns[eq_len + 1];
-        let col1_ok = schema
-            .column(col1)
-            .map(|c| c.data_type != SqlType::Double)
-            .unwrap_or(false);
-        let col2_ok = schema
-            .column(col2)
-            .map(|c| c.data_type != SqlType::Double)
-            .unwrap_or(false);
-        if col1_ok && col2_ok
+        let is_indexable = |name: &str| {
+            schema
+                .column(name)
+                .is_some_and(|c| c.data_type != SqlType::Double)
+        };
+        if is_indexable(col1)
+            && is_indexable(col2)
             && let Some((v1, v2)) = extract_keyset_cursor(conjuncts, col1, col2)
         {
             let mut cursor_vals = eq_values.clone();
             cursor_vals.push(v1);
             cursor_vals.push(v2);
             let cursor_bytes = KeyCodec::encode_nullable_key(&cursor_vals)?;
-            let start = match KeyCodec::encode_prefix_upper_bound(&cursor_bytes) {
-                Some(upper) => Bound::Included(upper),
-                None => Bound::Excluded(cursor_bytes),
-            };
+            let start = KeyCodec::encode_prefix_upper_bound(&cursor_bytes)
+                .map_or(Bound::Excluded(cursor_bytes), Bound::Included);
             if byte_bounds_ordered(&start, &prefix_end) {
                 return Ok(Some((
                     eq_len + 2,
@@ -1605,21 +1455,7 @@ fn plan_index_candidate(
         }
     }
 
-    let next_bounds = if eq_len < index.columns.len() {
-        let next_col = &index.columns[eq_len];
-        let next_ok = schema
-            .column(next_col)
-            .map(|c| c.data_type != SqlType::Double)
-            .unwrap_or(false);
-        if next_ok {
-            bounds_by_col.get(next_col.as_str())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
+    let next_bounds = next_col_bounds(schema, &index.columns, eq_len, bounds_by_col);
     let next_lower = next_bounds.and_then(|cb| cb.lower.as_ref());
     let next_upper = next_bounds.and_then(|cb| cb.upper.as_ref());
     let matched_cols = eq_len + usize::from(next_lower.is_some() || next_upper.is_some());
@@ -1627,48 +1463,15 @@ fn plan_index_candidate(
         return Ok(None);
     }
 
-    let start = match next_lower {
-        None | Some(Bound::Unbounded) => {
-            if eq_len == 0 {
-                Bound::Unbounded
-            } else {
-                Bound::Included(prefix_bytes.clone())
-            }
-        }
-        Some(Bound::Included(val)) => {
-            let mut key_vals = eq_values.clone();
-            key_vals.push(val.clone());
-            Bound::Included(KeyCodec::encode_nullable_key(&key_vals)?)
-        }
-        Some(Bound::Excluded(val)) => {
-            let mut key_vals = eq_values.clone();
-            key_vals.push(val.clone());
-            let encoded = KeyCodec::encode_nullable_key(&key_vals)?;
-            match KeyCodec::encode_prefix_upper_bound(&encoded) {
-                Some(upper) => Bound::Included(upper),
-                None => Bound::Excluded(encoded),
-            }
-        }
-    };
-
-    let end = match next_upper {
-        None | Some(Bound::Unbounded) => prefix_end,
-        Some(Bound::Excluded(val)) => {
-            let mut key_vals = eq_values;
-            key_vals.push(val.clone());
-            Bound::Excluded(KeyCodec::encode_nullable_key(&key_vals)?)
-        }
-        Some(Bound::Included(val)) => {
-            let mut key_vals = eq_values;
-            key_vals.push(val.clone());
-            let encoded = KeyCodec::encode_nullable_key(&key_vals)?;
-            match KeyCodec::encode_prefix_upper_bound(&encoded) {
-                Some(upper) => Bound::Excluded(upper),
-                None => Bound::Unbounded,
-            }
-        }
-    };
-
+    let (start, end) = encode_range_bounds(
+        &eq_values,
+        &prefix_bytes,
+        next_lower,
+        next_upper,
+        false,
+        true,
+        KeyCodec::encode_nullable_key,
+    )?;
     if !byte_bounds_ordered(&start, &end) {
         return Ok(None);
     }
@@ -1689,29 +1492,64 @@ fn plan_index_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sql::parser::{LiteralExpr, parse_sql, SqlStatement};
+    use crate::sql::parser::{LiteralExpr, SqlStatement, parse_sql};
     use crate::sql::types::ColumnDef;
+
+    fn col(name: &str, data_type: SqlType, nullable: bool) -> ColumnDef {
+        ColumnDef {
+            name: name.to_string(),
+            data_type,
+            nullable,
+        }
+    }
+
+    fn range_part(name: &str, file_id: u64, from: i32, to: i32) -> PartitionInfo {
+        PartitionInfo {
+            name: name.to_string(),
+            file_id,
+            bound: PartitionBound::Range {
+                from: RangeBoundValue::Value(SqlValue::Int(from)),
+                to: RangeBoundValue::Value(SqlValue::Int(to)),
+            },
+        }
+    }
+
+    fn list_part(name: &str, file_id: u64, values: &[&str]) -> PartitionInfo {
+        PartitionInfo {
+            name: name.to_string(),
+            file_id,
+            bound: PartitionBound::List {
+                values: values.iter().map(|v| SqlValue::Text((*v).to_string())).collect(),
+            },
+        }
+    }
+
+    fn default_part(name: &str, file_id: u64) -> PartitionInfo {
+        PartitionInfo {
+            name: name.to_string(),
+            file_id,
+            bound: PartitionBound::Default,
+        }
+    }
+
+    fn assert_plan_partitions(plan: &ExplainPlan, expected_scanned: &[&str], expected_pruned: &[&str]) {
+        let scanned: Vec<&str> = plan
+            .scanned_partitions
+            .iter()
+            .map(|p| p.partition_name.as_str())
+            .collect();
+        assert_eq!(scanned, expected_scanned);
+        assert_eq!(plan.pruned_partitions, expected_pruned);
+    }
 
     fn range_schema() -> TableSchema {
         TableSchema {
             name: "metrics".to_string(),
             schema_version: 1,
             columns: vec![
-                ColumnDef {
-                    name: "bucket".to_string(),
-                    data_type: SqlType::Int,
-                    nullable: false,
-                },
-                ColumnDef {
-                    name: "id".to_string(),
-                    data_type: SqlType::Int,
-                    nullable: false,
-                },
-                ColumnDef {
-                    name: "note".to_string(),
-                    data_type: SqlType::Text,
-                    nullable: true,
-                },
+                col("bucket", SqlType::Int, false),
+                col("id", SqlType::Int, false),
+                col("note", SqlType::Text, true),
             ],
             primary_key: vec!["bucket".to_string(), "id".to_string()],
             partition_strategy: Some(PartitionStrategy::Range {
@@ -1719,27 +1557,9 @@ mod tests {
             }),
             unpartitioned_file_id: None,
             partitions: vec![
-                PartitionInfo {
-                    name: "m_0".to_string(),
-                    file_id: 1,
-                    bound: PartitionBound::Range {
-                        from: RangeBoundValue::Value(SqlValue::Int(0)),
-                        to: RangeBoundValue::Value(SqlValue::Int(100)),
-                    },
-                },
-                PartitionInfo {
-                    name: "m_1".to_string(),
-                    file_id: 2,
-                    bound: PartitionBound::Range {
-                        from: RangeBoundValue::Value(SqlValue::Int(100)),
-                        to: RangeBoundValue::Value(SqlValue::Int(200)),
-                    },
-                },
-                PartitionInfo {
-                    name: "m_def".to_string(),
-                    file_id: 3,
-                    bound: PartitionBound::Default,
-                },
+                range_part("m_0", 1, 0, 100),
+                range_part("m_1", 2, 100, 200),
+                default_part("m_def", 3),
             ],
             indexes: Vec::new(),
         }
@@ -1750,16 +1570,8 @@ mod tests {
             name: "orders".to_string(),
             schema_version: 1,
             columns: vec![
-                ColumnDef {
-                    name: "region".to_string(),
-                    data_type: SqlType::Text,
-                    nullable: true,
-                },
-                ColumnDef {
-                    name: "id".to_string(),
-                    data_type: SqlType::Int,
-                    nullable: false,
-                },
+                col("region", SqlType::Text, true),
+                col("id", SqlType::Int, false),
             ],
             primary_key: vec!["id".to_string()],
             partition_strategy: Some(PartitionStrategy::List {
@@ -1767,28 +1579,9 @@ mod tests {
             }),
             unpartitioned_file_id: None,
             partitions: vec![
-                PartitionInfo {
-                    name: "o_us".to_string(),
-                    file_id: 10,
-                    bound: PartitionBound::List {
-                        values: vec![
-                            SqlValue::Text("us".to_string()),
-                            SqlValue::Text("ca".to_string()),
-                        ],
-                    },
-                },
-                PartitionInfo {
-                    name: "o_eu".to_string(),
-                    file_id: 11,
-                    bound: PartitionBound::List {
-                        values: vec![SqlValue::Text("eu".to_string())],
-                    },
-                },
-                PartitionInfo {
-                    name: "o_def".to_string(),
-                    file_id: 12,
-                    bound: PartitionBound::Default,
-                },
+                list_part("o_us", 10, &["us", "ca"]),
+                list_part("o_eu", 11, &["eu"]),
+                default_part("o_def", 12),
             ],
             indexes: Vec::new(),
         }
@@ -1806,33 +1599,19 @@ mod tests {
         let strategy = PartitionStrategy::Range {
             column: "bucket".to_string(),
         };
-        let b1 = bind_partition_bound(
-            &strategy,
-            SqlType::Int,
-            &RawPartitionBound::Range {
-                from: RawRangeBoundValue::Expr(LiteralExpr::Int(0)),
-                to: RawRangeBoundValue::Expr(LiteralExpr::Int(10)),
-            },
-        )
-        .unwrap();
-        let b2 = bind_partition_bound(
-            &strategy,
-            SqlType::Int,
-            &RawPartitionBound::Range {
-                from: RawRangeBoundValue::Expr(LiteralExpr::Int(10)),
-                to: RawRangeBoundValue::Expr(LiteralExpr::Int(20)),
-            },
-        )
-        .unwrap();
-        let b_overlap = bind_partition_bound(
-            &strategy,
-            SqlType::Int,
-            &RawPartitionBound::Range {
-                from: RawRangeBoundValue::Expr(LiteralExpr::Int(5)),
-                to: RawRangeBoundValue::Expr(LiteralExpr::Int(15)),
-            },
-        )
-        .unwrap();
+        let bind_range = |from: i128, to: i128| {
+            bind_partition_bound(
+                &strategy,
+                SqlType::Int,
+                &RawPartitionBound::Range {
+                    from: RawRangeBoundValue::Expr(LiteralExpr::Int(from)),
+                    to: RawRangeBoundValue::Expr(LiteralExpr::Int(to)),
+                },
+            )
+        };
+        let b1 = bind_range(0, 10).unwrap();
+        let b2 = bind_range(10, 20).unwrap();
+        let b_overlap = bind_range(5, 15).unwrap();
         assert!(!bounds_overlap(&strategy, &b1, &b2));
         assert!(bounds_overlap(&strategy, &b1, &b_overlap));
         assert!(bounds_overlap(
@@ -1844,39 +1623,20 @@ mod tests {
         assert!(value_matches_bound(&b1, &SqlValue::Int(0)));
         assert!(!value_matches_bound(&b1, &SqlValue::Int(10)));
         assert!(!value_matches_bound(&b1, &SqlValue::Null));
-
-        assert!(
-            bind_partition_bound(
-                &strategy,
-                SqlType::Int,
-                &RawPartitionBound::Range {
-                    from: RawRangeBoundValue::Expr(LiteralExpr::Int(10)),
-                    to: RawRangeBoundValue::Expr(LiteralExpr::Int(10)),
-                },
-            )
-            .is_err()
-        );
+        assert!(bind_range(10, 10).is_err());
         assert!(
             bind_partition_bound(&strategy, SqlType::Double, &RawPartitionBound::Default).is_err()
         );
 
         let schema = range_schema();
-        assert_eq!(
-            route_value(&schema.partitions, &SqlValue::Int(99)).unwrap().name,
-            "m_0"
-        );
-        assert_eq!(
-            route_value(&schema.partitions, &SqlValue::Int(100)).unwrap().name,
-            "m_1"
-        );
-        assert_eq!(
-            route_value(&schema.partitions, &SqlValue::Int(500)).unwrap().name,
-            "m_def"
-        );
-        assert_eq!(
-            route_value(&schema.partitions, &SqlValue::Null).unwrap().name,
-            "m_def"
-        );
+        for (value, expected) in [
+            (SqlValue::Int(99), "m_0"),
+            (SqlValue::Int(100), "m_1"),
+            (SqlValue::Int(500), "m_def"),
+            (SqlValue::Null, "m_def"),
+        ] {
+            assert_eq!(route_value(&schema.partitions, &value).unwrap().name, expected);
+        }
     }
 
     #[test]
@@ -1885,135 +1645,79 @@ mod tests {
         let null_row = vec![SqlValue::Null, SqlValue::Int(1)];
         let us_row = vec![SqlValue::Text("us".to_string()), SqlValue::Int(1)];
 
-        let p_in_null = filter_of("SELECT * FROM orders WHERE region IN ('us', NULL)");
-        assert!(eval_predicate(&schema, &us_row, &p_in_null).unwrap());
-        assert!(!eval_predicate(&schema, &null_row, &p_in_null).unwrap());
-
-        let p_not_in_null = filter_of("SELECT * FROM orders WHERE region NOT IN ('eu', NULL)");
-        assert!(!eval_predicate(&schema, &us_row, &p_not_in_null).unwrap());
-
-        let p_not_not_in_null =
-            filter_of("SELECT * FROM orders WHERE NOT (region NOT IN ('us', NULL))");
-        assert!(eval_predicate(&schema, &us_row, &p_not_not_in_null).unwrap());
-
-        let p_between_null = filter_of("SELECT * FROM orders WHERE id NOT BETWEEN 5 AND NULL");
-        assert!(eval_predicate(&schema, &us_row, &p_between_null).unwrap());
-
-        let p_or_null =
-            filter_of("SELECT * FROM orders WHERE region = 'us' OR region IS NULL");
-        assert!(eval_predicate(&schema, &null_row, &p_or_null).unwrap());
-        assert!(eval_predicate(&schema, &us_row, &p_or_null).unwrap());
-
-        let p_and_null = filter_of("SELECT * FROM orders WHERE region = 'us' AND id = 1");
-        assert!(!eval_predicate(&schema, &null_row, &p_and_null).unwrap());
-
-        let p_not_eq_null = filter_of("SELECT * FROM orders WHERE NOT (region = 'eu')");
-        assert!(!eval_predicate(&schema, &null_row, &p_not_eq_null).unwrap());
-        assert!(eval_predicate(&schema, &us_row, &p_not_eq_null).unwrap());
+        for (sql, us_expected, null_expected) in [
+            ("SELECT * FROM orders WHERE region IN ('us', NULL)", true, Some(false)),
+            ("SELECT * FROM orders WHERE region NOT IN ('eu', NULL)", false, None),
+            ("SELECT * FROM orders WHERE NOT (region NOT IN ('us', NULL))", true, None),
+            ("SELECT * FROM orders WHERE id NOT BETWEEN 5 AND NULL", true, None),
+            ("SELECT * FROM orders WHERE region = 'us' OR region IS NULL", true, Some(true)),
+            ("SELECT * FROM orders WHERE region = 'us' AND id = 1", true, Some(false)),
+            ("SELECT * FROM orders WHERE NOT (region = 'eu')", true, Some(false)),
+        ] {
+            let pred = filter_of(sql);
+            assert_eq!(eval_predicate(&schema, &us_row, &pred).unwrap(), us_expected, "{sql}");
+            if let Some(expected_null) = null_expected {
+                assert_eq!(eval_predicate(&schema, &null_row, &pred).unwrap(), expected_null, "{sql}");
+            }
+        }
     }
 
     #[test]
     fn prunes_range_list_and_default_partitions_soundly() {
         let r = range_schema();
-
-        let p1 = plan_select(
-            &r,
-            None,
-            Some(&filter_of("SELECT * FROM metrics WHERE bucket >= 10 AND bucket < 90")),
-        )
-        .unwrap();
-        assert_eq!(p1.scanned_partitions.len(), 1);
-        assert_eq!(p1.scanned_partitions[0].partition_name, "m_0");
-        assert_eq!(p1.pruned_partitions, vec!["m_1", "m_def"]);
-
-        let p2 = plan_select(
-            &r,
-            None,
-            Some(&filter_of("SELECT * FROM metrics WHERE bucket BETWEEN 50 AND 150")),
-        )
-        .unwrap();
-        let names2: Vec<&str> = p2
-            .scanned_partitions
-            .iter()
-            .map(|p| p.partition_name.as_str())
-            .collect();
-        assert_eq!(names2, vec!["m_0", "m_1"]);
-        assert_eq!(p2.pruned_partitions, vec!["m_def"]);
-
-        let p3 = plan_select(
-            &r,
-            None,
-            Some(&filter_of("SELECT * FROM metrics WHERE bucket = 50 OR note = 'x'")),
-        )
-        .unwrap();
-        assert_eq!(p3.scanned_partitions.len(), 3);
-        assert!(p3.pruned_partitions.is_empty());
-
-        let p4 = plan_select(
-            &r,
-            None,
-            Some(&filter_of("SELECT * FROM metrics WHERE bucket = 10 OR bucket = 250")),
-        )
-        .unwrap();
-        let names4: Vec<&str> = p4
-            .scanned_partitions
-            .iter()
-            .map(|p| p.partition_name.as_str())
-            .collect();
-        assert_eq!(names4, vec!["m_0", "m_def"]);
-        assert_eq!(p4.pruned_partitions, vec!["m_1"]);
-
-        let p_in_null = plan_select(
-            &r,
-            None,
-            Some(&filter_of("SELECT * FROM metrics WHERE bucket NOT IN (50, NULL)")),
-        )
-        .unwrap();
-        assert!(p_in_null.scanned_partitions.is_empty());
-        assert_eq!(p_in_null.pruned_partitions, vec!["m_0", "m_1", "m_def"]);
+        for (sql, scanned, pruned) in [
+            (
+                "SELECT * FROM metrics WHERE bucket >= 10 AND bucket < 90",
+                &["m_0"][..],
+                &["m_1", "m_def"][..],
+            ),
+            (
+                "SELECT * FROM metrics WHERE bucket BETWEEN 50 AND 150",
+                &["m_0", "m_1"][..],
+                &["m_def"][..],
+            ),
+            (
+                "SELECT * FROM metrics WHERE bucket = 50 OR note = 'x'",
+                &["m_0", "m_1", "m_def"][..],
+                &[][..],
+            ),
+            (
+                "SELECT * FROM metrics WHERE bucket = 10 OR bucket = 250",
+                &["m_0", "m_def"][..],
+                &["m_1"][..],
+            ),
+            (
+                "SELECT * FROM metrics WHERE bucket NOT IN (50, NULL)",
+                &[][..],
+                &["m_0", "m_1", "m_def"][..],
+            ),
+        ] {
+            assert_plan_partitions(&plan_select(&r, None, Some(&filter_of(sql))).unwrap(), scanned, pruned);
+        }
 
         let l = list_schema();
-        let pl1 = plan_select(
-            &l,
-            None,
-            Some(&filter_of("SELECT * FROM orders WHERE region IN ('us', 'eu')")),
-        )
-        .unwrap();
-        let lnames1: Vec<&str> = pl1
-            .scanned_partitions
-            .iter()
-            .map(|p| p.partition_name.as_str())
-            .collect();
-        assert_eq!(lnames1, vec!["o_us", "o_eu"]);
-        assert_eq!(pl1.pruned_partitions, vec!["o_def"]);
-
-        let pl_null = plan_select(
-            &l,
-            None,
-            Some(&filter_of("SELECT * FROM orders WHERE region IS NULL")),
-        )
-        .unwrap();
-        assert_eq!(pl_null.scanned_partitions.len(), 1);
-        assert_eq!(pl_null.scanned_partitions[0].partition_name, "o_def");
-
-        let pl_not_eu = plan_select(
-            &l,
-            None,
-            Some(&filter_of("SELECT * FROM orders WHERE region != 'eu'")),
-        )
-        .unwrap();
-        let lnames_ne: Vec<&str> = pl_not_eu
-            .scanned_partitions
-            .iter()
-            .map(|p| p.partition_name.as_str())
-            .collect();
-        assert_eq!(lnames_ne, vec!["o_us", "o_def"]);
-        assert_eq!(pl_not_eu.pruned_partitions, vec!["o_eu"]);
+        for (sql, scanned, pruned) in [
+            (
+                "SELECT * FROM orders WHERE region IN ('us', 'eu')",
+                &["o_us", "o_eu"][..],
+                &["o_def"][..],
+            ),
+            (
+                "SELECT * FROM orders WHERE region IS NULL",
+                &["o_def"][..],
+                &["o_us", "o_eu"][..],
+            ),
+            (
+                "SELECT * FROM orders WHERE region != 'eu'",
+                &["o_us", "o_def"][..],
+                &["o_eu"][..],
+            ),
+        ] {
+            assert_plan_partitions(&plan_select(&l, None, Some(&filter_of(sql))).unwrap(), scanned, pruned);
+        }
 
         let p_child = plan_select(&r, Some("m_1"), None).unwrap();
-        assert_eq!(p_child.scanned_partitions.len(), 1);
-        assert_eq!(p_child.scanned_partitions[0].partition_name, "m_1");
-        assert_eq!(p_child.pruned_partitions, vec!["m_0", "m_def"]);
+        assert_plan_partitions(&p_child, &["m_1"], &["m_0", "m_def"]);
     }
 
     #[test]
@@ -2089,11 +1793,7 @@ mod tests {
         let schema = TableSchema {
             name: "plain".to_string(),
             schema_version: 1,
-            columns: vec![ColumnDef {
-                name: "id".to_string(),
-                data_type: SqlType::Int,
-                nullable: false,
-            }],
+            columns: vec![col("id", SqlType::Int, false)],
             primary_key: vec!["id".to_string()],
             partition_strategy: None,
             unpartitioned_file_id: Some(77),
