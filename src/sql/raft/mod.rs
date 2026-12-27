@@ -1,6 +1,7 @@
 pub mod network;
 pub mod server;
 pub mod state_machine;
+pub mod transport;
 pub mod types;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -24,8 +25,12 @@ use crate::sql::executor::{
 };
 use crate::sql::parser::{SqlStatement, parse_sql, parse_sql_batch};
 use crate::sql::raft::network::SqlRaftNetwork;
-use crate::sql::raft::server::{ForwardHandler, start_sql_raft_http_server};
+use crate::sql::raft::server::{ForwardHandler, start_sql_raft_server};
 use crate::sql::raft::state_machine::SqlRaftStateMachine;
+pub use crate::sql::raft::transport::{
+    BinaryRpcConfig, DecodedFrame, FLAG_ERR, FLAG_OK, FaultInjectingRaftTransport,
+    RaftRpcTransport, RpcOp, TcpBinaryRaftTransport, decode_frame, encode_frame,
+};
 pub use crate::sql::raft::types::ReadConsistency;
 use crate::sql::raft::types::{
     ForwardPayload, ForwardRequest, ForwardResponse, RaftSqlRequest, RaftSqlResponse,
@@ -83,6 +88,7 @@ pub struct RaftSqlConfig {
     pub single_wal_apply: SingleWalApplyConfig,
     pub secondary_indexes: SecondaryIndexConfig,
     pub binary_batch: BinaryBatchConfig,
+    pub binary_rpc: BinaryRpcConfig,
     pub default_read_consistency: ReadConsistency,
     pub snapshot_logs_since_last: u64,
     pub max_forward_hops: u8,
@@ -104,6 +110,7 @@ impl Default for RaftSqlConfig {
             single_wal_apply: SingleWalApplyConfig::default(),
             secondary_indexes: SecondaryIndexConfig::default(),
             binary_batch: BinaryBatchConfig::default(),
+            binary_rpc: BinaryRpcConfig::default(),
             default_read_consistency: ReadConsistency::Linearizable,
             snapshot_logs_since_last: 1000,
             max_forward_hops: 3,
@@ -140,6 +147,7 @@ impl RaftSqlConfig {
         self.single_wal_apply.validate()?;
         self.lsm.validate()?;
         self.group_commit.validate()?;
+        self.binary_rpc.validate()?;
         if self.heartbeat_interval_ms == 0 {
             return Err(DBError::StorageError(
                 "heartbeat_interval_ms must be greater than zero".to_string(),
@@ -328,7 +336,7 @@ impl Drop for RaftQueueRunnerGuard {
 }
 
 struct QueuedBinaryWrite {
-    batch: BinaryAppendBatch,
+    batch: Arc<BinaryAppendBatch>,
     bytes: usize,
     completion: oneshot::Sender<Result<usize, DBError>>,
 }
@@ -384,7 +392,7 @@ impl BinaryWriteQueue {
 
     fn enqueue(
         &self,
-        batch: BinaryAppendBatch,
+        batch: Arc<BinaryAppendBatch>,
         completion: oneshot::Sender<Result<usize, DBError>>,
     ) -> Result<bool, DBError> {
         let bytes = Self::estimate_bytes(&batch);
@@ -540,6 +548,14 @@ pub struct RaftSqlDatabase {
 
 impl RaftSqlDatabase {
     pub async fn open(root: impl AsRef<Path>, config: RaftSqlConfig) -> Result<Self, DBError> {
+        Self::open_with_transport(root, config, None).await
+    }
+
+    pub async fn open_with_transport(
+        root: impl AsRef<Path>,
+        config: RaftSqlConfig,
+        transport: Option<Arc<dyn RaftRpcTransport>>,
+    ) -> Result<Self, DBError> {
         if !config.enabled {
             return Err(DBError::StorageError(
                 "raft SQL consensus layer is disabled".to_string(),
@@ -581,7 +597,12 @@ impl RaftSqlDatabase {
 
         let peer_map: BTreeMap<u64, String> = config.peers.iter().cloned().collect();
         let peer_addrs = Arc::new(RwLock::new(peer_map));
-        let network = SqlRaftNetwork::new(Arc::clone(&peer_addrs))?;
+        let effective_transport = transport.or_else(|| {
+            config.binary_rpc.enabled.then(|| {
+                Arc::new(TcpBinaryRaftTransport::new(config.binary_rpc)) as Arc<dyn RaftRpcTransport>
+            })
+        });
+        let network = SqlRaftNetwork::with_transport(Arc::clone(&peer_addrs), effective_transport)?;
 
         let raft_config = Arc::new(
             openraft::Config {
@@ -627,8 +648,13 @@ impl RaftSqlDatabase {
             Box::pin(async move { handle_forwarded_request(ctx, req).await })
         });
 
-        let (http_addr, cancel, server_handle) =
-            match start_sql_raft_http_server(raft.clone(), forward_handler, config.http_bind).await
+        let (http_addr, cancel, server_handle) = match start_sql_raft_server(
+            raft.clone(),
+            forward_handler,
+            config.http_bind,
+            config.binary_rpc,
+        )
+        .await
             {
                 Ok(started) => started,
                 Err(err) => {
@@ -716,7 +742,7 @@ impl RaftSqlDatabase {
                 }
                 ref other if is_ddl_statement(other) => {
                     let req = RaftSqlRequest::IndependentBatch {
-                        statements: vec![sql.to_string()],
+                        statements: Arc::new(vec![sql.to_string()]),
                     };
                     match self.submit_write(req).await? {
                         RaftSqlResponse::Batch(mut results) => results
@@ -744,7 +770,7 @@ impl RaftSqlDatabase {
                         .await;
                     }
                     let req = RaftSqlRequest::IndependentBatch {
-                        statements: vec![sql.to_string()],
+                        statements: Arc::new(vec![sql.to_string()]),
                     };
                     match self.submit_write(req).await? {
                         RaftSqlResponse::Batch(mut results) => results
@@ -789,7 +815,9 @@ impl RaftSqlDatabase {
             owned.push((*sql).to_string());
         }
 
-        let req = RaftSqlRequest::AtomicTxn { statements: owned };
+        let req = RaftSqlRequest::AtomicTxn {
+            statements: Arc::new(owned),
+        };
         match self.submit_write(req).await? {
             RaftSqlResponse::TxnOk(results) => Ok(results),
             RaftSqlResponse::TxnErr(msg) => Err(DBError::StorageError(msg)),
@@ -811,6 +839,7 @@ impl RaftSqlDatabase {
         if batch.rows.is_empty() {
             return Ok(0);
         }
+        let batch = Arc::new(batch);
         if let Some(queue) = &self.binary_write_queue
             && self.is_leader().await
         {
@@ -1209,7 +1238,9 @@ async fn run_raft_group_commit_loop(
             completions.push(item.completion);
         }
 
-        let req = RaftSqlRequest::IndependentBatch { statements };
+        let req = RaftSqlRequest::IndependentBatch {
+            statements: Arc::new(statements),
+        };
         let resp = submit_write_with_forwarding(&raft, &network, req, 0, max_forward_hops).await;
         match resp {
             ForwardResponse::WriteOk(RaftSqlResponse::Batch(results)) => {
@@ -1250,7 +1281,7 @@ async fn enqueue_binary_append(
     raft: Raft<SqlRaftTypeConfig>,
     network: SqlRaftNetwork,
     max_forward_hops: u8,
-    batch: BinaryAppendBatch,
+    batch: Arc<BinaryAppendBatch>,
 ) -> Result<usize, DBError> {
     let (tx, rx) = oneshot::channel();
     let should_start = queue.enqueue(batch, tx)?;
@@ -1295,21 +1326,38 @@ async fn run_binary_group_commit_loop(
             }
         };
 
-        let table = batch
-            .first()
-            .map(|item| item.batch.table.clone())
-            .unwrap_or_default();
-        let mut merged_rows = Vec::new();
-        let mut callers = Vec::with_capacity(batch.len());
-        for item in batch {
-            callers.push((item.batch.rows.len(), item.completion));
-            merged_rows.extend(item.batch.rows);
-        }
-
-        let req = RaftSqlRequest::BinaryAppend(BinaryAppendBatch {
-            table,
-            rows: merged_rows,
-        });
+        let (req, callers) = if batch.len() == 1 {
+            let mut single = batch;
+            let Some(item) = single.pop() else {
+                continue;
+            };
+            let count = item.batch.rows.len();
+            (
+                RaftSqlRequest::BinaryAppend(item.batch),
+                vec![(count, item.completion)],
+            )
+        } else {
+            let table = batch
+                .first()
+                .map(|item| item.batch.table.clone())
+                .unwrap_or_default();
+            let mut merged_rows = Vec::new();
+            let mut callers = Vec::with_capacity(batch.len());
+            for item in batch {
+                callers.push((item.batch.rows.len(), item.completion));
+                match Arc::try_unwrap(item.batch) {
+                    Ok(owned) => merged_rows.extend(owned.rows),
+                    Err(shared) => merged_rows.extend(shared.rows.iter().cloned()),
+                }
+            }
+            (
+                RaftSqlRequest::BinaryAppend(Arc::new(BinaryAppendBatch {
+                    table,
+                    rows: merged_rows,
+                })),
+                callers,
+            )
+        };
         let resp = submit_write_with_forwarding(&raft, &network, req, 0, max_forward_hops).await;
         match resp {
             ForwardResponse::WriteOk(RaftSqlResponse::BinaryAppendOk(_)) => {
@@ -1367,15 +1415,18 @@ async fn handle_forwarded_request(
                 return ForwardResponse::Err("binary batch API is disabled".to_string());
             }
             if let Some(queue) = &ctx.binary_write_queue
-                && let RaftSqlRequest::BinaryAppend(ref batch) = raft_req
                 && ctx.raft.current_leader().await == Some(ctx.raft.metrics().borrow().id)
+                && matches!(raft_req, RaftSqlRequest::BinaryAppend(_))
             {
+                let RaftSqlRequest::BinaryAppend(batch) = raft_req else {
+                    return ForwardResponse::Err("unexpected non-binary raft request".to_string());
+                };
                 let res = enqueue_binary_append(
                     Arc::clone(queue),
                     ctx.raft.clone(),
                     ctx.network.clone(),
                     ctx.max_forward_hops,
-                    batch.clone(),
+                    batch,
                 )
                 .await;
                 return match res {
@@ -2350,6 +2401,364 @@ mod tests {
         for node in nodes {
             node.verify_local_storage().expect("verify node");
             node.shutdown().await.expect("shutdown node");
+        }
+    }
+
+    #[test]
+    fn crft_frame_codec_round_trip_and_rejects_corruption() {
+        let payload = b"hello-raft-frame".to_vec();
+        let encoded = encode_frame(42, RpcOp::AppendEntries, FLAG_OK, &payload, 1024)
+            .expect("encode frame");
+        let decoded = decode_frame(&encoded, 1024).expect("decode frame");
+        assert_eq!(decoded.req_id, 42);
+        assert_eq!(decoded.op, RpcOp::AppendEntries);
+        assert_eq!(decoded.flags, FLAG_OK);
+        assert_eq!(decoded.payload, payload);
+
+        let mut bad_crc = encoded.clone();
+        bad_crc[14] ^= 0x01;
+        assert!(matches!(decode_frame(&bad_crc, 1024), Err(DBError::Corrupted(_))));
+
+        assert!(matches!(
+            decode_frame(&encoded[..encoded.len() - 1], 1024),
+            Err(DBError::Corrupted(_))
+        ));
+        assert!(matches!(decode_frame(&encoded[..5], 1024), Err(DBError::Corrupted(_))));
+
+        let mut bad_op = encoded.clone();
+        bad_op[8] = 99;
+        assert!(matches!(decode_frame(&bad_op, 1024), Err(DBError::Corrupted(_))));
+
+        assert!(matches!(
+            encode_frame(1, RpcOp::Vote, FLAG_OK, &vec![0u8; 2048], 1024),
+            Err(DBError::StorageError(_))
+        ));
+        assert!(matches!(
+            decode_frame(&encoded, 4),
+            Err(DBError::Corrupted(_))
+        ));
+    }
+
+    #[test]
+    fn arc_raft_sql_request_serde_round_trip_and_cheap_clone() {
+        let statements = Arc::new(vec![
+            "INSERT INTO t (id) VALUES (1)".to_string(),
+            "INSERT INTO t (id) VALUES (2)".to_string(),
+        ]);
+        let req = RaftSqlRequest::AtomicTxn {
+            statements: Arc::clone(&statements),
+        };
+        let cloned = req.clone();
+        assert_eq!(Arc::strong_count(&statements), 3);
+        let RaftSqlRequest::AtomicTxn {
+            statements: cloned_stmts,
+        } = &cloned
+        else {
+            panic!("expected AtomicTxn");
+        };
+        assert!(Arc::ptr_eq(&statements, cloned_stmts));
+
+        let json = serde_json::to_vec(&req).expect("json serialize");
+        let decoded_json: RaftSqlRequest = serde_json::from_slice(&json).expect("json deserialize");
+        assert_eq!(decoded_json, req);
+
+        let bin_req = RaftSqlRequest::BinaryAppend(Arc::new(BinaryAppendBatch {
+            table: "events".to_string(),
+            rows: vec![BinaryRow {
+                values: vec![SqlValue::BigInt(1), SqlValue::Text("ok".to_string())],
+            }],
+        }));
+        let bin_bytes = bincode::serialize(&bin_req).expect("bincode serialize");
+        let decoded_bin: RaftSqlRequest =
+            bincode::deserialize(&bin_bytes).expect("bincode deserialize");
+        assert_eq!(decoded_bin, bin_req);
+    }
+
+    #[test]
+    fn openraft_rpc_messages_bincode_round_trip() {
+        use openraft::raft::{
+            AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest,
+            InstallSnapshotResponse, VoteRequest, VoteResponse,
+        };
+        use openraft::{LeaderId, LogId, SnapshotMeta, StoredMembership, Vote};
+
+        let leader_id = LeaderId::new(1, 1);
+        let vote = Vote::new(1, 1);
+        let vote_req = VoteRequest::new(vote, Some(LogId::new(leader_id, 5)));
+        let vote_bytes = bincode::serialize(&vote_req).expect("encode vote req");
+        let vote_decoded: VoteRequest<u64> =
+            bincode::deserialize(&vote_bytes).expect("decode vote req");
+        assert_eq!(vote_decoded, vote_req);
+
+        let vote_resp = VoteResponse::new(vote, Some(LogId::new(leader_id, 5)), true);
+        let vote_resp_bytes = bincode::serialize(&vote_resp).expect("encode vote resp");
+        let vote_resp_decoded: VoteResponse<u64> =
+            bincode::deserialize(&vote_resp_bytes).expect("decode vote resp");
+        assert_eq!(vote_resp_decoded, vote_resp);
+
+        let append_req = AppendEntriesRequest::<SqlRaftTypeConfig> {
+            vote,
+            prev_log_id: Some(LogId::new(leader_id, 4)),
+            entries: Vec::new(),
+            leader_commit: Some(LogId::new(leader_id, 3)),
+        };
+        let append_bytes = bincode::serialize(&append_req).expect("encode append req");
+        let append_decoded: AppendEntriesRequest<SqlRaftTypeConfig> =
+            bincode::deserialize(&append_bytes).expect("decode append req");
+        assert_eq!(append_decoded.vote, append_req.vote);
+        assert_eq!(append_decoded.prev_log_id, append_req.prev_log_id);
+        assert_eq!(append_decoded.entries.len(), append_req.entries.len());
+        assert_eq!(append_decoded.leader_commit, append_req.leader_commit);
+
+        let append_resp = AppendEntriesResponse::Success;
+        let append_resp_bytes = bincode::serialize(&append_resp).expect("encode append resp");
+        let append_resp_decoded: AppendEntriesResponse<u64> =
+            bincode::deserialize(&append_resp_bytes).expect("decode append resp");
+        assert_eq!(append_resp_decoded, append_resp);
+
+        let snap_req = InstallSnapshotRequest::<SqlRaftTypeConfig> {
+            vote,
+            meta: SnapshotMeta {
+                last_log_id: Some(LogId::new(leader_id, 1)),
+                last_membership: StoredMembership::default(),
+                snapshot_id: "1-1-1".to_string(),
+            },
+            offset: 0,
+            data: vec![1, 2, 3, 4],
+            done: true,
+        };
+        let snap_bytes = bincode::serialize(&snap_req).expect("encode snapshot req");
+        let snap_decoded: InstallSnapshotRequest<SqlRaftTypeConfig> =
+            bincode::deserialize(&snap_bytes).expect("decode snapshot req");
+        assert_eq!(snap_decoded, snap_req);
+
+        let snap_resp = InstallSnapshotResponse { vote };
+        let snap_resp_bytes = bincode::serialize(&snap_resp).expect("encode snapshot resp");
+        let snap_resp_decoded: InstallSnapshotResponse<u64> =
+            bincode::deserialize(&snap_resp_bytes).expect("decode snapshot resp");
+        assert_eq!(snap_resp_decoded, snap_resp);
+    }
+
+    #[tokio::test]
+    async fn binary_rpc_default_disabled_and_server_drops_crft_magic() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let cfg = BinaryRpcConfig::default();
+        assert!(!cfg.enabled);
+        assert!(cfg.validate().is_ok());
+        assert!(BinaryRpcConfig::enabled().with_max_frame_bytes(512).validate().is_err());
+        assert!(BinaryRpcConfig::enabled().with_rpc_timeout_ms(0).validate().is_err());
+
+        let dir = TempDir::new().expect("tempdir");
+        let node_cfg = make_node_config(1, SocketAddr::from(([127, 0, 0, 1], 0)), Vec::new(), 1000);
+        assert!(!node_cfg.binary_rpc.enabled);
+        let node = RaftSqlDatabase::open(dir.path(), node_cfg)
+            .await
+            .expect("open node");
+
+        let mut stream = tokio::net::TcpStream::connect(node.http_addr())
+            .await
+            .expect("connect");
+        stream.write_all(b"CRFT\x01").await.expect("write crft");
+        stream.flush().await.expect("flush");
+        let mut buf = [0u8; 16];
+        let read_res = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("read timeout");
+        match read_res {
+            Ok(0) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected server to drop CRFT connection, got {other:?}"),
+        }
+
+        let metrics_url = format!("http://{}/raft/metrics", node.http_addr());
+        let resp = reqwest::get(&metrics_url).await.expect("get metrics");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        node.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn three_node_binary_tcp_cluster_and_http_metrics_on_same_port() {
+        let (_dirs, nodes, _members) = open_three_node_cluster_with(1000, |cfg| {
+            cfg.binary_rpc = BinaryRpcConfig::enabled();
+            cfg.binary_batch = BinaryBatchConfig::enabled();
+        })
+        .await;
+
+        let leader_id = nodes[0]
+            .wait_for_leader(Duration::from_secs(5))
+            .await
+            .expect("leader");
+        let follower_idx = nodes
+            .iter()
+            .position(|n| n.node_id() != leader_id)
+            .expect("follower idx");
+        let leader_idx = nodes
+            .iter()
+            .position(|n| n.node_id() == leader_id)
+            .expect("leader idx");
+
+        nodes[follower_idx]
+            .execute_async("CREATE TABLE items (id BIGINT NOT NULL, val TEXT NOT NULL, PRIMARY KEY (id))")
+            .await
+            .expect("forwarded create table");
+        let appended = nodes[follower_idx]
+            .append_binary_batch_async(BinaryAppendBatch {
+                table: "items".to_string(),
+                rows: vec![
+                    BinaryRow {
+                        values: vec![SqlValue::BigInt(1), SqlValue::Text("alpha".to_string())],
+                    },
+                    BinaryRow {
+                        values: vec![SqlValue::BigInt(2), SqlValue::Text("beta".to_string())],
+                    },
+                ],
+            })
+            .await
+            .expect("forwarded binary append");
+        assert_eq!(appended, 2);
+
+        let target_applied = nodes[leader_idx]
+            .metrics()
+            .last_applied
+            .map(|id| id.index)
+            .expect("leader applied");
+        for node in &nodes {
+            wait_for_applied_at_least(node, target_applied).await;
+            let metrics_url = format!("http://{}/raft/metrics", node.http_addr());
+            let resp = reqwest::get(&metrics_url).await.expect("http metrics");
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        }
+
+        let res = nodes[follower_idx]
+            .execute_with_consistency(
+                "SELECT id, val FROM items ORDER BY id",
+                ReadConsistency::Linearizable,
+            )
+            .await
+            .expect("select");
+        assert_eq!(
+            res,
+            QueryResult::Rows {
+                columns: vec!["id".to_string(), "val".to_string()],
+                rows: vec![
+                    vec![SqlValue::BigInt(1), SqlValue::Text("alpha".to_string())],
+                    vec![SqlValue::BigInt(2), SqlValue::Text("beta".to_string())],
+                ],
+            }
+        );
+
+        for node in nodes {
+            node.shutdown().await.expect("shutdown");
+        }
+    }
+
+    #[tokio::test]
+    async fn fault_injecting_transport_recovers_after_disconnect_crc_and_partition() {
+        let mut dirs = Vec::new();
+        let mut nodes = Vec::new();
+        let mut faults = Vec::new();
+        let mut members = BTreeMap::new();
+
+        for node_id in 1u64..=3 {
+            let dir = TempDir::new().expect("tempdir");
+            let mut cfg = make_node_config(
+                node_id,
+                SocketAddr::from(([127, 0, 0, 1], 0)),
+                Vec::new(),
+                1000,
+            );
+            cfg.binary_rpc = BinaryRpcConfig::enabled();
+            let inner = Arc::new(TcpBinaryRaftTransport::new(cfg.binary_rpc));
+            let fault = Arc::new(FaultInjectingRaftTransport::new(inner));
+            let db = RaftSqlDatabase::open_with_transport(
+                dir.path(),
+                cfg,
+                Some(Arc::clone(&fault) as Arc<dyn RaftRpcTransport>),
+            )
+            .await
+            .expect("open node with fault transport");
+            members.insert(node_id, db.http_addr().to_string());
+            dirs.push(dir);
+            nodes.push(db);
+            faults.push(fault);
+        }
+
+        for node in &nodes {
+            let mut guard = node.peer_addrs.write().expect("peer_addrs lock");
+            for (id, addr) in &members {
+                guard.insert(*id, addr.clone());
+            }
+        }
+
+        nodes[0]
+            .initialize_cluster(members.clone())
+            .await
+            .expect("initialize cluster");
+        let leader_id = nodes[0]
+            .wait_for_leader(Duration::from_secs(5))
+            .await
+            .expect("leader");
+        let leader_idx = nodes
+            .iter()
+            .position(|n| n.node_id() == leader_id)
+            .expect("leader idx");
+        let follower_idx = nodes
+            .iter()
+            .position(|n| n.node_id() != leader_id)
+            .expect("follower idx");
+        let follower_addr = members[&nodes[follower_idx].node_id()].clone();
+
+        nodes[leader_idx]
+            .execute_async("CREATE TABLE fault_test (id BIGINT NOT NULL, PRIMARY KEY (id))")
+            .await
+            .expect("create table");
+        nodes[leader_idx]
+            .execute_async("INSERT INTO fault_test (id) VALUES (1)")
+            .await
+            .expect("initial insert");
+
+        faults[leader_idx].fail_disconnect_next(1);
+        faults[leader_idx].corrupt_request_crc_next(1);
+        faults[leader_idx].corrupt_response_crc_next(1);
+        faults[leader_idx].drop_next(1);
+        faults[leader_idx].partition_peer(&follower_addr);
+
+        nodes[leader_idx]
+            .execute_async("INSERT INTO fault_test (id) VALUES (2)")
+            .await
+            .expect("quorum write during follower partition");
+
+        faults[leader_idx].heal_peer(&follower_addr);
+        let target_applied = nodes[leader_idx]
+            .metrics()
+            .last_applied
+            .map(|id| id.index)
+            .expect("leader applied");
+        wait_for_applied_at_least(&nodes[follower_idx], target_applied).await;
+
+        assert!(faults[leader_idx].sent_frames() > 0);
+        assert!(faults[leader_idx].failed_frames() > 0);
+        assert!(faults[leader_idx].corrupted_frames() >= 1);
+
+        let res = nodes[follower_idx]
+            .execute_with_consistency(
+                "SELECT id FROM fault_test ORDER BY id",
+                ReadConsistency::Linearizable,
+            )
+            .await
+            .expect("select after heal");
+        assert_eq!(
+            res,
+            QueryResult::Rows {
+                columns: vec!["id".to_string()],
+                rows: vec![vec![SqlValue::BigInt(1)], vec![SqlValue::BigInt(2)]],
+            }
+        );
+
+        for node in nodes {
+            node.shutdown().await.expect("shutdown");
         }
     }
 }

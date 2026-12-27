@@ -2,17 +2,18 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use openraft::BasicNode;
 use openraft::error::{InstallSnapshotError, NetworkError, RPCError, RaftError};
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
     VoteRequest, VoteResponse,
 };
-use openraft::BasicNode;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::error::DBError;
+use crate::sql::raft::transport::{RaftRpcTransport, RpcOp};
 use crate::sql::raft::types::{ForwardRequest, ForwardResponse, SqlRaftTypeConfig};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -20,17 +21,29 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 pub struct SqlRaftNetwork {
     client: reqwest::Client,
+    transport: Option<Arc<dyn RaftRpcTransport>>,
     peer_addrs: Arc<RwLock<BTreeMap<u64, String>>>,
 }
 
 impl SqlRaftNetwork {
     pub fn new(peer_addrs: Arc<RwLock<BTreeMap<u64, String>>>) -> Result<Self, DBError> {
+        Self::with_transport(peer_addrs, None)
+    }
+
+    pub fn with_transport(
+        peer_addrs: Arc<RwLock<BTreeMap<u64, String>>>,
+        transport: Option<Arc<dyn RaftRpcTransport>>,
+    ) -> Result<Self, DBError> {
         let client = reqwest::Client::builder()
             .timeout(RPC_TIMEOUT)
             .pool_max_idle_per_host(8)
             .build()
             .map_err(|e| DBError::StorageError(format!("failed to build HTTP client: {e}")))?;
-        Ok(Self { client, peer_addrs })
+        Ok(Self {
+            client,
+            transport,
+            peer_addrs,
+        })
     }
 
     pub fn resolve_addr(&self, target: u64, node: &BasicNode) -> Result<String, DBError> {
@@ -56,6 +69,14 @@ impl SqlRaftNetwork {
         addr: &str,
         req: &ForwardRequest,
     ) -> Result<ForwardResponse, DBError> {
+        if let Some(transport) = &self.transport {
+            let payload = bincode::serialize(req)
+                .map_err(|e| DBError::StorageError(format!("leader forward encode failed: {e}")))?;
+            let resp_bytes = transport.send_frame(addr, RpcOp::Forward, payload).await?;
+            return bincode::deserialize::<ForwardResponse>(&resp_bytes)
+                .map_err(|e| DBError::StorageError(format!("leader forward decode failed: {e}")));
+        }
+
         let url = format!("{}/raft/sql/forward", normalize_base_url(addr));
         let resp = self
             .client
@@ -79,6 +100,7 @@ impl SqlRaftNetwork {
     async fn send_rpc<Req, Resp, E>(
         &self,
         addr: &str,
+        op: RpcOp,
         path: &str,
         req: &Req,
     ) -> Result<Resp, RPCError<u64, BasicNode, RaftError<u64, E>>>
@@ -87,6 +109,16 @@ impl SqlRaftNetwork {
         Resp: DeserializeOwned,
         E: std::error::Error + DeserializeOwned,
     {
+        if let Some(transport) = &self.transport {
+            let payload =
+                bincode::serialize(req).map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+            let resp_bytes = transport.send_frame(addr, op, payload).await.map_err(|e| {
+                RPCError::Network(NetworkError::new(&std::io::Error::other(e.to_string())))
+            })?;
+            return bincode::deserialize::<Resp>(&resp_bytes)
+                .map_err(|e| RPCError::Network(NetworkError::new(&e)));
+        }
+
         let url = format!("{}{}", normalize_base_url(addr), path);
         let resp = self
             .client
@@ -139,7 +171,12 @@ impl RaftNetwork<SqlRaftTypeConfig> for SqlRaftNetworkClient {
             ))));
         }
         self.network
-            .send_rpc(&self.target_addr, "/raft/append_entries", &rpc)
+            .send_rpc(
+                &self.target_addr,
+                RpcOp::AppendEntries,
+                "/raft/append_entries",
+                &rpc,
+            )
             .await
     }
 
@@ -157,7 +194,12 @@ impl RaftNetwork<SqlRaftTypeConfig> for SqlRaftNetworkClient {
             ))));
         }
         self.network
-            .send_rpc(&self.target_addr, "/raft/install_snapshot", &rpc)
+            .send_rpc(
+                &self.target_addr,
+                RpcOp::InstallSnapshot,
+                "/raft/install_snapshot",
+                &rpc,
+            )
             .await
     }
 
@@ -172,7 +214,7 @@ impl RaftNetwork<SqlRaftTypeConfig> for SqlRaftNetworkClient {
             ))));
         }
         self.network
-            .send_rpc(&self.target_addr, "/raft/vote", &rpc)
+            .send_rpc(&self.target_addr, RpcOp::Vote, "/raft/vote", &rpc)
             .await
     }
 }
