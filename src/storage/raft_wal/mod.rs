@@ -45,6 +45,7 @@ pub struct RaftWalConfig {
     pub segment_size: u64,
     pub preallocate_enabled: bool,
     pub durability: DurabilityMode,
+    pub inline_blocking: bool,
 }
 
 impl Default for RaftWalConfig {
@@ -54,6 +55,7 @@ impl Default for RaftWalConfig {
             segment_size: DEFAULT_SEGMENT_SIZE,
             preallocate_enabled: false,
             durability: DurabilityMode::Fsync,
+            inline_blocking: false,
         }
     }
 }
@@ -65,6 +67,7 @@ impl RaftWalConfig {
             segment_size: DEFAULT_SEGMENT_SIZE,
             preallocate_enabled: false,
             durability: DurabilityMode::Fsync,
+            inline_blocking: false,
         }
     }
 
@@ -75,6 +78,11 @@ impl RaftWalConfig {
 
     pub fn with_durability(mut self, durability: DurabilityMode) -> Self {
         self.durability = durability;
+        self
+    }
+
+    pub fn with_inline_blocking(mut self, inline_blocking: bool) -> Self {
+        self.inline_blocking = inline_blocking;
         self
     }
 
@@ -361,6 +369,7 @@ where
 {
     dir: PathBuf,
     config: RaftWalConfig,
+    inline_blocking: bool,
     state: Arc<Mutex<WalState<C>>>,
     _marker: PhantomData<fn() -> C>,
 }
@@ -373,6 +382,7 @@ where
         Self {
             dir: self.dir.clone(),
             config: self.config,
+            inline_blocking: self.inline_blocking,
             state: Arc::clone(&self.state),
             _marker: PhantomData,
         }
@@ -479,6 +489,7 @@ where
         Ok(Self {
             dir: dir.clone(),
             config,
+            inline_blocking: config.inline_blocking,
             state: Arc::new(Mutex::new(WalState {
                 dir,
                 config,
@@ -565,8 +576,15 @@ where
     }
 
     async fn save_vote(&mut self, vote: &Vote<u64>) -> Result<(), StorageError<u64>> {
-        let state = Arc::clone(&self.state);
         let vote = *vote;
+        if self.inline_blocking {
+            let mut guard = lock_state(&self.state)
+                .map_err(|e| db_err_to_storage_err(ErrorSubject::Vote, ErrorVerb::Write, e))?;
+            return guard
+                .save_vote(&vote)
+                .map_err(|e| db_err_to_storage_err(ErrorSubject::Vote, ErrorVerb::Write, e));
+        }
+        let state = Arc::clone(&self.state);
         tokio::task::spawn_blocking(move || {
             let mut guard = lock_state(&state)?;
             guard.save_vote(&vote)
@@ -592,13 +610,17 @@ where
         I::IntoIter: OptionalSend,
     {
         let batch: Vec<C::Entry> = entries.into_iter().collect();
-        let state = Arc::clone(&self.state);
-        let result = tokio::task::spawn_blocking(move || {
-            let mut guard = lock_state(&state)?;
-            guard.append_entries(batch)
-        })
-        .await
-        .map_err(|e| join_err_to_storage_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+        let result = if self.inline_blocking {
+            lock_state(&self.state).and_then(|mut guard| guard.append_entries(batch))
+        } else {
+            let state = Arc::clone(&self.state);
+            tokio::task::spawn_blocking(move || {
+                let mut guard = lock_state(&state)?;
+                guard.append_entries(batch)
+            })
+            .await
+            .map_err(|e| join_err_to_storage_err(ErrorSubject::Logs, ErrorVerb::Write, e))?
+        };
 
         match result {
             Ok(()) => {
@@ -618,6 +640,14 @@ where
     }
 
     async fn truncate(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
+        if self.inline_blocking {
+            let mut guard = lock_state(&self.state).map_err(|e| {
+                db_err_to_storage_err(ErrorSubject::LogIndex(log_id.index), ErrorVerb::Delete, e)
+            })?;
+            return guard.truncate(log_id).map_err(|e| {
+                db_err_to_storage_err(ErrorSubject::LogIndex(log_id.index), ErrorVerb::Delete, e)
+            });
+        }
         let state = Arc::clone(&self.state);
         tokio::task::spawn_blocking(move || {
             let mut guard = lock_state(&state)?;
@@ -633,6 +663,14 @@ where
     }
 
     async fn purge(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
+        if self.inline_blocking {
+            let mut guard = lock_state(&self.state).map_err(|e| {
+                db_err_to_storage_err(ErrorSubject::LogIndex(log_id.index), ErrorVerb::Delete, e)
+            })?;
+            return guard.purge(log_id).map_err(|e| {
+                db_err_to_storage_err(ErrorSubject::LogIndex(log_id.index), ErrorVerb::Delete, e)
+            });
+        }
         let state = Arc::clone(&self.state);
         tokio::task::spawn_blocking(move || {
             let mut guard = lock_state(&state)?;
@@ -1076,6 +1114,7 @@ mod tests {
             segment_size: 0,
             preallocate_enabled: false,
             durability: DurabilityMode::Fsync,
+            inline_blocking: false,
         };
         assert!(bad_cfg.validate().is_err());
     }
@@ -1141,6 +1180,7 @@ mod tests {
             segment_size: 256,
             preallocate_enabled: true,
             durability: DurabilityMode::Fsync,
+            inline_blocking: false,
         };
         let mut store = SegmentedRaftLogStore::<TypeConfig>::open(temp.path(), cfg).unwrap();
         for i in 1..=8 {
@@ -1189,6 +1229,7 @@ mod tests {
                 segment_size: 220,
                 preallocate_enabled: prealloc,
                 durability: DurabilityMode::Fsync,
+                inline_blocking: false,
             };
             let mut store = SegmentedRaftLogStore::<TypeConfig>::open(temp.path(), cfg).unwrap();
             let mut model_entries: BTreeMap<u64, Entry<TypeConfig>> = BTreeMap::new();
@@ -1351,5 +1392,49 @@ mod tests {
         reopened.verify_wal().unwrap();
         assert_eq!(reopened.read_vote().await.unwrap(), Some(vote));
         assert_eq!(reopened.try_get_log_entries(1..=10).await.unwrap(), entries);
+    }
+
+    #[tokio::test]
+    async fn inline_blocking_raft_wal_defaults_false_and_works_without_tokio_spawn() {
+        assert!(!RaftWalConfig::default().inline_blocking);
+        assert!(!RaftWalConfig::enabled().inline_blocking);
+
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = RaftWalConfig::enabled().with_inline_blocking(true);
+        assert!(cfg.inline_blocking);
+
+        let mut store = SegmentedRaftLogStore::<TypeConfig>::open(temp.path(), cfg).unwrap();
+        let vote = Vote::new(2, 1);
+        store.save_vote(&vote).await.unwrap();
+        assert_eq!(store.read_vote().await.unwrap(), Some(vote));
+
+        let entries = (1..=4)
+            .map(|i| make_entry(2, i, format!("inline-{i}").into_bytes()))
+            .collect();
+        append_batch(&mut store, entries).await;
+        assert_eq!(
+            store.get_log_state().await.unwrap().last_log_id.map(|id| id.index),
+            Some(4)
+        );
+
+        store.truncate(LogId::new(LeaderId::new(2, 1), 3)).await.unwrap();
+        assert_eq!(
+            store
+                .try_get_log_entries(1..=10)
+                .await
+                .unwrap()
+                .iter()
+                .map(|e| e.log_id.index)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        let purge_at = LogId::new(LeaderId::new(2, 1), 2);
+        store.purge(purge_at).await.unwrap();
+        assert_eq!(
+            store.get_log_state().await.unwrap().last_purged_log_id,
+            Some(purge_at)
+        );
+        assert!(store.try_get_log_entries(1..=10).await.unwrap().is_empty());
     }
 }

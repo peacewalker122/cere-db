@@ -18,6 +18,7 @@ pub type CfId = u64;
 pub struct BackgroundMaintenanceConfig {
     pub enabled: bool,
     pub max_frozen_memtables: usize,
+    pub manual_step: bool,
 }
 
 impl Default for BackgroundMaintenanceConfig {
@@ -25,6 +26,7 @@ impl Default for BackgroundMaintenanceConfig {
         Self {
             enabled: false,
             max_frozen_memtables: 4,
+            manual_step: false,
         }
     }
 }
@@ -34,7 +36,13 @@ impl BackgroundMaintenanceConfig {
         Self {
             enabled: true,
             max_frozen_memtables: 4,
+            manual_step: false,
         }
+    }
+
+    pub fn with_manual_step(mut self, manual_step: bool) -> Self {
+        self.manual_step = manual_step;
+        self
     }
 
     pub fn validate(&self) -> Result<(), DBError> {
@@ -73,6 +81,7 @@ impl ExternalWalConfig {
 pub struct AsyncCheckpointConfig {
     pub enabled: bool,
     pub max_pending_checkpoints: usize,
+    pub manual_step: bool,
 }
 
 impl Default for AsyncCheckpointConfig {
@@ -80,6 +89,7 @@ impl Default for AsyncCheckpointConfig {
         Self {
             enabled: false,
             max_pending_checkpoints: 4,
+            manual_step: false,
         }
     }
 }
@@ -89,11 +99,17 @@ impl AsyncCheckpointConfig {
         Self {
             enabled: true,
             max_pending_checkpoints: 4,
+            manual_step: false,
         }
     }
 
     pub fn with_max_pending_checkpoints(mut self, max_pending_checkpoints: usize) -> Self {
         self.max_pending_checkpoints = max_pending_checkpoints;
+        self
+    }
+
+    pub fn with_manual_step(mut self, manual_step: bool) -> Self {
+        self.manual_step = manual_step;
         self
     }
 

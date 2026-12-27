@@ -325,6 +325,13 @@ impl SqlStore {
         }
     }
 
+    pub(crate) fn step_background_once(&self) -> Result<bool, DBError> {
+        match self {
+            Self::PagedBTree(_) => Ok(false),
+            Self::ColumnFamilyLsm(store) => store.step_background_once(),
+        }
+    }
+
     pub(crate) fn block_cache_metrics(&self) -> BlockCacheMetrics {
         match self {
             Self::PagedBTree(_) => BlockCacheMetrics::default(),
