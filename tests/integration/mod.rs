@@ -3,6 +3,7 @@ mod cache_and_rpc_properties;
 mod cli;
 mod compaction_disk;
 mod document_batches;
+mod dst_properties;
 mod experimental;
 mod fts;
 // mod raft_cluster; // old rust-raft tests removed during openraft migration
