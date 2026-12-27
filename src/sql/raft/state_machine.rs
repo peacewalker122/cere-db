@@ -419,7 +419,7 @@ fn apply_normal_request(
     match req {
         RaftSqlRequest::AtomicTxn { statements } => {
             let mut parsed = Vec::with_capacity(statements.len());
-            for sql in &statements {
+            for sql in &*statements {
                 match parse_sql(sql) {
                     Ok(stmt) => {
                         if matches!(
@@ -523,7 +523,7 @@ fn apply_normal_request(
 
             Ok((RaftSqlResponse::Batch(slots), ddl_committed))
         }
-        RaftSqlRequest::BinaryAppend(batch) => match execute_binary_append(store, &batch, meta_opt)
+        RaftSqlRequest::BinaryAppend(batch) => match execute_binary_append(store, &*batch, meta_opt)
         {
             Ok(count) => {
                 commit_metrics.record_batch(count.max(1));

@@ -1,10 +1,27 @@
 use std::io::Cursor;
+use std::sync::Arc;
 
 use openraft::{BasicNode, LogId, StoredMembership};
 use serde::{Deserialize, Serialize};
 
 use crate::sql::executor::QueryResult;
 use crate::sql::types::{BinaryAppendBatch, BinaryIndexFetch, BinaryRow};
+
+mod serde_arc {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<T: Serialize, S: Serializer>(val: &Arc<T>, s: S) -> Result<S::Ok, S::Error> {
+        T::serialize(val.as_ref(), s)
+    }
+
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Arc<T>, D::Error> {
+        T::deserialize(d).map(Arc::new)
+    }
+}
 
 openraft::declare_raft_types!(
     pub SqlRaftTypeConfig:
@@ -17,9 +34,15 @@ openraft::declare_raft_types!(
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RaftSqlRequest {
-    AtomicTxn { statements: Vec<String> },
-    IndependentBatch { statements: Vec<String> },
-    BinaryAppend(BinaryAppendBatch),
+    AtomicTxn {
+        #[serde(with = "serde_arc")]
+        statements: Arc<Vec<String>>,
+    },
+    IndependentBatch {
+        #[serde(with = "serde_arc")]
+        statements: Arc<Vec<String>>,
+    },
+    BinaryAppend(#[serde(with = "serde_arc")] Arc<BinaryAppendBatch>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
