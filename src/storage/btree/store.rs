@@ -8,13 +8,15 @@ use crate::storage::btree::page::verify_page_crc;
 use crate::storage::btree::tree::PagedBTree;
 use crate::storage::btree::wal;
 use crate::storage::btree::{CATALOG_FILE_ID, FileId, PAGE_SIZE, PageId, SQL_ROOT_MARKER};
+use crate::storage::wal_framing::{
+    self, SEGMENT_DIGITS, parse_fixed_digit_id, sync_dir, sync_parent_dir,
+};
 
 const WAL_DIR: &str = "wal";
 const WAL_FILE: &str = "sql.wal";
 const PARTITIONS_DIR: &str = "partitions";
 const CATALOG_FILE: &str = "catalog.db";
 const LOCK_FILE: &str = "LOCK";
-const PARTITION_NAME_DIGITS: usize = 20;
 
 const FOREIGN_ARTIFACTS: [&str; 7] = [
     "CEREDB-CF-LSM-V1",
@@ -82,43 +84,13 @@ pub struct PagerStore {
     _lock_file: File,
 }
 
-fn sync_dir(path: &Path) -> Result<(), DBError> {
-    File::open(path)?.sync_all()?;
-    Ok(())
-}
-
-fn sync_parent_dir(path: &Path) -> Result<(), DBError> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    sync_dir(parent)
-}
-
 fn ensure_valid_marker(marker_path: &Path) -> Result<(), DBError> {
-    let contents = fs::read(marker_path)?;
-    if contents != SQL_ROOT_MARKER.as_bytes() {
+    if fs::read(marker_path)? != SQL_ROOT_MARKER.as_bytes() {
         return Err(DBError::Corrupted(format!(
             "invalid SQL root marker in {}",
             marker_path.display()
         )));
     }
-    Ok(())
-}
-
-fn write_marker_durable(root: &Path, marker_path: &Path) -> Result<(), DBError> {
-    let tmp_path = root.join(format!("{SQL_ROOT_MARKER}.tmp"));
-    let mut tmp = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&tmp_path)?;
-    tmp.write_all(SQL_ROOT_MARKER.as_bytes())?;
-    tmp.flush()?;
-    tmp.sync_all()?;
-    drop(tmp);
-    fs::rename(&tmp_path, marker_path)?;
-    sync_dir(root)?;
     Ok(())
 }
 
@@ -129,15 +101,15 @@ fn page_offset(page_id: PageId) -> Result<u64, DBError> {
 }
 
 fn parse_partition_file_id(name: &str) -> Option<FileId> {
-    let stem = name.strip_suffix(".db")?;
-    if stem.len() != PARTITION_NAME_DIGITS || !stem.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+    parse_fixed_digit_id(name, "", ".db", SEGMENT_DIGITS).filter(|&id| id != CATALOG_FILE_ID)
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<bool, DBError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(DBError::IO(err)),
     }
-    let file_id = stem.parse::<FileId>().ok()?;
-    if file_id == CATALOG_FILE_ID {
-        return None;
-    }
-    Some(file_id)
 }
 
 impl PagerStore {
@@ -147,8 +119,7 @@ impl PagerStore {
         let marker_path = root.join(SQL_ROOT_MARKER);
 
         if existed {
-            let meta = fs::metadata(&root)?;
-            if !meta.is_dir() {
+            if !fs::metadata(&root)?.is_dir() {
                 return Err(DBError::StorageError(format!(
                     "storage root {} is not a directory",
                     root.display()
@@ -164,14 +135,11 @@ impl PagerStore {
             }
             if marker_path.exists() {
                 ensure_valid_marker(&marker_path)?;
-            } else {
-                let mut entries = fs::read_dir(&root)?;
-                if entries.next().transpose()?.is_some() {
-                    return Err(DBError::StorageError(format!(
-                        "refusing to initialize unknown non-empty directory {}",
-                        root.display()
-                    )));
-                }
+            } else if fs::read_dir(&root)?.next().transpose()?.is_some() {
+                return Err(DBError::StorageError(format!(
+                    "refusing to initialize unknown non-empty directory {}",
+                    root.display()
+                )));
             }
         }
 
@@ -180,26 +148,21 @@ impl PagerStore {
         fs::create_dir_all(&wal_dir)?;
         fs::create_dir_all(&partitions_dir)?;
 
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(root.join(LOCK_FILE))?;
-        match lock_file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(DBError::StorageError(format!(
-                    "SQL storage root {} is locked by another process",
-                    root.display()
-                )));
-            }
-            Err(std::fs::TryLockError::Error(error)) => return Err(DBError::IO(error)),
-        }
+        let lock_file = wal_framing::acquire_lock_file(
+            &root.join(LOCK_FILE),
+            &format!("SQL storage root {} is locked by another process", root.display()),
+        )?;
 
         if marker_path.exists() {
             ensure_valid_marker(&marker_path)?;
         } else {
-            write_marker_durable(&root, &marker_path)?;
+            let tmp_name = format!("{SQL_ROOT_MARKER}.tmp");
+            wal_framing::atomic_write_file(
+                &root,
+                &tmp_name,
+                SQL_ROOT_MARKER,
+                SQL_ROOT_MARKER.as_bytes(),
+            )?;
             sync_dir(&wal_dir)?;
             sync_dir(&partitions_dir)?;
             if !existed {
@@ -207,10 +170,9 @@ impl PagerStore {
             }
         }
 
-        let wal_path = wal_dir.join(WAL_FILE);
         let mut store = Self {
             root,
-            wal_path,
+            wal_path: wal_dir.join(WAL_FILE),
             next_txn_id: 1,
             _lock_file: lock_file,
         };
@@ -226,69 +188,75 @@ impl PagerStore {
         Ok(store)
     }
 
-    fn replay_wal(&mut self) -> Result<(), DBError> {
-        let txns = wal::recover_committed_transactions(&self.wal_path)?;
-        if txns.is_empty() {
-            wal::truncate_and_sync(&self.wal_path)?;
-            return Ok(());
-        }
-
-        let mut max_txn_id = 0u64;
-        let mut created_catalog = false;
-        let mut created_partition = false;
+    fn apply_wal_batches<'a>(
+        &self,
+        batches: impl IntoIterator<Item = (&'a [FileId], &'a [(FileId, PageId, [u8; PAGE_SIZE])])>,
+        verify_crc: bool,
+    ) -> Result<(), DBError> {
         let mut open_files: BTreeMap<FileId, File> = BTreeMap::new();
+        let mut sync_root_dir = false;
+        let mut sync_partitions_dir = false;
 
-        for txn in txns {
-            max_txn_id = max_txn_id.max(txn.txn_id);
-            for file_id in txn.created_files {
+        let mark_dir = |file_id: FileId, sync_root: &mut bool, sync_parts: &mut bool| {
+            if file_id == CATALOG_FILE_ID {
+                *sync_root = true;
+            } else {
+                *sync_parts = true;
+            }
+        };
+
+        for (created_files, page_images) in batches {
+            for &file_id in created_files {
                 let path = self.partition_path(file_id);
-                let file = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .open(&path)?;
-                if file_id == CATALOG_FILE_ID {
-                    created_catalog = true;
-                } else {
-                    created_partition = true;
-                }
+                let file = OpenOptions::new().create(true).write(true).open(&path)?;
+                mark_dir(file_id, &mut sync_root_dir, &mut sync_partitions_dir);
                 open_files.entry(file_id).or_insert(file);
             }
-            for (file_id, page_id, data) in txn.page_images {
-                verify_page_crc(&data)?;
+            for &(file_id, page_id, ref data) in page_images {
+                if verify_crc {
+                    verify_page_crc(data)?;
+                }
                 let file = match open_files.entry(file_id) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         let path = self.partition_path(file_id);
                         let existed = path.exists();
-                        let file = OpenOptions::new()
-                            .create(true)
-                            .write(true)
-                            .open(&path)?;
+                        let file = OpenOptions::new().create(true).write(true).open(&path)?;
                         if !existed {
-                            if file_id == CATALOG_FILE_ID {
-                                created_catalog = true;
-                            } else {
-                                created_partition = true;
-                            }
+                            mark_dir(file_id, &mut sync_root_dir, &mut sync_partitions_dir);
                         }
                         entry.insert(file)
                     }
                 };
                 file.seek(SeekFrom::Start(page_offset(page_id)?))?;
-                file.write_all(&data)?;
+                file.write_all(data)?;
             }
         }
 
         for file in open_files.values() {
             file.sync_all()?;
         }
-        if created_catalog {
+        if sync_root_dir {
             sync_dir(&self.root)?;
         }
-        if created_partition {
+        if sync_partitions_dir {
             sync_dir(&self.root.join(PARTITIONS_DIR))?;
         }
-        wal::truncate_and_sync(&self.wal_path)?;
+        wal::truncate_and_sync(&self.wal_path)
+    }
+
+    fn replay_wal(&mut self) -> Result<(), DBError> {
+        let txns = wal::recover_committed_transactions(&self.wal_path)?;
+        if txns.is_empty() {
+            return wal::truncate_and_sync(&self.wal_path);
+        }
+
+        let max_txn_id = txns.iter().map(|t| t.txn_id).max().unwrap_or(0);
+        self.apply_wal_batches(
+            txns.iter()
+                .map(|t| (t.created_files.as_slice(), t.page_images.as_slice())),
+            true,
+        )?;
         self.next_txn_id = max_txn_id
             .checked_add(1)
             .ok_or_else(|| DBError::StorageError("wal txn_id overflow".into()))?;
@@ -330,70 +298,16 @@ impl PagerStore {
                 .ok_or_else(|| DBError::StorageError("wal txn_id overflow".into()))?;
 
             wal::append_transaction(&self.wal_path, txn_id, &created_files, &page_images)?;
-
-            let mut touched_files: BTreeMap<FileId, File> = BTreeMap::new();
-            let mut sync_root_dir = false;
-            let mut sync_partitions_dir = false;
-
-            for file_id in &created_files {
-                let path = self.partition_path(*file_id);
-                let file = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .open(&path)?;
-                if *file_id == CATALOG_FILE_ID {
-                    sync_root_dir = true;
-                } else {
-                    sync_partitions_dir = true;
-                }
-                touched_files.entry(*file_id).or_insert(file);
-            }
-
-            for (file_id, page_id, data) in &page_images {
-                let file = match touched_files.entry(*file_id) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        let path = self.partition_path(*file_id);
-                        let existed = path.exists();
-                        let file = OpenOptions::new()
-                            .create(true)
-                            .write(true)
-                            .open(&path)?;
-                        if !existed {
-                            if *file_id == CATALOG_FILE_ID {
-                                sync_root_dir = true;
-                            } else {
-                                sync_partitions_dir = true;
-                            }
-                        }
-                        entry.insert(file)
-                    }
-                };
-                file.seek(SeekFrom::Start(page_offset(*page_id)?))?;
-                file.write_all(data)?;
-            }
-
-            for file in touched_files.values() {
-                file.sync_all()?;
-            }
-            if sync_root_dir {
-                sync_dir(&self.root)?;
-            }
-            if sync_partitions_dir {
-                sync_dir(&self.root.join(PARTITIONS_DIR))?;
-            }
-            wal::truncate_and_sync(&self.wal_path)?;
+            self.apply_wal_batches(
+                std::iter::once((created_files.as_slice(), page_images.as_slice())),
+                false,
+            )?;
         }
 
         if !txn.deleted_files.is_empty() {
             let mut removed_any = false;
             for file_id in txn.deleted_files {
-                let path = self.partition_path(file_id);
-                match fs::remove_file(&path) {
-                    Ok(()) => removed_any = true,
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
-                    Err(err) => return Err(DBError::IO(err)),
-                }
+                removed_any |= remove_file_if_exists(&self.partition_path(file_id))?;
             }
             if removed_any {
                 sync_dir(&self.root.join(PARTITIONS_DIR))?;
@@ -404,8 +318,7 @@ impl PagerStore {
     }
 
     pub fn read_page(&self, file_id: FileId, page_id: PageId) -> Result<[u8; PAGE_SIZE], DBError> {
-        let path = self.partition_path(file_id);
-        let mut file = File::open(&path)?;
+        let mut file = File::open(self.partition_path(file_id))?;
         file.seek(SeekFrom::Start(page_offset(page_id)?))?;
         let mut buf = [0u8; PAGE_SIZE];
         match file.read_exact(&mut buf) {
@@ -431,7 +344,7 @@ impl PagerStore {
         } else {
             self.root
                 .join(PARTITIONS_DIR)
-                .join(format!("{file_id:0PARTITION_NAME_DIGITS$}.db"))
+                .join(format!("{file_id:0SEGMENT_DIGITS$}.db"))
         }
     }
 
@@ -446,12 +359,8 @@ impl PagerStore {
     pub fn list_partition_files(&self) -> Result<Vec<FileId>, DBError> {
         let mut ids = Vec::new();
         for entry in fs::read_dir(self.root.join(PARTITIONS_DIR))? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if let Some(name_str) = name.to_str() {
-                if let Some(file_id) = parse_partition_file_id(name_str) {
-                    ids.push(file_id);
-                }
+            if let Some(file_id) = entry?.file_name().to_str().and_then(parse_partition_file_id) {
+                ids.push(file_id);
             }
         }
         ids.sort_unstable();
@@ -464,12 +373,10 @@ impl PagerStore {
     ) -> Result<usize, DBError> {
         let mut removed = 0usize;
         for file_id in self.list_partition_files()? {
-            if !live_file_ids.contains(&file_id) {
-                match fs::remove_file(self.partition_path(file_id)) {
-                    Ok(()) => removed += 1,
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
-                    Err(err) => return Err(DBError::IO(err)),
-                }
+            if !live_file_ids.contains(&file_id)
+                && remove_file_if_exists(&self.partition_path(file_id))?
+            {
+                removed += 1;
             }
         }
         if removed > 0 {
@@ -525,8 +432,7 @@ mod tests {
         assert!(wal::recover_committed_transactions(&wal_path).unwrap().is_empty());
         assert_eq!(reopened.next_txn_id, 11);
 
-        let removed = reopened.gc_unreferenced_partitions(&BTreeSet::new()).unwrap();
-        assert_eq!(removed, 1);
+        assert_eq!(reopened.gc_unreferenced_partitions(&BTreeSet::new()).unwrap(), 1);
         assert!(!reopened.file_exists(9));
     }
 

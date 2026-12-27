@@ -19,4 +19,5 @@ pub mod record;
 pub mod recovermanager;
 pub mod sstable_codec;
 mod sstable_preflight;
+pub(crate) mod wal_framing;
 pub mod writemanager;

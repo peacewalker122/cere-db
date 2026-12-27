@@ -14,6 +14,14 @@ pub const CATALOG_CF_ID: CfId = 0;
 
 pub type CfId = u64;
 
+fn require(cond: bool, msg: &str) -> Result<(), DBError> {
+    if cond {
+        Ok(())
+    } else {
+        Err(DBError::StorageError(msg.to_string()))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackgroundMaintenanceConfig {
     pub enabled: bool,
@@ -35,8 +43,7 @@ impl BackgroundMaintenanceConfig {
     pub fn enabled() -> Self {
         Self {
             enabled: true,
-            max_frozen_memtables: 4,
-            manual_step: false,
+            ..Self::default()
         }
     }
 
@@ -46,12 +53,10 @@ impl BackgroundMaintenanceConfig {
     }
 
     pub fn validate(&self) -> Result<(), DBError> {
-        if self.enabled && self.max_frozen_memtables == 0 {
-            return Err(DBError::StorageError(
-                "background_maintenance max_frozen_memtables must be at least 1".to_string(),
-            ));
-        }
-        Ok(())
+        require(
+            !self.enabled || self.max_frozen_memtables > 0,
+            "background_maintenance max_frozen_memtables must be at least 1",
+        )
     }
 }
 
@@ -98,8 +103,7 @@ impl AsyncCheckpointConfig {
     pub fn enabled() -> Self {
         Self {
             enabled: true,
-            max_pending_checkpoints: 4,
-            manual_step: false,
+            ..Self::default()
         }
     }
 
@@ -114,12 +118,10 @@ impl AsyncCheckpointConfig {
     }
 
     pub fn validate(&self) -> Result<(), DBError> {
-        if self.enabled && self.max_pending_checkpoints == 0 {
-            return Err(DBError::StorageError(
-                "async_checkpoint max_pending_checkpoints must be at least 1".to_string(),
-            ));
-        }
-        Ok(())
+        require(
+            !self.enabled || self.max_pending_checkpoints > 0,
+            "async_checkpoint max_pending_checkpoints must be at least 1",
+        )
     }
 }
 
@@ -170,53 +172,40 @@ impl Default for CfLsmConfig {
 
 impl CfLsmConfig {
     pub fn validate(&self) -> Result<(), DBError> {
-        if self.memtable_size_threshold == 0 {
-            return Err(DBError::StorageError(
-                "memtable_size_threshold must be positive".to_string(),
-            ));
-        }
-        if self.max_level0_files == 0 {
-            return Err(DBError::StorageError(
-                "max_level0_files must be at least 1".to_string(),
-            ));
-        }
-        if self.target_sstable_bytes == 0 || self.level_base_bytes == 0 {
-            return Err(DBError::StorageError(
-                "compaction byte targets must be positive".to_string(),
-            ));
-        }
-        if self.level_size_multiplier < 2 {
-            return Err(DBError::StorageError(
-                "level_size_multiplier must be at least 2".to_string(),
-            ));
-        }
-        if self.wal_segment_size == 0 {
-            return Err(DBError::StorageError(
-                "wal_segment_size must be positive".to_string(),
-            ));
-        }
-        if self.max_retained_wal_segments == 0 {
-            return Err(DBError::StorageError(
-                "max_retained_wal_segments must be at least 1".to_string(),
-            ));
-        }
-        if !self.bloom_false_positive_rate.is_finite()
-            || self.bloom_false_positive_rate <= 0.0
-            || self.bloom_false_positive_rate >= 1.0
-        {
-            return Err(DBError::StorageError(
-                "bloom_false_positive_rate must be between 0 and 1".to_string(),
-            ));
-        }
+        require(
+            self.memtable_size_threshold > 0,
+            "memtable_size_threshold must be positive",
+        )?;
+        require(
+            self.max_level0_files > 0,
+            "max_level0_files must be at least 1",
+        )?;
+        require(
+            self.target_sstable_bytes > 0 && self.level_base_bytes > 0,
+            "compaction byte targets must be positive",
+        )?;
+        require(
+            self.level_size_multiplier >= 2,
+            "level_size_multiplier must be at least 2",
+        )?;
+        require(self.wal_segment_size > 0, "wal_segment_size must be positive")?;
+        require(
+            self.max_retained_wal_segments > 0,
+            "max_retained_wal_segments must be at least 1",
+        )?;
+        require(
+            self.bloom_false_positive_rate.is_finite()
+                && self.bloom_false_positive_rate > 0.0
+                && self.bloom_false_positive_rate < 1.0,
+            "bloom_false_positive_rate must be between 0 and 1",
+        )?;
         self.background_maintenance.validate()?;
         self.async_checkpoint.validate()?;
         self.block_cache.validate()?;
-        if self.async_checkpoint.enabled && !self.external_wal.enabled {
-            return Err(DBError::StorageError(
-                "async_checkpoint requires external_wal".to_string(),
-            ));
-        }
-        Ok(())
+        require(
+            !self.async_checkpoint.enabled || self.external_wal.enabled,
+            "async_checkpoint requires external_wal",
+        )
     }
 }
 

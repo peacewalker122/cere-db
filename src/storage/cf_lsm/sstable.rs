@@ -3,7 +3,6 @@ use std::fs::{self, File};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::ops::Bound;
 use std::path::Path;
-
 use std::sync::Arc;
 
 use crate::error::DBError;
@@ -13,11 +12,11 @@ use crate::storage::cf_lsm::cache::{
     BlockCacheKey, CachedSstableMeta, NoopBlockCache, SstableBlockCache, estimate_meta_bytes,
     estimate_records_bytes,
 };
-use crate::storage::checksum::verify_crc32;
 use crate::storage::footer::{FOOTER_SIZE, SSTableFooter};
 use crate::storage::index::SparseIndexEntry;
 use crate::storage::record::MemtableRecord;
 use crate::storage::sstable_codec::SSTableCodec;
+use crate::storage::wal_framing;
 use crate::storage::writemanager::block::{Block, BlockBuilder, BlockBuilderState};
 
 pub type WrittenCachePayload = (Arc<CachedSstableMeta>, Vec<(u64, Arc<[MemtableRecord]>)>);
@@ -31,13 +30,22 @@ pub struct CfSSTableMeta {
     pub largest_key: Vec<u8>,
 }
 
-fn sync_parent_dir(path: &Path) -> Result<(), DBError> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    File::open(parent)?.sync_all()?;
-    Ok(())
+fn build_cached_meta(
+    footer: SSTableFooter,
+    index: Vec<SparseIndexEntry>,
+    bloom: BloomFilterWrapper,
+    file: File,
+) -> Arc<CachedSstableMeta> {
+    let index_arc: Arc<[SparseIndexEntry]> = Arc::from(index);
+    let bloom_arc = Arc::new(bloom);
+    let estimated_bytes = estimate_meta_bytes(&index_arc, &bloom_arc);
+    Arc::new(CachedSstableMeta {
+        footer,
+        index: index_arc,
+        bloom: bloom_arc,
+        file: Arc::new(file),
+        estimated_bytes,
+    })
 }
 
 pub fn write_sstable(
@@ -87,15 +95,12 @@ pub fn write_sstable_with_cache(
             key: key.clone(),
             value: record.value.clone(),
         };
-        match builder.add_record(key, &owned) {
-            BlockBuilderState::EnoughSpace => {}
-            BlockBuilderState::Full(block, _) => {
-                blocks.push(block);
-                if matches!(builder.add_record(key, &owned), BlockBuilderState::Full(_, _)) {
-                    return Err(DBError::StorageError(
-                        "single record could not be placed in empty block".to_string(),
-                    ));
-                }
+        if let BlockBuilderState::Full(block, _) = builder.add_record(key, &owned) {
+            blocks.push(block);
+            if matches!(builder.add_record(key, &owned), BlockBuilderState::Full(_, _)) {
+                return Err(DBError::StorageError(
+                    "single record could not be placed in empty block".to_string(),
+                ));
             }
         }
     }
@@ -110,7 +115,7 @@ pub fn write_sstable_with_cache(
     file.write_all(&bytes)?;
     file.flush()?;
     file.sync_all()?;
-    sync_parent_dir(path)?;
+    wal_framing::sync_parent_dir(path)?;
 
     let meta = CfSSTableMeta {
         file_id,
@@ -129,23 +134,17 @@ pub fn write_sstable_with_cache(
     let index_end = usize::try_from(footer.index_block_end)
         .map_err(|_| DBError::Corrupted("SSTable index offset exceeds usize".to_string()))?;
     let index = decode_index_section(&bytes[index_start..index_end], &path.display().to_string())?;
-    let mut cached_blocks = Vec::with_capacity(codec.blocks.len().min(index.len()));
-    for (block, entry) in codec.blocks.into_iter().zip(index.iter()) {
-        if let Some(block_records) = block.data {
-            cached_blocks.push((entry.block_offset, Arc::from(block_records)));
-        }
-    }
-    let read_file = Arc::new(File::open(path)?);
-    let index_arc: Arc<[SparseIndexEntry]> = Arc::from(index);
-    let bloom_arc = Arc::new(codec.bloom);
-    let estimated_bytes = estimate_meta_bytes(&index_arc, &bloom_arc);
-    let cached_meta = Arc::new(CachedSstableMeta {
-        footer,
-        index: index_arc,
-        bloom: bloom_arc,
-        file: read_file,
-        estimated_bytes,
-    });
+    let cached_blocks = codec
+        .blocks
+        .into_iter()
+        .zip(index.iter())
+        .filter_map(|(block, entry)| {
+            block
+                .data
+                .map(|records| (entry.block_offset, Arc::from(records)))
+        })
+        .collect();
+    let cached_meta = build_cached_meta(footer, index, codec.bloom, File::open(path)?);
     Ok((meta, Some((cached_meta, cached_blocks))))
 }
 
@@ -168,6 +167,27 @@ fn decode_index_section(
         )));
     }
     Ok(index)
+}
+
+fn read_verified_section(
+    file: &mut File,
+    start: u64,
+    end: u64,
+    expected_crc: u32,
+    label: &str,
+    path_display: &str,
+) -> Result<Vec<u8>, DBError> {
+    let len = usize::try_from(end - start)
+        .map_err(|_| DBError::Corrupted(format!("SSTable {label} section exceeds usize")))?;
+    let mut bytes = vec![0u8; len];
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(&mut bytes)?;
+    if crc32fast::hash(&bytes) != expected_crc {
+        return Err(DBError::Corrupted(format!(
+            "SSTable {label} checksum mismatch: {path_display}"
+        )));
+    }
+    Ok(bytes)
 }
 
 fn read_sections_from_file(
@@ -196,29 +216,24 @@ fn read_sections_from_file(
         )));
     }
 
-    let index_len = usize::try_from(footer.index_block_end - footer.index_block_start)
-        .map_err(|_| DBError::Corrupted("SSTable index section exceeds usize".to_string()))?;
-    let mut index_bytes = vec![0u8; index_len];
-    file.seek(SeekFrom::Start(footer.index_block_start))?;
-    file.read_exact(&mut index_bytes)?;
-    if crc32fast::hash(&index_bytes) != footer.index_checksum {
-        return Err(DBError::Corrupted(format!(
-            "SSTable index checksum mismatch: {path_display}"
-        )));
-    }
+    let index_bytes = read_verified_section(
+        file,
+        footer.index_block_start,
+        footer.index_block_end,
+        footer.index_checksum,
+        "index",
+        path_display,
+    )?;
     let index = decode_index_section(&index_bytes, path_display)?;
 
-    let bloom_len = usize::try_from(footer.bloom_block_end - footer.bloom_block_start)
-        .map_err(|_| DBError::Corrupted("SSTable bloom section exceeds usize".to_string()))?;
-    let mut bloom_bytes = vec![0u8; bloom_len];
-    file.seek(SeekFrom::Start(footer.bloom_block_start))?;
-    file.read_exact(&mut bloom_bytes)?;
-    if crc32fast::hash(&bloom_bytes) != footer.bloom_checksum {
-        return Err(DBError::Corrupted(format!(
-            "SSTable bloom checksum mismatch: {path_display}"
-        )));
-    }
-
+    let bloom_bytes = read_verified_section(
+        file,
+        footer.bloom_block_start,
+        footer.bloom_block_end,
+        footer.bloom_checksum,
+        "bloom",
+        path_display,
+    )?;
     let mut bloom_cursor = Cursor::new(bloom_bytes.as_slice());
     let bloom = BloomFilterWrapper::decode(&mut bloom_cursor)?;
     if bloom_cursor.position() != bloom_bytes.len() as u64 {
@@ -234,8 +249,7 @@ pub fn read_sections(
     path: &Path,
 ) -> Result<(SSTableFooter, Vec<SparseIndexEntry>, BloomFilterWrapper), DBError> {
     let mut file = File::open(path)?;
-    let path_display = path.display().to_string();
-    read_sections_from_file(&mut file, &path_display)
+    read_sections_from_file(&mut file, &path.display().to_string())
 }
 
 #[cfg(unix)]
@@ -248,9 +262,9 @@ fn read_exact_at_checked(
 ) -> Result<(), DBError> {
     use std::os::unix::fs::FileExt;
 
-    let end = offset
-        .checked_add(buf.len() as u64)
-        .ok_or_else(|| DBError::Corrupted(format!("SSTable block offset overflow: {path_display}")))?;
+    let end = offset.checked_add(buf.len() as u64).ok_or_else(|| {
+        DBError::Corrupted(format!("SSTable block offset overflow: {path_display}"))
+    })?;
     if end > limit {
         return Err(DBError::Corrupted(format!(
             "SSTable block extends past data section: {path_display}"
@@ -259,6 +273,31 @@ fn read_exact_at_checked(
     file.read_exact_at(buf, *offset)?;
     *offset = end;
     Ok(())
+}
+
+#[cfg(unix)]
+fn read_u32_at(
+    file: &File,
+    offset: &mut u64,
+    limit: u64,
+    path_display: &str,
+) -> Result<u32, DBError> {
+    let mut buf = [0u8; 4];
+    read_exact_at_checked(file, &mut buf, offset, limit, path_display)?;
+    Ok(u32::from_be_bytes(buf))
+}
+
+#[cfg(unix)]
+fn read_vec_at(
+    file: &File,
+    len: usize,
+    offset: &mut u64,
+    limit: u64,
+    path_display: &str,
+) -> Result<Vec<u8>, DBError> {
+    let mut buf = vec![0u8; len];
+    read_exact_at_checked(file, &mut buf, offset, limit, path_display)?;
+    Ok(buf)
 }
 
 #[cfg(unix)]
@@ -274,41 +313,29 @@ pub fn decode_block_at(
         )));
     }
     let mut pos = offset;
-    let mut len_buf = [0u8; 4];
+    let first_key_len = read_u32_at(file, &mut pos, data_block_end, path_display)? as usize;
+    let first_key = read_vec_at(file, first_key_len, &mut pos, data_block_end, path_display)?;
+    let last_key_len = read_u32_at(file, &mut pos, data_block_end, path_display)? as usize;
+    let last_key = read_vec_at(file, last_key_len, &mut pos, data_block_end, path_display)?;
+    let record_count = read_u32_at(file, &mut pos, data_block_end, path_display)?;
+    let data_size = read_u32_at(file, &mut pos, data_block_end, path_display)? as usize;
+    let record_bytes = read_vec_at(file, data_size, &mut pos, data_block_end, path_display)?;
+    let stored_checksum = read_u32_at(file, &mut pos, data_block_end, path_display)?;
 
-    read_exact_at_checked(file, &mut len_buf, &mut pos, data_block_end, path_display)?;
-    let first_key_len = u32::from_be_bytes(len_buf) as usize;
-    let mut first_key = vec![0u8; first_key_len];
-    read_exact_at_checked(file, &mut first_key, &mut pos, data_block_end, path_display)?;
-
-    read_exact_at_checked(file, &mut len_buf, &mut pos, data_block_end, path_display)?;
-    let last_key_len = u32::from_be_bytes(len_buf) as usize;
-    let mut last_key = vec![0u8; last_key_len];
-    read_exact_at_checked(file, &mut last_key, &mut pos, data_block_end, path_display)?;
-
-    read_exact_at_checked(file, &mut len_buf, &mut pos, data_block_end, path_display)?;
-    let record_count = u32::from_be_bytes(len_buf);
-
-    read_exact_at_checked(file, &mut len_buf, &mut pos, data_block_end, path_display)?;
-    let data_size = u32::from_be_bytes(len_buf) as usize;
-
-    let mut record_bytes = vec![0u8; data_size];
-    read_exact_at_checked(file, &mut record_bytes, &mut pos, data_block_end, path_display)?;
-
-    let mut checksum_buf = [0u8; 4];
-    read_exact_at_checked(file, &mut checksum_buf, &mut pos, data_block_end, path_display)?;
-    let stored_checksum = u32::from_be_bytes(checksum_buf);
-
-    let mut block_data = Vec::with_capacity(16 + first_key.len() + last_key.len() + record_bytes.len());
-    block_data.extend_from_slice(&(first_key_len as u32).to_be_bytes());
-    block_data.extend_from_slice(&first_key);
-    block_data.extend_from_slice(&(last_key_len as u32).to_be_bytes());
-    block_data.extend_from_slice(&last_key);
-    block_data.extend_from_slice(&record_count.to_be_bytes());
-    block_data.extend_from_slice(&(data_size as u32).to_be_bytes());
-    block_data.extend_from_slice(&record_bytes);
-
-    verify_crc32(&block_data, stored_checksum)?;
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&(first_key_len as u32).to_be_bytes());
+    hasher.update(&first_key);
+    hasher.update(&(last_key_len as u32).to_be_bytes());
+    hasher.update(&last_key);
+    hasher.update(&record_count.to_be_bytes());
+    hasher.update(&(data_size as u32).to_be_bytes());
+    hasher.update(&record_bytes);
+    let actual_checksum = hasher.finalize();
+    if actual_checksum != stored_checksum {
+        return Err(DBError::Corrupted(format!(
+            "CRC32 mismatch: expected 0x{stored_checksum:08x}, got 0x{actual_checksum:08x}"
+        )));
+    }
 
     let mut cursor = Cursor::new(record_bytes);
     let mut records = Vec::with_capacity((record_count as usize).min(4096));
@@ -345,18 +372,8 @@ pub fn read_meta_cached(
         return Ok(meta);
     }
     let mut file = File::open(path)?;
-    let path_display = path.display().to_string();
-    let (footer, index, bloom) = read_sections_from_file(&mut file, &path_display)?;
-    let index_arc: Arc<[SparseIndexEntry]> = Arc::from(index);
-    let bloom_arc = Arc::new(bloom);
-    let estimated_bytes = estimate_meta_bytes(&index_arc, &bloom_arc);
-    let meta = Arc::new(CachedSstableMeta {
-        footer,
-        index: index_arc,
-        bloom: bloom_arc,
-        file: Arc::new(file),
-        estimated_bytes,
-    });
+    let (footer, index, bloom) = read_sections_from_file(&mut file, &path.display().to_string())?;
+    let meta = build_cached_meta(footer, index, bloom, file);
     cache.insert_meta(cf_id, file_id, Arc::clone(&meta));
     Ok(meta)
 }
@@ -385,37 +402,30 @@ pub fn read_block_cached(
     Ok(records)
 }
 
-fn ranges_overlap(
-    start: Bound<&[u8]>,
-    end: Bound<&[u8]>,
-    first: &[u8],
-    last: &[u8],
-) -> bool {
-    match start {
-        Bound::Included(s) if last < s => return false,
-        Bound::Excluded(s) if last <= s => return false,
-        _ => {}
-    }
+fn past_end(key: &[u8], end: Bound<&[u8]>) -> bool {
     match end {
-        Bound::Included(e) if first > e => return false,
-        Bound::Excluded(e) if first >= e => return false,
-        _ => {}
+        Bound::Included(e) => key > e,
+        Bound::Excluded(e) => key >= e,
+        Bound::Unbounded => false,
     }
-    true
 }
 
-fn key_in_bounds(key: &[u8], start: Bound<&[u8]>, end: Bound<&[u8]>) -> bool {
+fn ranges_overlap(start: Bound<&[u8]>, end: Bound<&[u8]>, first: &[u8], last: &[u8]) -> bool {
+    let after_start = match start {
+        Bound::Included(s) => last >= s,
+        Bound::Excluded(s) => last > s,
+        Bound::Unbounded => true,
+    };
+    after_start && !past_end(first, end)
+}
+
+pub(crate) fn key_in_bounds(key: &[u8], start: Bound<&[u8]>, end: Bound<&[u8]>) -> bool {
     let start_ok = match start {
         Bound::Included(s) => key >= s,
         Bound::Excluded(s) => key > s,
         Bound::Unbounded => true,
     };
-    let end_ok = match end {
-        Bound::Included(e) => key <= e,
-        Bound::Excluded(e) => key < e,
-        Bound::Unbounded => true,
-    };
-    start_ok && end_ok
+    start_ok && !past_end(key, end)
 }
 
 pub fn get_from_sstable(
@@ -498,34 +508,25 @@ impl SstableRangeIter {
     ) -> Result<Self, DBError> {
         let owned_start = start.map(|b| b.to_vec());
         let owned_end = end.map(|b| b.to_vec());
-        if !ranges_overlap(start, end, &meta.smallest_key, &meta.largest_key) {
-            return Ok(Self {
-                path: path.to_path_buf(),
-                cf_id,
-                file_id: meta.file_id,
-                cache,
-                meta: None,
-                next_block: 0,
-                start: owned_start,
-                end: owned_end,
-                records: Arc::from([]),
-                record_idx: 0,
-                done: true,
-            });
-        }
-        let cached_meta = read_meta_cached(path, cf_id, meta.file_id, cache.as_ref())?;
-        let start_block = match start {
-            Bound::Unbounded => 0,
-            Bound::Included(s) => cached_meta.index.partition_point(|e| e.last_key.as_slice() < s),
-            Bound::Excluded(s) => cached_meta.index.partition_point(|e| e.last_key.as_slice() <= s),
-        };
-        let done = start_block >= cached_meta.index.len();
+        let (cached_meta, start_block, done) =
+            if !ranges_overlap(start, end, &meta.smallest_key, &meta.largest_key) {
+                (None, 0, true)
+            } else {
+                let cached = read_meta_cached(path, cf_id, meta.file_id, cache.as_ref())?;
+                let sb = match start {
+                    Bound::Unbounded => 0,
+                    Bound::Included(s) => cached.index.partition_point(|e| e.last_key.as_slice() < s),
+                    Bound::Excluded(s) => cached.index.partition_point(|e| e.last_key.as_slice() <= s),
+                };
+                let is_done = sb >= cached.index.len();
+                (if is_done { None } else { Some(cached) }, sb, is_done)
+            };
         Ok(Self {
             path: path.to_path_buf(),
             cf_id,
             file_id: meta.file_id,
             cache,
-            meta: if done { None } else { Some(cached_meta) },
+            meta: cached_meta,
             next_block: start_block,
             start: owned_start,
             end: owned_end,
@@ -542,16 +543,9 @@ impl SstableRangeIter {
             while self.record_idx < self.records.len() {
                 let record = &self.records[self.record_idx];
                 self.record_idx += 1;
-                match end_ref {
-                    Bound::Included(e) if record.key.as_slice() > e => {
-                        self.done = true;
-                        return Ok(None);
-                    }
-                    Bound::Excluded(e) if record.key.as_slice() >= e => {
-                        self.done = true;
-                        return Ok(None);
-                    }
-                    _ => {}
+                if past_end(&record.key, end_ref) {
+                    self.done = true;
+                    return Ok(None);
                 }
                 if key_in_bounds(&record.key, start_ref, end_ref) {
                     return Ok(Some((record.key.clone(), record.clone())));
@@ -566,16 +560,9 @@ impl SstableRangeIter {
                 return Ok(None);
             }
             let entry = &meta.index[self.next_block];
-            match end_ref {
-                Bound::Included(e) if entry.first_key.as_slice() > e => {
-                    self.done = true;
-                    return Ok(None);
-                }
-                Bound::Excluded(e) if entry.first_key.as_slice() >= e => {
-                    self.done = true;
-                    return Ok(None);
-                }
-                _ => {}
+            if past_end(&entry.first_key, end_ref) {
+                self.done = true;
+                return Ok(None);
             }
             let records = read_block_cached(
                 &self.path,
@@ -635,22 +622,30 @@ pub fn scan_sstable_cached(
     Ok(out)
 }
 
+fn decode_checked_block(
+    file: &mut File,
+    offset: u64,
+    data_block_end: u64,
+    path: &Path,
+) -> Result<Block, DBError> {
+    if offset >= data_block_end {
+        return Err(DBError::Corrupted(format!(
+            "SSTable block offset out of range: {}",
+            path.display()
+        )));
+    }
+    Block::decode(file, offset)
+}
+
 pub fn read_all_records(path: &Path) -> Result<Vec<(Vec<u8>, MemtableRecord)>, DBError> {
     let (footer, index, _) = read_sections(path)?;
     let mut file = File::open(path)?;
     let mut out = Vec::new();
     for entry in &index {
-        if entry.block_offset >= footer.data_block_end {
-            return Err(DBError::Corrupted(format!(
-                "SSTable block offset out of range: {}",
-                path.display()
-            )));
-        }
-        let block = Block::decode(&mut file, entry.block_offset)?;
+        let block = decode_checked_block(&mut file, entry.block_offset, footer.data_block_end, path)?;
         if let Some(records) = block.data {
             for record in records {
-                let key = record.key.clone();
-                out.push((key, record));
+                out.push((record.key.clone(), record));
             }
         }
     }
@@ -672,13 +667,7 @@ pub fn verify_sstable(path: &Path, meta: &CfSSTableMeta) -> Result<(), DBError> 
     let mut last_key: Option<Vec<u8>> = None;
 
     for entry in &index {
-        if entry.block_offset >= footer.data_block_end {
-            return Err(DBError::Corrupted(format!(
-                "SSTable block offset out of range: {}",
-                path.display()
-            )));
-        }
-        let block = Block::decode(&mut file, entry.block_offset)?;
+        let block = decode_checked_block(&mut file, entry.block_offset, footer.data_block_end, path)?;
         let records = block.data.ok_or_else(|| {
             DBError::Corrupted(format!("SSTable block missing records: {}", path.display()))
         })?;
@@ -699,9 +688,7 @@ pub fn verify_sstable(path: &Path, meta: &CfSSTableMeta) -> Result<(), DBError> 
             )));
         }
         for record in records {
-            if let Some(prev) = &prev_key
-                && prev >= &record.key
-            {
+            if prev_key.as_ref().is_some_and(|prev| prev >= &record.key) {
                 return Err(DBError::Corrupted(format!(
                     "SSTable keys not strictly sorted: {}",
                     path.display()
@@ -741,11 +728,8 @@ pub fn merge_records_newest(
 ) -> Vec<(Vec<u8>, MemtableRecord)> {
     let mut merged: BTreeMap<Vec<u8>, MemtableRecord> = BTreeMap::new();
     for (key, record) in inputs {
-        match merged.get(&key) {
-            Some(existing) if existing.lsn > record.lsn => {}
-            _ => {
-                merged.insert(key, record);
-            }
+        if merged.get(&key).is_none_or(|existing| existing.lsn <= record.lsn) {
+            merged.insert(key, record);
         }
     }
     merged.into_iter().collect()

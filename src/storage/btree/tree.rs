@@ -30,6 +30,22 @@ fn read_raw_page(
     }
 }
 
+fn read_checked_page(
+    store: &PagerStore,
+    txn: Option<&PageTxn>,
+    file_id: FileId,
+    page_id: PageId,
+    page_count: u64,
+    label: &str,
+) -> Result<[u8; PAGE_SIZE], DBError> {
+    if page_id == 0 || page_id >= page_count {
+        return Err(DBError::Corrupted(format!(
+            "{label} page_id {page_id} out of range for page_count {page_count}"
+        )));
+    }
+    read_raw_page(store, txn, file_id, page_id)
+}
+
 fn read_header(
     store: &PagerStore,
     txn: Option<&PageTxn>,
@@ -58,12 +74,7 @@ fn read_node(
     page_id: PageId,
     page_count: u64,
 ) -> Result<NodePage, DBError> {
-    if page_id == 0 || page_id >= page_count {
-        return Err(DBError::Corrupted(format!(
-            "node page_id {page_id} out of range for page_count {page_count}"
-        )));
-    }
-    let raw = read_raw_page(store, txn, file_id, page_id)?;
+    let raw = read_checked_page(store, txn, file_id, page_id, page_count, "node")?;
     match peek_page_kind(&raw)? {
         PageKind::Internal => Ok(NodePage::Internal(InternalPage::decode(&raw)?)),
         PageKind::Leaf => Ok(NodePage::Leaf(LeafPage::decode(&raw)?)),
@@ -80,12 +91,7 @@ fn read_leaf(
     page_id: PageId,
     page_count: u64,
 ) -> Result<LeafPage, DBError> {
-    if page_id == 0 || page_id >= page_count {
-        return Err(DBError::Corrupted(format!(
-            "leaf page_id {page_id} out of range for page_count {page_count}"
-        )));
-    }
-    let raw = read_raw_page(store, txn, file_id, page_id)?;
+    let raw = read_checked_page(store, txn, file_id, page_id, page_count, "leaf")?;
     LeafPage::decode(&raw)
 }
 
@@ -96,12 +102,7 @@ fn read_internal(
     page_id: PageId,
     page_count: u64,
 ) -> Result<InternalPage, DBError> {
-    if page_id == 0 || page_id >= page_count {
-        return Err(DBError::Corrupted(format!(
-            "internal page_id {page_id} out of range for page_count {page_count}"
-        )));
-    }
-    let raw = read_raw_page(store, txn, file_id, page_id)?;
+    let raw = read_checked_page(store, txn, file_id, page_id, page_count, "internal")?;
     InternalPage::decode(&raw)
 }
 
@@ -134,8 +135,7 @@ fn alloc_page(
                 header.page_count
             )));
         }
-        let raw = txn.read_page(store, file_id, page_id)?;
-        let free = FreePage::decode(&raw)?;
+        let free = FreePage::decode(&txn.read_page(store, file_id, page_id)?)?;
         if free.next_free >= header.page_count {
             return Err(DBError::Corrupted(format!(
                 "freelist next_free {} out of range",
@@ -166,11 +166,39 @@ fn free_page(
             header.page_count
         )));
     }
-    let free = FreePage {
-        next_free: header.free_list_head,
-    };
-    txn.write_page(file_id, page_id, free.encode()?);
+    txn.write_page(
+        file_id,
+        page_id,
+        FreePage {
+            next_free: header.free_list_head,
+        }
+        .encode()?,
+    );
     header.free_list_head = page_id;
+    Ok(())
+}
+
+fn walk_overflow_chain(
+    store: &PagerStore,
+    txn: Option<&PageTxn>,
+    file_id: FileId,
+    first_page: PageId,
+    page_count: u64,
+    visited: &mut BTreeSet<PageId>,
+    mut on_page: impl FnMut(PageId, OverflowPage) -> Result<(), DBError>,
+) -> Result<(), DBError> {
+    let mut current = first_page;
+    while current != 0 {
+        if current >= page_count || !visited.insert(current) {
+            return Err(DBError::Corrupted(format!(
+                "corrupt overflow chain link {current}"
+            )));
+        }
+        let overflow = OverflowPage::decode(&read_raw_page(store, txn, file_id, current)?)?;
+        let next = overflow.next_page;
+        on_page(current, overflow)?;
+        current = next;
+    }
     Ok(())
 }
 
@@ -193,11 +221,15 @@ fn write_overflow_chain(
     }
     for (idx, chunk) in chunks.into_iter().enumerate() {
         let next_page = page_ids.get(idx + 1).copied().unwrap_or(0);
-        let overflow = OverflowPage {
-            next_page,
-            data: chunk.to_vec(),
-        };
-        txn.write_page(file_id, page_ids[idx], overflow.encode()?);
+        txn.write_page(
+            file_id,
+            page_ids[idx],
+            OverflowPage {
+                next_page,
+                data: chunk.to_vec(),
+            }
+            .encode()?,
+        );
     }
     Ok(page_ids[0])
 }
@@ -222,28 +254,26 @@ fn read_overflow_chain(
         .map_err(|_| DBError::Corrupted("overflow total_len exceeds usize".into()))?;
     let mut out = Vec::with_capacity(capacity.min(64 * 1024));
     let mut visited = BTreeSet::new();
-    let mut current = first_page;
-
-    while current != 0 {
-        if current >= page_count || !visited.insert(current) {
-            return Err(DBError::Corrupted(format!(
-                "corrupt overflow chain link {current}"
-            )));
-        }
-        let raw = read_raw_page(store, txn, file_id, current)?;
-        let overflow = OverflowPage::decode(&raw)?;
-        let next_len = (out.len() as u64)
-            .checked_add(overflow.data.len() as u64)
-            .ok_or_else(|| DBError::Corrupted("overflow size sum overflow".into()))?;
-        if next_len > total_len {
-            return Err(DBError::Corrupted(format!(
-                "overflow chain exceeds declared length {total_len}"
-            )));
-        }
-        out.extend_from_slice(&overflow.data);
-        current = overflow.next_page;
-    }
-
+    walk_overflow_chain(
+        store,
+        txn,
+        file_id,
+        first_page,
+        page_count,
+        &mut visited,
+        |_, overflow| {
+            let next_len = (out.len() as u64)
+                .checked_add(overflow.data.len() as u64)
+                .ok_or_else(|| DBError::Corrupted("overflow size sum overflow".into()))?;
+            if next_len > total_len {
+                return Err(DBError::Corrupted(format!(
+                    "overflow chain exceeds declared length {total_len}"
+                )));
+            }
+            out.extend_from_slice(&overflow.data);
+            Ok(())
+        },
+    )?;
     if out.len() as u64 != total_len {
         return Err(DBError::Corrupted(format!(
             "overflow chain length mismatch: expected {total_len}, got {}",
@@ -261,17 +291,21 @@ fn free_overflow_chain(
     first_page: PageId,
 ) -> Result<(), DBError> {
     let mut visited = BTreeSet::new();
-    let mut current = first_page;
-    while current != 0 {
-        if current >= header.page_count || !visited.insert(current) {
-            return Err(DBError::Corrupted(format!(
-                "corrupt overflow chain link {current} during free"
-            )));
-        }
-        let raw = txn.read_page(store, file_id, current)?;
-        let overflow = OverflowPage::decode(&raw)?;
-        free_page(txn, file_id, header, current)?;
-        current = overflow.next_page;
+    let mut to_free = Vec::new();
+    walk_overflow_chain(
+        store,
+        Some(txn),
+        file_id,
+        first_page,
+        header.page_count,
+        &mut visited,
+        |page_id, _| {
+            to_free.push(page_id);
+            Ok(())
+        },
+    )?;
+    for page_id in to_free {
+        free_page(txn, file_id, header, page_id)?;
     }
     Ok(())
 }
@@ -285,10 +319,9 @@ fn encode_payload(
     value: &[u8],
 ) -> Result<LeafPayload, DBError> {
     if should_overflow(key.len(), value.len()) {
-        let first_page = write_overflow_chain(store, txn, file_id, header, value)?;
         Ok(LeafPayload::Overflow {
             total_len: value.len() as u64,
-            first_page,
+            first_page: write_overflow_chain(store, txn, file_id, header, value)?,
         })
     } else {
         Ok(LeafPayload::Inline(value.to_vec()))
@@ -321,7 +354,6 @@ fn descend_with_path(
     let mut path = Vec::new();
     let mut current = header.root_page_id;
     let mut depth = 0u64;
-
     loop {
         depth += 1;
         if depth > header.page_count {
@@ -339,12 +371,12 @@ fn descend_with_path(
     }
 }
 
-fn descend_readonly(
+fn descend_leaf(
     store: &PagerStore,
     txn: Option<&PageTxn>,
     file_id: FileId,
     header: &HeaderPage,
-    key: &[u8],
+    key: Option<&[u8]>,
 ) -> Result<(PageId, LeafPage), DBError> {
     let mut current = header.root_page_id;
     let mut depth = 0u64;
@@ -355,30 +387,27 @@ fn descend_readonly(
         }
         match read_node(store, txn, file_id, current, header.page_count)? {
             NodePage::Internal(internal) => {
-                let child_idx = find_child_idx(&internal.entries, key);
-                current = child_at(&internal, child_idx)?;
+                current = match key {
+                    Some(k) => child_at(&internal, find_child_idx(&internal.entries, k))?,
+                    None => internal.first_child,
+                };
             }
             NodePage::Leaf(leaf) => return Ok((current, leaf)),
         }
     }
 }
 
-fn descend_leftmost_readonly(
-    store: &PagerStore,
-    txn: Option<&PageTxn>,
-    file_id: FileId,
-    header: &HeaderPage,
-) -> Result<(PageId, LeafPage), DBError> {
-    let mut current = header.root_page_id;
-    let mut depth = 0u64;
-    loop {
-        depth += 1;
-        if depth > header.page_count {
-            return Err(DBError::Corrupted("cycle detected while seeking leftmost leaf".into()));
-        }
-        match read_node(store, txn, file_id, current, header.page_count)? {
-            NodePage::Internal(internal) => current = internal.first_child,
-            NodePage::Leaf(leaf) => return Ok((current, leaf)),
+fn update_best_split(
+    best: &mut Option<(usize, usize)>,
+    split_at: usize,
+    left_bytes: usize,
+    right_bytes: usize,
+    usable: usize,
+) {
+    if left_bytes <= usable && right_bytes <= usable {
+        let diff = left_bytes.abs_diff(right_bytes);
+        if best.is_none_or(|(_, best_diff)| diff < best_diff) {
+            *best = Some((split_at, diff));
         }
     }
 }
@@ -389,20 +418,14 @@ fn choose_leaf_split(entries: &[LeafEntry]) -> Result<usize, DBError> {
     }
     let total: usize = entries.iter().map(leaf_entry_bytes).sum();
     let mut left_bytes = 0usize;
-    let mut best: Option<(usize, usize)> = None;
+    let mut best = None;
     for (idx, entry) in entries.iter().enumerate() {
         left_bytes += leaf_entry_bytes(entry);
         let split_at = idx + 1;
         if split_at >= entries.len() {
             break;
         }
-        let right_bytes = total - left_bytes;
-        if left_bytes <= LEAF_USABLE_BYTES && right_bytes <= LEAF_USABLE_BYTES {
-            let diff = left_bytes.abs_diff(right_bytes);
-            if best.is_none_or(|(_, best_diff)| diff < best_diff) {
-                best = Some((split_at, diff));
-            }
-        }
+        update_best_split(&mut best, split_at, left_bytes, total - left_bytes, LEAF_USABLE_BYTES);
     }
     best.map(|(idx, _)| idx)
         .ok_or_else(|| DBError::StorageError("unable to find valid leaf split point".into()))
@@ -416,20 +439,58 @@ fn choose_internal_split(entries: &[InternalEntry]) -> Result<usize, DBError> {
     }
     let total: usize = entries.iter().map(internal_entry_bytes).sum();
     let mut left_bytes = 0usize;
-    let mut best: Option<(usize, usize)> = None;
+    let mut best = None;
     for split_at in 1..entries.len() - 1 {
         left_bytes += internal_entry_bytes(&entries[split_at - 1]);
-        let promoted_bytes = internal_entry_bytes(&entries[split_at]);
-        let right_bytes = total - left_bytes - promoted_bytes;
-        if left_bytes <= INTERNAL_USABLE_BYTES && right_bytes <= INTERNAL_USABLE_BYTES {
-            let diff = left_bytes.abs_diff(right_bytes);
-            if best.is_none_or(|(_, best_diff)| diff < best_diff) {
-                best = Some((split_at, diff));
-            }
-        }
+        let right_bytes = total - left_bytes - internal_entry_bytes(&entries[split_at]);
+        update_best_split(&mut best, split_at, left_bytes, right_bytes, INTERNAL_USABLE_BYTES);
     }
     best.map(|(idx, _)| idx)
         .ok_or_else(|| DBError::StorageError("unable to find valid internal split point".into()))
+}
+
+fn write_new_root(
+    store: &PagerStore,
+    txn: &mut PageTxn,
+    file_id: FileId,
+    header: &mut HeaderPage,
+    first_child: PageId,
+    key: Vec<u8>,
+    right_child: PageId,
+) -> Result<(), DBError> {
+    let new_root_id = alloc_page(store, txn, file_id, header)?;
+    let new_root = InternalPage {
+        first_child,
+        entries: vec![InternalEntry { key, right_child }],
+    };
+    txn.write_page(file_id, new_root_id, new_root.encode()?);
+    header.root_page_id = new_root_id;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_into_parent(
+    store: &PagerStore,
+    txn: &mut PageTxn,
+    file_id: FileId,
+    header: &mut HeaderPage,
+    path: &mut Vec<(PageId, InternalPage, usize)>,
+    left_id: PageId,
+    promoted_key: Vec<u8>,
+    right_id: PageId,
+) -> Result<(), DBError> {
+    if let Some((parent_id, mut parent, child_idx)) = path.pop() {
+        parent.entries.insert(
+            child_idx,
+            InternalEntry {
+                key: promoted_key,
+                right_child: right_id,
+            },
+        );
+        propagate_internal_split(store, txn, file_id, header, path, parent_id, parent)
+    } else {
+        write_new_root(store, txn, file_id, header, left_id, promoted_key, right_id)
+    }
 }
 
 fn propagate_internal_split(
@@ -468,28 +529,29 @@ fn propagate_internal_split(
             current_id = parent_id;
             current = parent;
         } else {
-            let new_root_id = alloc_page(store, txn, file_id, header)?;
-            let new_root = InternalPage {
-                first_child: current_id,
-                entries: vec![InternalEntry {
-                    key: promoted.key,
-                    right_child: right_id,
-                }],
-            };
-            txn.write_page(file_id, new_root_id, new_root.encode()?);
-            header.root_page_id = new_root_id;
-            return Ok(());
+            return write_new_root(store, txn, file_id, header, current_id, promoted.key, right_id);
         }
     }
 }
 
+fn can_borrow_from(
+    donor_len: usize,
+    donor_bytes: usize,
+    receiver_empty: bool,
+    receiver_bytes: usize,
+    added_bytes: usize,
+    usable: usize,
+) -> bool {
+    donor_len >= 2
+        && (receiver_empty || (donor_bytes > receiver_bytes && receiver_bytes + added_bytes <= usable))
+}
+
 fn merged_leaf_fits(left: &[LeafEntry], right: &[LeafEntry]) -> bool {
-    let total: usize = left
-        .iter()
+    left.iter()
         .chain(right.iter())
         .map(leaf_entry_bytes)
-        .sum();
-    total <= LEAF_USABLE_BYTES
+        .sum::<usize>()
+        <= LEAF_USABLE_BYTES
 }
 
 fn merged_internal_fits(
@@ -501,13 +563,67 @@ fn merged_internal_fits(
         key: sep_key.to_vec(),
         right_child: 1,
     });
-    let total: usize = left
-        .iter()
+    left.iter()
         .chain(right.iter())
         .map(internal_entry_bytes)
         .sum::<usize>()
-        .saturating_add(sep_size);
-    total <= INTERNAL_USABLE_BYTES
+        .saturating_add(sep_size)
+        <= INTERNAL_USABLE_BYTES
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_leaves(
+    store: &PagerStore,
+    txn: &mut PageTxn,
+    file_id: FileId,
+    header: &mut HeaderPage,
+    path: &mut Vec<(PageId, InternalPage, usize)>,
+    parent_id: PageId,
+    mut parent: InternalPage,
+    sep_idx: usize,
+    left_id: PageId,
+    mut left: LeafPage,
+    right_id: PageId,
+    right: LeafPage,
+) -> Result<(), DBError> {
+    let after_id = right.next_leaf;
+    left.entries.extend(right.entries);
+    left.next_leaf = after_id;
+    txn.write_page(file_id, left_id, left.encode()?);
+    if after_id != 0 {
+        let mut after = read_leaf(store, Some(txn), file_id, after_id, header.page_count)?;
+        after.prev_leaf = left_id;
+        txn.write_page(file_id, after_id, after.encode()?);
+    }
+    free_page(txn, file_id, header, right_id)?;
+    parent.entries.remove(sep_idx);
+    rebalance_internal(store, txn, file_id, header, path, parent_id, parent)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_internals(
+    store: &PagerStore,
+    txn: &mut PageTxn,
+    file_id: FileId,
+    header: &mut HeaderPage,
+    path: &mut Vec<(PageId, InternalPage, usize)>,
+    parent_id: PageId,
+    mut parent: InternalPage,
+    sep_idx: usize,
+    left_id: PageId,
+    mut left: InternalPage,
+    right_id: PageId,
+    right: InternalPage,
+) -> Result<(), DBError> {
+    let sep = parent.entries.remove(sep_idx);
+    left.entries.push(InternalEntry {
+        key: sep.key,
+        right_child: right.first_child,
+    });
+    left.entries.extend(right.entries);
+    txn.write_page(file_id, left_id, left.encode()?);
+    free_page(txn, file_id, header, right_id)?;
+    rebalance_internal(store, txn, file_id, header, path, parent_id, parent)
 }
 
 fn rebalance_leaf(
@@ -519,50 +635,38 @@ fn rebalance_leaf(
     leaf_id: PageId,
     mut leaf: LeafPage,
 ) -> Result<(), DBError> {
-    if path.is_empty() || (!leaf.entries.is_empty() && leaf.used_bytes() >= LEAF_USABLE_BYTES / 2) {
+    if (!leaf.entries.is_empty() && leaf.used_bytes() >= LEAF_USABLE_BYTES / 2)
+        || path.is_empty()
+    {
         txn.write_page(file_id, leaf_id, leaf.encode()?);
         return Ok(());
     }
-
-    let (parent_id, mut parent, child_idx) = match path.pop() {
-        Some(frame) => frame,
-        None => {
-            txn.write_page(file_id, leaf_id, leaf.encode()?);
-            return Ok(());
-        }
-    };
+    let (parent_id, mut parent, child_idx) = path.pop().unwrap();
 
     if child_idx > 0 {
         let left_id = child_at(&parent, child_idx - 1)?;
         let mut left = read_leaf(store, Some(txn), file_id, left_id, header.page_count)?;
         if merged_leaf_fits(&left.entries, &leaf.entries) {
-            let after_id = leaf.next_leaf;
-            left.entries.extend(leaf.entries);
-            left.next_leaf = after_id;
-            txn.write_page(file_id, left_id, left.encode()?);
-            if after_id != 0 {
-                let mut after = read_leaf(store, Some(txn), file_id, after_id, header.page_count)?;
-                after.prev_leaf = left_id;
-                txn.write_page(file_id, after_id, after.encode()?);
-            }
-            free_page(txn, file_id, header, leaf_id)?;
-            parent.entries.remove(child_idx - 1);
-            return rebalance_internal(store, txn, file_id, header, path, parent_id, parent);
+            return merge_leaves(
+                store, txn, file_id, header, path, parent_id, parent, child_idx - 1, left_id, left,
+                leaf_id, leaf,
+            );
         }
-        if left.entries.len() >= 2
-            && (leaf.entries.is_empty()
-                || (left.used_bytes() > leaf.used_bytes()
-                    && leaf.used_bytes() + leaf_entry_bytes(&left.entries[left.entries.len() - 1])
-                        <= LEAF_USABLE_BYTES))
+        let added = leaf_entry_bytes(&left.entries[left.entries.len() - 1]);
+        if can_borrow_from(
+            left.entries.len(),
+            left.used_bytes(),
+            leaf.entries.is_empty(),
+            leaf.used_bytes(),
+            added,
+            LEAF_USABLE_BYTES,
+        ) && let Some(moved) = left.entries.pop()
         {
-            if let Some(moved) = left.entries.pop() {
-                let new_sep = moved.key.clone();
-                leaf.entries.insert(0, moved);
-                parent.entries[child_idx - 1].key = new_sep;
-                txn.write_page(file_id, left_id, left.encode()?);
-                txn.write_page(file_id, leaf_id, leaf.encode()?);
-                return propagate_internal_split(store, txn, file_id, header, path, parent_id, parent);
-            }
+            parent.entries[child_idx - 1].key = moved.key.clone();
+            leaf.entries.insert(0, moved);
+            txn.write_page(file_id, left_id, left.encode()?);
+            txn.write_page(file_id, leaf_id, leaf.encode()?);
+            return propagate_internal_split(store, txn, file_id, header, path, parent_id, parent);
         }
     }
 
@@ -570,28 +674,22 @@ fn rebalance_leaf(
         let right_id = child_at(&parent, child_idx + 1)?;
         let mut right = read_leaf(store, Some(txn), file_id, right_id, header.page_count)?;
         if merged_leaf_fits(&leaf.entries, &right.entries) {
-            let after_id = right.next_leaf;
-            leaf.entries.extend(right.entries);
-            leaf.next_leaf = after_id;
-            txn.write_page(file_id, leaf_id, leaf.encode()?);
-            if after_id != 0 {
-                let mut after = read_leaf(store, Some(txn), file_id, after_id, header.page_count)?;
-                after.prev_leaf = leaf_id;
-                txn.write_page(file_id, after_id, after.encode()?);
-            }
-            free_page(txn, file_id, header, right_id)?;
-            parent.entries.remove(child_idx);
-            return rebalance_internal(store, txn, file_id, header, path, parent_id, parent);
+            return merge_leaves(
+                store, txn, file_id, header, path, parent_id, parent, child_idx, leaf_id, leaf,
+                right_id, right,
+            );
         }
-        if right.entries.len() >= 2
-            && (leaf.entries.is_empty()
-                || (right.used_bytes() > leaf.used_bytes()
-                    && leaf.used_bytes() + leaf_entry_bytes(&right.entries[0]) <= LEAF_USABLE_BYTES))
-        {
+        if can_borrow_from(
+            right.entries.len(),
+            right.used_bytes(),
+            leaf.entries.is_empty(),
+            leaf.used_bytes(),
+            leaf_entry_bytes(&right.entries[0]),
+            LEAF_USABLE_BYTES,
+        ) {
             let moved = right.entries.remove(0);
-            let new_sep = right.entries[0].key.clone();
+            parent.entries[child_idx].key = right.entries[0].key.clone();
             leaf.entries.push(moved);
-            parent.entries[child_idx].key = new_sep;
             txn.write_page(file_id, leaf_id, leaf.encode()?);
             txn.write_page(file_id, right_id, right.encode()?);
             return propagate_internal_split(store, txn, file_id, header, path, parent_id, parent);
@@ -612,7 +710,7 @@ fn rebalance_internal(
     node_id: PageId,
     mut node: InternalPage,
 ) -> Result<(), DBError> {
-    if path.is_empty() {
+    let Some((parent_id, mut parent, child_idx)) = path.pop() else {
         if node.entries.is_empty() {
             header.root_page_id = node.first_child;
             free_page(txn, file_id, header, node_id)?;
@@ -620,98 +718,143 @@ fn rebalance_internal(
             txn.write_page(file_id, node_id, node.encode()?);
         }
         return Ok(());
-    }
-
+    };
     if !node.entries.is_empty() && node.used_bytes() >= INTERNAL_USABLE_BYTES / 2 {
+        path.push((parent_id, parent, child_idx));
         txn.write_page(file_id, node_id, node.encode()?);
         return Ok(());
     }
 
-    let (parent_id, mut parent, child_idx) = match path.pop() {
-        Some(frame) => frame,
-        None => {
-            txn.write_page(file_id, node_id, node.encode()?);
-            return Ok(());
-        }
-    };
-
     if child_idx > 0 {
         let left_id = child_at(&parent, child_idx - 1)?;
         let mut left = read_internal(store, Some(txn), file_id, left_id, header.page_count)?;
-        let sep_key = &parent.entries[child_idx - 1].key;
-        if merged_internal_fits(&left.entries, sep_key, &node.entries) {
-            let sep = parent.entries.remove(child_idx - 1);
-            left.entries.push(InternalEntry {
-                key: sep.key,
-                right_child: node.first_child,
-            });
-            left.entries.extend(node.entries);
-            txn.write_page(file_id, left_id, left.encode()?);
-            free_page(txn, file_id, header, node_id)?;
-            return rebalance_internal(store, txn, file_id, header, path, parent_id, parent);
+        if merged_internal_fits(&left.entries, &parent.entries[child_idx - 1].key, &node.entries) {
+            return merge_internals(
+                store, txn, file_id, header, path, parent_id, parent, child_idx - 1, left_id, left,
+                node_id, node,
+            );
         }
-        if left.entries.len() >= 2 {
-            let down_entry = InternalEntry {
-                key: parent.entries[child_idx - 1].key.clone(),
-                right_child: node.first_child,
-            };
-            if node.entries.is_empty()
-                || (left.used_bytes() > node.used_bytes()
-                    && node.used_bytes() + internal_entry_bytes(&down_entry) <= INTERNAL_USABLE_BYTES)
-            {
-                if let Some(moved) = left.entries.pop() {
-                    node.first_child = moved.right_child;
-                    node.entries.insert(0, down_entry);
-                    parent.entries[child_idx - 1].key = moved.key;
-                    txn.write_page(file_id, left_id, left.encode()?);
-                    txn.write_page(file_id, node_id, node.encode()?);
-                    return propagate_internal_split(
-                        store, txn, file_id, header, path, parent_id, parent,
-                    );
-                }
-            }
+        let down_entry = InternalEntry {
+            key: parent.entries[child_idx - 1].key.clone(),
+            right_child: node.first_child,
+        };
+        if can_borrow_from(
+            left.entries.len(),
+            left.used_bytes(),
+            node.entries.is_empty(),
+            node.used_bytes(),
+            internal_entry_bytes(&down_entry),
+            INTERNAL_USABLE_BYTES,
+        ) && let Some(moved) = left.entries.pop()
+        {
+            node.first_child = moved.right_child;
+            node.entries.insert(0, down_entry);
+            parent.entries[child_idx - 1].key = moved.key;
+            txn.write_page(file_id, left_id, left.encode()?);
+            txn.write_page(file_id, node_id, node.encode()?);
+            return propagate_internal_split(store, txn, file_id, header, path, parent_id, parent);
         }
     }
 
     if child_idx < parent.entries.len() {
         let right_id = child_at(&parent, child_idx + 1)?;
         let mut right = read_internal(store, Some(txn), file_id, right_id, header.page_count)?;
-        let sep_key = &parent.entries[child_idx].key;
-        if merged_internal_fits(&node.entries, sep_key, &right.entries) {
-            let sep = parent.entries.remove(child_idx);
-            node.entries.push(InternalEntry {
-                key: sep.key,
-                right_child: right.first_child,
-            });
-            node.entries.extend(right.entries);
-            txn.write_page(file_id, node_id, node.encode()?);
-            free_page(txn, file_id, header, right_id)?;
-            return rebalance_internal(store, txn, file_id, header, path, parent_id, parent);
+        if merged_internal_fits(&node.entries, &parent.entries[child_idx].key, &right.entries) {
+            return merge_internals(
+                store, txn, file_id, header, path, parent_id, parent, child_idx, node_id, node,
+                right_id, right,
+            );
         }
-        if right.entries.len() >= 2 {
-            let down_entry = InternalEntry {
-                key: parent.entries[child_idx].key.clone(),
-                right_child: right.first_child,
-            };
-            if node.entries.is_empty()
-                || (right.used_bytes() > node.used_bytes()
-                    && node.used_bytes() + internal_entry_bytes(&down_entry) <= INTERNAL_USABLE_BYTES)
-            {
-                let moved = right.entries.remove(0);
-                right.first_child = moved.right_child;
-                node.entries.push(down_entry);
-                parent.entries[child_idx].key = moved.key;
-                txn.write_page(file_id, node_id, node.encode()?);
-                txn.write_page(file_id, right_id, right.encode()?);
-                return propagate_internal_split(
-                    store, txn, file_id, header, path, parent_id, parent,
-                );
-            }
+        let down_entry = InternalEntry {
+            key: parent.entries[child_idx].key.clone(),
+            right_child: right.first_child,
+        };
+        if can_borrow_from(
+            right.entries.len(),
+            right.used_bytes(),
+            node.entries.is_empty(),
+            node.used_bytes(),
+            internal_entry_bytes(&down_entry),
+            INTERNAL_USABLE_BYTES,
+        ) {
+            let moved = right.entries.remove(0);
+            right.first_child = moved.right_child;
+            node.entries.push(down_entry);
+            parent.entries[child_idx].key = moved.key;
+            txn.write_page(file_id, node_id, node.encode()?);
+            txn.write_page(file_id, right_id, right.encode()?);
+            return propagate_internal_split(store, txn, file_id, header, path, parent_id, parent);
         }
     }
 
     txn.write_page(file_id, node_id, node.encode()?);
     txn.write_page(file_id, parent_id, parent.encode()?);
+    Ok(())
+}
+
+fn verify_leaf_links(leaf_links: &[(PageId, PageId, PageId)]) -> Result<(), DBError> {
+    if leaf_links.is_empty() {
+        return Err(DBError::Corrupted("tree contains no leaf pages".into()));
+    }
+    if leaf_links[0].1 != 0 {
+        return Err(DBError::Corrupted("leftmost leaf prev_leaf is non-zero".into()));
+    }
+    if leaf_links[leaf_links.len() - 1].2 != 0 {
+        return Err(DBError::Corrupted("rightmost leaf next_leaf is non-zero".into()));
+    }
+    for pair in leaf_links.windows(2) {
+        if pair[0].2 != pair[1].0 || pair[1].1 != pair[0].0 {
+            return Err(DBError::Corrupted(format!(
+                "broken leaf doubly-linked list between {} and {}",
+                pair[0].0, pair[1].0
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_freelist(
+    store: &PagerStore,
+    file_id: FileId,
+    header: &HeaderPage,
+    seen_pages: &mut BTreeSet<PageId>,
+) -> Result<u64, DBError> {
+    let mut free_pages = 0u64;
+    let mut free_cursor = header.free_list_head;
+    while free_cursor != 0 {
+        if free_cursor >= header.page_count || !seen_pages.insert(free_cursor) {
+            return Err(DBError::Corrupted(format!(
+                "cycle or overlap in freelist at page {free_cursor}"
+            )));
+        }
+        free_cursor = FreePage::decode(&store.read_page(file_id, free_cursor)?)?.next_free;
+        free_pages += 1;
+    }
+    Ok(free_pages)
+}
+
+fn check_bounds(
+    key: &[u8],
+    min_bound: Option<&[u8]>,
+    max_bound: Option<&[u8]>,
+    strict_min: bool,
+    page_id: PageId,
+    label: &str,
+) -> Result<(), DBError> {
+    if let Some(lo) = min_bound
+        && (if strict_min { key <= lo } else { key < lo })
+    {
+        return Err(DBError::Corrupted(format!(
+            "{label} violates lower bound on page {page_id}"
+        )));
+    }
+    if let Some(hi) = max_bound
+        && key >= hi
+    {
+        return Err(DBError::Corrupted(format!(
+            "{label} violates upper bound on page {page_id}"
+        )));
+    }
     Ok(())
 }
 
@@ -748,18 +891,15 @@ impl PagedBTree {
     ) -> Result<Option<Vec<u8>>, DBError> {
         validate_key(key)?;
         let header = read_header(store, txn, file_id)?;
-        let (_, leaf) = descend_readonly(store, txn, file_id, &header, key)?;
+        let (_, leaf) = descend_leaf(store, txn, file_id, &header, Some(key))?;
         match leaf.entries.binary_search_by(|entry| entry.key.as_slice().cmp(key)) {
-            Ok(idx) => {
-                let value = resolve_payload(
-                    store,
-                    txn,
-                    file_id,
-                    header.page_count,
-                    &leaf.entries[idx].payload,
-                )?;
-                Ok(Some(value))
-            }
+            Ok(idx) => Ok(Some(resolve_payload(
+                store,
+                txn,
+                file_id,
+                header.page_count,
+                &leaf.entries[idx].payload,
+            )?)),
             Err(_) => Ok(None),
         }
     }
@@ -788,17 +928,17 @@ impl PagedBTree {
                 if let LeafPayload::Overflow { first_page, .. } = existing_payload {
                     free_overflow_chain(store, txn, file_id, &mut header, first_page)?;
                 }
-                let new_payload = encode_payload(store, txn, file_id, &mut header, key, value)?;
-                leaf.entries[idx].payload = new_payload;
+                leaf.entries[idx].payload =
+                    encode_payload(store, txn, file_id, &mut header, key, value)?;
                 Some(previous)
             }
             Err(idx) => {
-                let new_payload = encode_payload(store, txn, file_id, &mut header, key, value)?;
+                let payload = encode_payload(store, txn, file_id, &mut header, key, value)?;
                 leaf.entries.insert(
                     idx,
                     LeafEntry {
                         key: key.to_vec(),
-                        payload: new_payload,
+                        payload,
                     },
                 );
                 None
@@ -830,29 +970,16 @@ impl PagedBTree {
         }
         txn.write_page(file_id, leaf_id, leaf.encode()?);
         txn.write_page(file_id, right_id, right_leaf.encode()?);
-
-        if let Some((parent_id, mut parent, child_idx)) = path.pop() {
-            parent.entries.insert(
-                child_idx,
-                InternalEntry {
-                    key: promoted_key,
-                    right_child: right_id,
-                },
-            );
-            propagate_internal_split(store, txn, file_id, &mut header, &mut path, parent_id, parent)?;
-        } else {
-            let new_root_id = alloc_page(store, txn, file_id, &mut header)?;
-            let new_root = InternalPage {
-                first_child: leaf_id,
-                entries: vec![InternalEntry {
-                    key: promoted_key,
-                    right_child: right_id,
-                }],
-            };
-            txn.write_page(file_id, new_root_id, new_root.encode()?);
-            header.root_page_id = new_root_id;
-        }
-
+        insert_into_parent(
+            store,
+            txn,
+            file_id,
+            &mut header,
+            &mut path,
+            leaf_id,
+            promoted_key,
+            right_id,
+        )?;
         write_header(txn, file_id, &header)?;
         Ok(old_value)
     }
@@ -867,11 +994,9 @@ impl PagedBTree {
         let mut header = read_header(store, Some(txn), file_id)?;
         let (mut path, leaf_id, mut leaf) = descend_with_path(store, txn, file_id, &header, key)?;
 
-        let idx = match leaf.entries.binary_search_by(|entry| entry.key.as_slice().cmp(key)) {
-            Ok(idx) => idx,
-            Err(_) => return Ok(None),
+        let Ok(idx) = leaf.entries.binary_search_by(|entry| entry.key.as_slice().cmp(key)) else {
+            return Ok(None);
         };
-
         let removed = leaf.entries.remove(idx);
         let old_value = resolve_payload(
             store,
@@ -897,12 +1022,11 @@ impl PagedBTree {
         end: Bound<&[u8]>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, DBError> {
         let header = read_header(store, txn, file_id)?;
-        let (mut leaf_id, mut leaf) = match start {
-            Bound::Unbounded => descend_leftmost_readonly(store, txn, file_id, &header)?,
-            Bound::Included(key) | Bound::Excluded(key) => {
-                descend_readonly(store, txn, file_id, &header, key)?
-            }
+        let start_key = match start {
+            Bound::Unbounded => None,
+            Bound::Included(key) | Bound::Excluded(key) => Some(key),
         };
+        let (mut leaf_id, mut leaf) = descend_leaf(store, txn, file_id, &header, start_key)?;
 
         let mut results = Vec::new();
         let mut visited = BTreeSet::new();
@@ -914,20 +1038,18 @@ impl PagedBTree {
             }
             for entry in &leaf.entries {
                 let key = entry.key.as_slice();
-                let before_start = match start {
+                if match start {
                     Bound::Unbounded => false,
                     Bound::Included(s) => key < s,
                     Bound::Excluded(s) => key <= s,
-                };
-                if before_start {
+                } {
                     continue;
                 }
-                let past_end = match end {
+                if match end {
                     Bound::Unbounded => false,
                     Bound::Included(e) => key > e,
                     Bound::Excluded(e) => key >= e,
-                };
-                if past_end {
+                } {
                     return Ok(results);
                 }
                 let value =
@@ -1001,26 +1123,16 @@ impl PagedBTree {
                     }
                     internal_pages += 1;
                     for entry in &internal.entries {
-                        if let Some(lo) = frame.min_bound.as_deref() {
-                            if entry.key.as_slice() <= lo {
-                                return Err(DBError::Corrupted(format!(
-                                    "internal separator violates lower bound on page {}",
-                                    frame.page_id
-                                )));
-                            }
-                        }
-                        if let Some(hi) = frame.max_bound.as_deref() {
-                            if entry.key.as_slice() >= hi {
-                                return Err(DBError::Corrupted(format!(
-                                    "internal separator violates upper bound on page {}",
-                                    frame.page_id
-                                )));
-                            }
-                        }
+                        check_bounds(
+                            &entry.key,
+                            frame.min_bound.as_deref(),
+                            frame.max_bound.as_deref(),
+                            true,
+                            frame.page_id,
+                            "internal separator",
+                        )?;
                     }
-
                     for idx in (0..internal.entries.len()).rev() {
-                        let lo = Some(internal.entries[idx].key.clone());
                         let hi = internal
                             .entries
                             .get(idx + 1)
@@ -1029,7 +1141,7 @@ impl PagedBTree {
                         stack.push(Frame {
                             page_id: internal.entries[idx].right_child,
                             depth: frame.depth + 1,
-                            min_bound: lo,
+                            min_bound: Some(internal.entries[idx].key.clone()),
                             max_bound: hi,
                         });
                     }
@@ -1061,45 +1173,39 @@ impl PagedBTree {
                     leaf_links.push((frame.page_id, leaf.prev_leaf, leaf.next_leaf));
 
                     for entry in &leaf.entries {
-                        if let Some(lo) = frame.min_bound.as_deref() {
-                            if entry.key.as_slice() < lo {
-                                return Err(DBError::Corrupted(format!(
-                                    "leaf key below lower bound on page {}",
-                                    frame.page_id
-                                )));
-                            }
-                        }
-                        if let Some(hi) = frame.max_bound.as_deref() {
-                            if entry.key.as_slice() >= hi {
-                                return Err(DBError::Corrupted(format!(
-                                    "leaf key at or above upper bound on page {}",
-                                    frame.page_id
-                                )));
-                            }
-                        }
+                        check_bounds(
+                            &entry.key,
+                            frame.min_bound.as_deref(),
+                            frame.max_bound.as_deref(),
+                            false,
+                            frame.page_id,
+                            "leaf key",
+                        )?;
                         if let LeafPayload::Overflow {
                             total_len,
                             first_page,
                         } = &entry.payload
                         {
-                            let mut current = *first_page;
                             let mut accumulated = 0u64;
-                            while current != 0 {
-                                if current >= header.page_count || !seen_pages.insert(current) {
-                                    return Err(DBError::Corrupted(format!(
-                                        "invalid or shared overflow page {current}"
-                                    )));
-                                }
-                                let raw = store.read_page(file_id, current)?;
-                                let overflow = OverflowPage::decode(&raw)?;
-                                accumulated = accumulated
-                                    .checked_add(overflow.data.len() as u64)
-                                    .ok_or_else(|| {
-                                        DBError::Corrupted("overflow total size overflow".into())
-                                    })?;
-                                overflow_pages += 1;
-                                current = overflow.next_page;
-                            }
+                            walk_overflow_chain(
+                                store,
+                                None,
+                                file_id,
+                                *first_page,
+                                header.page_count,
+                                &mut seen_pages,
+                                |_, overflow| {
+                                    accumulated = accumulated
+                                        .checked_add(overflow.data.len() as u64)
+                                        .ok_or_else(|| {
+                                            DBError::Corrupted(
+                                                "overflow total size overflow".into(),
+                                            )
+                                        })?;
+                                    overflow_pages += 1;
+                                    Ok(())
+                                },
+                            )?;
                             if accumulated != *total_len {
                                 return Err(DBError::Corrupted(format!(
                                     "overflow length mismatch: expected {total_len}, got {accumulated}"
@@ -1111,37 +1217,8 @@ impl PagedBTree {
             }
         }
 
-        if leaf_links.is_empty() {
-            return Err(DBError::Corrupted("tree contains no leaf pages".into()));
-        }
-        if leaf_links[0].1 != 0 {
-            return Err(DBError::Corrupted("leftmost leaf prev_leaf is non-zero".into()));
-        }
-        if leaf_links[leaf_links.len() - 1].2 != 0 {
-            return Err(DBError::Corrupted("rightmost leaf next_leaf is non-zero".into()));
-        }
-        for pair in leaf_links.windows(2) {
-            if pair[0].2 != pair[1].0 || pair[1].1 != pair[0].0 {
-                return Err(DBError::Corrupted(format!(
-                    "broken leaf doubly-linked list between {} and {}",
-                    pair[0].0, pair[1].0
-                )));
-            }
-        }
-
-        let mut free_pages = 0u64;
-        let mut free_cursor = header.free_list_head;
-        while free_cursor != 0 {
-            if free_cursor >= header.page_count || !seen_pages.insert(free_cursor) {
-                return Err(DBError::Corrupted(format!(
-                    "cycle or overlap in freelist at page {free_cursor}"
-                )));
-            }
-            let raw = store.read_page(file_id, free_cursor)?;
-            let free = FreePage::decode(&raw)?;
-            free_pages += 1;
-            free_cursor = free.next_free;
-        }
+        verify_leaf_links(&leaf_links)?;
+        let free_pages = verify_freelist(store, file_id, &header, &mut seen_pages)?;
 
         let live_pages = leaf_pages + internal_pages + overflow_pages;
         if 1 + live_pages + free_pages != header.page_count {
@@ -1177,6 +1254,26 @@ mod tests {
         (dir, store)
     }
 
+    fn commit_put(store: &mut PagerStore, key: &[u8], value: &[u8]) -> Option<Vec<u8>> {
+        let mut txn = store.begin_txn();
+        let prev = PagedBTree::put(store, &mut txn, CATALOG_FILE_ID, key, value).unwrap();
+        store.commit(txn).unwrap();
+        prev
+    }
+
+    fn get_val(store: &PagerStore, key: &[u8]) -> Option<Vec<u8>> {
+        PagedBTree::get(store, None, CATALOG_FILE_ID, key).unwrap()
+    }
+
+    fn verify_catalog(store: &PagerStore) -> BTreeStats {
+        PagedBTree::verify(store, CATALOG_FILE_ID).unwrap()
+    }
+
+    fn scan_all(store: &PagerStore) -> Vec<(Vec<u8>, Vec<u8>)> {
+        PagedBTree::scan_range(store, None, CATALOG_FILE_ID, Bound::Unbounded, Bound::Unbounded)
+            .unwrap()
+    }
+
     #[test]
     fn empty_key_empty_value_overwrite_and_delete() {
         let (_dir, mut store) = open_store();
@@ -1189,12 +1286,8 @@ mod tests {
         );
         store.commit(txn).unwrap();
 
-        assert_eq!(
-            PagedBTree::get(&store, None, CATALOG_FILE_ID, b"").unwrap(),
-            Some(b"non-empty".to_vec())
-        );
-        let stats = PagedBTree::verify(&store, CATALOG_FILE_ID).unwrap();
-        assert_eq!(stats.height, 1);
+        assert_eq!(get_val(&store, b""), Some(b"non-empty".to_vec()));
+        assert_eq!(verify_catalog(&store).height, 1);
 
         let mut txn = store.begin_txn();
         assert_eq!(
@@ -1204,8 +1297,8 @@ mod tests {
         assert_eq!(PagedBTree::delete(&store, &mut txn, CATALOG_FILE_ID, b"").unwrap(), None);
         store.commit(txn).unwrap();
 
-        assert_eq!(PagedBTree::get(&store, None, CATALOG_FILE_ID, b"").unwrap(), None);
-        PagedBTree::verify(&store, CATALOG_FILE_ID).unwrap();
+        assert_eq!(get_val(&store, b""), None);
+        verify_catalog(&store);
     }
 
     #[test]
@@ -1226,7 +1319,7 @@ mod tests {
         }
         store.commit(txn).unwrap();
 
-        let stats_full = PagedBTree::verify(&store, CATALOG_FILE_ID).unwrap();
+        let stats_full = verify_catalog(&store);
         assert!(stats_full.height >= 2);
         assert!(stats_full.internal_pages >= 1);
         assert!(stats_full.leaf_pages > 10);
@@ -1257,28 +1350,18 @@ mod tests {
             );
             if i % 200 == 0 {
                 store.commit(txn).unwrap();
-                PagedBTree::verify(&store, CATALOG_FILE_ID).unwrap();
+                verify_catalog(&store);
                 txn = store.begin_txn();
             }
         }
         store.commit(txn).unwrap();
 
-        let stats_empty = PagedBTree::verify(&store, CATALOG_FILE_ID).unwrap();
+        let stats_empty = verify_catalog(&store);
         assert_eq!(stats_empty.height, 1);
         assert_eq!(stats_empty.leaf_pages, 1);
         assert_eq!(stats_empty.internal_pages, 0);
         assert!(stats_empty.free_pages > 0);
-        assert!(
-            PagedBTree::scan_range(
-                &store,
-                None,
-                CATALOG_FILE_ID,
-                Bound::Unbounded,
-                Bound::Unbounded
-            )
-            .unwrap()
-            .is_empty()
-        );
+        assert!(scan_all(&store).is_empty());
     }
 
     #[test]
@@ -1287,51 +1370,28 @@ mod tests {
         let big_v1: Vec<u8> = (0..15_000usize).map(|i| (i % 253) as u8).collect();
         let big_v2: Vec<u8> = (0..18_000usize).map(|i| ((i * 7) % 251) as u8).collect();
 
-        let mut txn = store.begin_txn();
-        PagedBTree::put(&store, &mut txn, CATALOG_FILE_ID, b"big", &big_v1).unwrap();
-        store.commit(txn).unwrap();
-        let s1 = PagedBTree::verify(&store, CATALOG_FILE_ID).unwrap();
+        commit_put(&mut store, b"big", &big_v1);
+        let s1 = verify_catalog(&store);
         assert_eq!(s1.overflow_pages, 4);
-        assert_eq!(
-            PagedBTree::get(&store, None, CATALOG_FILE_ID, b"big").unwrap(),
-            Some(big_v1.clone())
-        );
+        assert_eq!(get_val(&store, b"big"), Some(big_v1.clone()));
 
-        let mut txn = store.begin_txn();
-        assert_eq!(
-            PagedBTree::put(&store, &mut txn, CATALOG_FILE_ID, b"big", &big_v2).unwrap(),
-            Some(big_v1)
-        );
-        store.commit(txn).unwrap();
-        let s2 = PagedBTree::verify(&store, CATALOG_FILE_ID).unwrap();
+        assert_eq!(commit_put(&mut store, b"big", &big_v2), Some(big_v1));
+        let s2 = verify_catalog(&store);
         assert_eq!(s2.overflow_pages, 5);
         assert_eq!(s2.page_count, s1.page_count + 1);
-        assert_eq!(
-            PagedBTree::get(&store, None, CATALOG_FILE_ID, b"big").unwrap(),
-            Some(big_v2.clone())
-        );
+        assert_eq!(get_val(&store, b"big"), Some(big_v2.clone()));
 
-        let mut txn = store.begin_txn();
-        assert_eq!(
-            PagedBTree::put(&store, &mut txn, CATALOG_FILE_ID, b"big", b"tiny").unwrap(),
-            Some(big_v2)
-        );
-        store.commit(txn).unwrap();
-        let s3 = PagedBTree::verify(&store, CATALOG_FILE_ID).unwrap();
+        assert_eq!(commit_put(&mut store, b"big", b"tiny"), Some(big_v2));
+        let s3 = verify_catalog(&store);
         assert_eq!(s3.overflow_pages, 0);
         assert_eq!(s3.free_pages, 5);
 
-        let mut txn = store.begin_txn();
         let big_v3 = vec![0x77u8; 16_000];
-        PagedBTree::put(&store, &mut txn, CATALOG_FILE_ID, b"reused", &big_v3).unwrap();
-        store.commit(txn).unwrap();
-        let s4 = PagedBTree::verify(&store, CATALOG_FILE_ID).unwrap();
+        commit_put(&mut store, b"reused", &big_v3);
+        let s4 = verify_catalog(&store);
         assert_eq!(s4.page_count, s3.page_count);
         assert_eq!(s4.free_pages, 1);
-        assert_eq!(
-            PagedBTree::get(&store, None, CATALOG_FILE_ID, b"reused").unwrap(),
-            Some(big_v3)
-        );
+        assert_eq!(get_val(&store, b"reused"), Some(big_v3));
     }
 
     #[test]
@@ -1342,17 +1402,12 @@ mod tests {
         for i in 0..80u8 {
             let mut key = vec![i; 1024];
             key[0] = i;
-            let val = if i % 3 == 0 {
-                vec![i; 5000]
-            } else {
-                vec![i; 200]
-            };
+            let val = vec![i; if i % 3 == 0 { 5000 } else { 200 }];
             PagedBTree::put(&store, &mut txn, CATALOG_FILE_ID, &key, &val).unwrap();
             model.insert(key, val);
         }
         store.commit(txn).unwrap();
-        let stats = PagedBTree::verify(&store, CATALOG_FILE_ID).unwrap();
-        assert!(stats.height >= 3);
+        assert!(verify_catalog(&store).height >= 3);
 
         let mut txn = store.begin_txn();
         for (i, (key, val)) in model.iter().enumerate() {
@@ -1364,14 +1419,11 @@ mod tests {
             }
         }
         store.commit(txn).unwrap();
-        PagedBTree::verify(&store, CATALOG_FILE_ID).unwrap();
+        verify_catalog(&store);
 
         for (i, (key, val)) in model.iter().enumerate() {
             let expected = if i % 2 == 0 { None } else { Some(val.clone()) };
-            assert_eq!(
-                PagedBTree::get(&store, None, CATALOG_FILE_ID, key).unwrap(),
-                expected
-            );
+            assert_eq!(get_val(&store, key), expected);
         }
     }
 
@@ -1434,17 +1486,9 @@ mod tests {
 
             if step % 50 == 49 {
                 store.commit(txn).unwrap();
-                PagedBTree::verify(&store, CATALOG_FILE_ID).unwrap();
-                let scanned = PagedBTree::scan_range(
-                    &store,
-                    None,
-                    CATALOG_FILE_ID,
-                    Bound::Unbounded,
-                    Bound::Unbounded,
-                )
-                .unwrap();
+                verify_catalog(&store);
                 let expected: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                assert_eq!(scanned, expected, "scan mismatch at step {step}");
+                assert_eq!(scan_all(&store), expected, "scan mismatch at step {step}");
                 txn = store.begin_txn();
             }
         }
@@ -1452,16 +1496,8 @@ mod tests {
         drop(store);
 
         let reopened = PagerStore::open(dir.path()).unwrap();
-        PagedBTree::verify(&reopened, CATALOG_FILE_ID).unwrap();
-        let scanned = PagedBTree::scan_range(
-            &reopened,
-            None,
-            CATALOG_FILE_ID,
-            Bound::Unbounded,
-            Bound::Unbounded,
-        )
-        .unwrap();
+        verify_catalog(&reopened);
         let expected: Vec<_> = model.into_iter().collect();
-        assert_eq!(scanned, expected);
+        assert_eq!(scan_all(&reopened), expected);
     }
 }
