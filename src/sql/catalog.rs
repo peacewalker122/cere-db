@@ -21,18 +21,10 @@ impl Catalog {
         txn: Option<&SqlTxn>,
         name: &str,
     ) -> Result<Option<TableSchema>, DBError> {
-        let key = prefixed_key(TABLE_PREFIX, name);
-        let Some(bytes) = store.get(txn, CATALOG_ID, &key)? else {
+        let Some(bytes) = store.get(txn, CATALOG_ID, &prefixed_key(TABLE_PREFIX, name))? else {
             return Ok(None);
         };
-        let schema = TableSchema::decode(&bytes)?;
-        if schema.name != name {
-            return Err(DBError::Corrupted(format!(
-                "catalog table key mismatch: expected {name}, got {}",
-                schema.name
-            )));
-        }
-        Ok(Some(schema))
+        decode_verified_schema(name, &bytes).map(Some)
     }
 
     pub(crate) fn load_target(
@@ -43,15 +35,11 @@ impl Catalog {
         if let Some(schema) = Self::load_table(store, txn, name)? {
             return Ok(Some((schema, None)));
         }
-        let child_key = prefixed_key(CHILD_PREFIX, name);
-        let Some(parent_bytes) = store.get(txn, CATALOG_ID, &child_key)? else {
+        let Some(parent_name) =
+            load_utf8_mapping(store, txn, CHILD_PREFIX, name, "parent name for child partition")?
+        else {
             return Ok(None);
         };
-        let parent_name = String::from_utf8(parent_bytes).map_err(|err| {
-            DBError::Corrupted(format!(
-                "invalid UTF-8 parent name for child partition {name}: {err}"
-            ))
-        })?;
         let parent = Self::load_table(store, txn, &parent_name)?.ok_or_else(|| {
             DBError::Corrupted(format!(
                 "child partition {name} references missing parent table {parent_name}"
@@ -122,14 +110,7 @@ impl Catalog {
             let expected_name = std::str::from_utf8(suffix).map_err(|err| {
                 DBError::Corrupted(format!("invalid UTF-8 catalog table key: {err}"))
             })?;
-            let schema = TableSchema::decode(&value)?;
-            if schema.name != expected_name {
-                return Err(DBError::Corrupted(format!(
-                    "catalog table key mismatch: expected {expected_name}, got {}",
-                    schema.name
-                )));
-            }
-            tables.push(schema);
+            tables.push(decode_verified_schema(expected_name, &value)?);
         }
         Ok(tables)
     }
@@ -158,10 +139,7 @@ impl Catalog {
         txn: &mut SqlTxn,
         schema: &TableSchema,
     ) -> Result<(), DBError> {
-        let key = prefixed_key(TABLE_PREFIX, &schema.name);
-        let encoded = schema.encode()?;
-        store.put(txn, CATALOG_ID, &key, &encoded)?;
-        Ok(())
+        store.put(txn, CATALOG_ID, &prefixed_key(TABLE_PREFIX, &schema.name), &schema.encode()?)
     }
 
     pub(crate) fn delete_table(
@@ -169,9 +147,7 @@ impl Catalog {
         txn: &mut SqlTxn,
         name: &str,
     ) -> Result<(), DBError> {
-        let key = prefixed_key(TABLE_PREFIX, name);
-        store.delete(txn, CATALOG_ID, &key)?;
-        Ok(())
+        store.delete(txn, CATALOG_ID, &prefixed_key(TABLE_PREFIX, name))
     }
 
     pub(crate) fn put_child_mapping(
@@ -180,9 +156,7 @@ impl Catalog {
         child_name: &str,
         parent_name: &str,
     ) -> Result<(), DBError> {
-        let key = prefixed_key(CHILD_PREFIX, child_name);
-        store.put(txn, CATALOG_ID, &key, parent_name.as_bytes())?;
-        Ok(())
+        store.put(txn, CATALOG_ID, &prefixed_key(CHILD_PREFIX, child_name), parent_name.as_bytes())
     }
 
     pub(crate) fn delete_child_mapping(
@@ -190,9 +164,7 @@ impl Catalog {
         txn: &mut SqlTxn,
         child_name: &str,
     ) -> Result<(), DBError> {
-        let key = prefixed_key(CHILD_PREFIX, child_name);
-        store.delete(txn, CATALOG_ID, &key)?;
-        Ok(())
+        store.delete(txn, CATALOG_ID, &prefixed_key(CHILD_PREFIX, child_name))
     }
 
     pub(crate) fn put_index_mapping(
@@ -201,9 +173,7 @@ impl Catalog {
         index_name: &str,
         table_name: &str,
     ) -> Result<(), DBError> {
-        let key = prefixed_key(INDEX_PREFIX, index_name);
-        store.put(txn, CATALOG_ID, &key, table_name.as_bytes())?;
-        Ok(())
+        store.put(txn, CATALOG_ID, &prefixed_key(INDEX_PREFIX, index_name), table_name.as_bytes())
     }
 
     pub(crate) fn delete_index_mapping(
@@ -211,9 +181,7 @@ impl Catalog {
         txn: &mut SqlTxn,
         index_name: &str,
     ) -> Result<(), DBError> {
-        let key = prefixed_key(INDEX_PREFIX, index_name);
-        store.delete(txn, CATALOG_ID, &key)?;
-        Ok(())
+        store.delete(txn, CATALOG_ID, &prefixed_key(INDEX_PREFIX, index_name))
     }
 
     pub(crate) fn load_index_table(
@@ -221,16 +189,7 @@ impl Catalog {
         txn: Option<&SqlTxn>,
         index_name: &str,
     ) -> Result<Option<String>, DBError> {
-        let key = prefixed_key(INDEX_PREFIX, index_name);
-        let Some(bytes) = store.get(txn, CATALOG_ID, &key)? else {
-            return Ok(None);
-        };
-        let table_name = String::from_utf8(bytes).map_err(|err| {
-            DBError::Corrupted(format!(
-                "invalid UTF-8 table name for index {index_name}: {err}"
-            ))
-        })?;
-        Ok(Some(table_name))
+        load_utf8_mapping(store, txn, INDEX_PREFIX, index_name, "table name for index")
     }
 
     pub(crate) fn index_exists(
@@ -303,6 +262,32 @@ impl Catalog {
 
         Ok((parent, new_bound))
     }
+}
+
+fn decode_verified_schema(expected_name: &str, bytes: &[u8]) -> Result<TableSchema, DBError> {
+    let schema = TableSchema::decode(bytes)?;
+    if schema.name != expected_name {
+        return Err(DBError::Corrupted(format!(
+            "catalog table key mismatch: expected {expected_name}, got {}",
+            schema.name
+        )));
+    }
+    Ok(schema)
+}
+
+fn load_utf8_mapping(
+    store: &SqlStore,
+    txn: Option<&SqlTxn>,
+    prefix: &[u8],
+    name: &str,
+    label: &str,
+) -> Result<Option<String>, DBError> {
+    let Some(bytes) = store.get(txn, CATALOG_ID, &prefixed_key(prefix, name))? else {
+        return Ok(None);
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|err| DBError::Corrupted(format!("invalid UTF-8 {label} {name}: {err}")))
 }
 
 fn prefixed_key(prefix: &[u8], name: &str) -> Vec<u8> {

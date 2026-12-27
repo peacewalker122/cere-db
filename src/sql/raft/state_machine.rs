@@ -127,9 +127,7 @@ impl<C> SqlRaftStateMachine<C> {
     ) -> Result<Self, DBError> {
         fs::create_dir_all(&snapshot_dir)?;
         let persisted = {
-            let guard = store
-                .read()
-                .map_err(|_| DBError::MutexPoisoned("SQL store read lock poisoned".to_string()))?;
+            let guard = read_store(&store)?;
             match guard.get_catalog_meta(RAFT_STATE_META_KEY)? {
                 Some(bytes) => serde_json::from_slice::<PersistedRaftMeta>(&bytes)
                     .map_err(|e| DBError::Corrupted(format!("invalid raft:state metadata: {e}")))?,
@@ -175,18 +173,10 @@ impl<C> SqlRaftStateMachine<C> {
             (guard.last_applied, guard.last_membership.clone())
         };
         let task = move || -> Result<(), DBError> {
-            let mut store = store_arc.write().map_err(|_| {
-                DBError::MutexPoisoned("SQL store write lock poisoned".to_string())
-            })?;
-            let meta_bytes = encode_raft_meta(last_applied, &last_membership)?;
-            store.checkpoint_all(Some((RAFT_STATE_META_KEY, &meta_bytes)))
+            let mut store = write_store(&store_arc)?;
+            checkpoint_with_meta(&mut store, last_applied, &last_membership)
         };
-        if self.inline_blocking {
-            return task();
-        }
-        tokio::task::spawn_blocking(task)
-            .await
-            .map_err(|e| DBError::StorageError(format!("checkpoint task join failed: {e}")))?
+        run_blocking(self.inline_blocking, "checkpoint", task).await
     }
 }
 
@@ -219,17 +209,11 @@ where
 
         let task = move || -> Result<StoredSnapshot, DBError> {
             let data = if single_wal_apply {
-                let mut guard = store_arc.write().map_err(|_| {
-                    DBError::MutexPoisoned("SQL store write lock poisoned".to_string())
-                })?;
-                let meta_bytes = encode_raft_meta(last_applied, &last_membership)?;
-                guard.checkpoint_all(Some((RAFT_STATE_META_KEY, &meta_bytes)))?;
+                let mut guard = write_store(&store_arc)?;
+                checkpoint_with_meta(&mut guard, last_applied, &last_membership)?;
                 guard.export_snapshot()?
             } else {
-                let guard = store_arc.read().map_err(|_| {
-                    DBError::MutexPoisoned("SQL store read lock poisoned".to_string())
-                })?;
-                guard.export_snapshot()?
+                read_store(&store_arc)?.export_snapshot()?
             };
 
             let snapshot_id = match last_applied {
@@ -252,14 +236,9 @@ where
             Ok(StoredSnapshot { meta, data: bytes })
         };
 
-        let stored = if self.inline_blocking {
-            task()
-        } else {
-            tokio::task::spawn_blocking(task)
-                .await
-                .map_err(|e| join_err_to_storage_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?
-        }
-        .map_err(|e| db_err_to_storage_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
+        let stored = run_blocking(self.inline_blocking, "snapshot build", task)
+            .await
+            .map_err(|e| io_storage_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
 
         let snapshot = Snapshot {
             meta: stored.meta.clone(),
@@ -315,20 +294,19 @@ where
             let mut responses = Vec::with_capacity(batch.len());
             let mut need_backpressure = false;
             {
-                let mut store = store_arc.write().map_err(|_| {
-                    DBError::MutexPoisoned("SQL store write lock poisoned".to_string())
-                })?;
+                let mut store = write_store(&store_arc)?;
                 let mut force_checkpoint = false;
 
                 for entry in batch {
                     last_applied = Some(entry.log_id);
                     match entry.payload {
                         EntryPayload::Blank => {
-                            if !single_wal_apply {
-                                let meta_bytes =
-                                    encode_raft_meta(last_applied, &last_membership)?;
-                                store.put_catalog_meta(RAFT_STATE_META_KEY, &meta_bytes)?;
-                            }
+                            persist_meta_if_needed(
+                                &mut store,
+                                single_wal_apply,
+                                last_applied,
+                                &last_membership,
+                            )?;
                             responses.push(RaftSqlResponse::Noop);
                         }
                         EntryPayload::Membership(membership) => {
@@ -337,9 +315,12 @@ where
                             if single_wal_apply {
                                 force_checkpoint = true;
                             } else {
-                                let meta_bytes =
-                                    encode_raft_meta(last_applied, &last_membership)?;
-                                store.put_catalog_meta(RAFT_STATE_META_KEY, &meta_bytes)?;
+                                persist_meta_if_needed(
+                                    &mut store,
+                                    false,
+                                    last_applied,
+                                    &last_membership,
+                                )?;
                             }
                             responses.push(RaftSqlResponse::Noop);
                         }
@@ -364,9 +345,7 @@ where
 
                 if single_wal_apply {
                     if force_checkpoint {
-                        let meta_bytes =
-                            encode_raft_meta(last_applied, &last_membership)?;
-                        store.checkpoint_all(Some((RAFT_STATE_META_KEY, &meta_bytes)))?;
+                        checkpoint_with_meta(&mut store, last_applied, &last_membership)?;
                     } else if async_checkpoint.enabled {
                         if store.active_memtable_bytes()? >= checkpoint_threshold_bytes {
                             let meta_bytes =
@@ -379,18 +358,13 @@ where
                                 pending >= async_checkpoint.max_pending_checkpoints;
                         }
                     } else if store.dirty_memtable_bytes()? >= checkpoint_threshold_bytes {
-                        let meta_bytes =
-                            encode_raft_meta(last_applied, &last_membership)?;
-                        store.checkpoint_all(Some((RAFT_STATE_META_KEY, &meta_bytes)))?;
+                        checkpoint_with_meta(&mut store, last_applied, &last_membership)?;
                     }
                 }
             }
 
             if need_backpressure {
-                let store = store_arc.read().map_err(|_| {
-                    DBError::MutexPoisoned("SQL store read lock poisoned".to_string())
-                })?;
-                store.wait_for_pending_checkpoints_below(
+                read_store(&store_arc)?.wait_for_pending_checkpoints_below(
                     async_checkpoint.max_pending_checkpoints,
                 )?;
             }
@@ -398,14 +372,12 @@ where
             Ok((responses, last_applied, last_membership))
         };
 
-        let (responses, next_last_applied, next_last_membership) = if self.inline_blocking {
-            task()
-        } else {
-            tokio::task::spawn_blocking(task)
+        let (responses, next_last_applied, next_last_membership) =
+            run_blocking(self.inline_blocking, "apply", task)
                 .await
-                .map_err(|e| join_err_to_storage_err(ErrorSubject::Apply(LogId::default()), ErrorVerb::Write, e))?
-        }
-        .map_err(|e| db_err_to_storage_err(ErrorSubject::Apply(LogId::default()), ErrorVerb::Write, e))?;
+                .map_err(|e| {
+                    io_storage_err(ErrorSubject::Apply(LogId::default()), ErrorVerb::Write, e)
+                })?;
 
         let mut guard = self.inner.lock().await;
         guard.last_applied = next_last_applied;
@@ -449,9 +421,7 @@ where
             catalog_entries.push((RAFT_STATE_META_KEY.to_vec(), meta_bytes));
 
             {
-                let mut store = store_arc.write().map_err(|_| {
-                    DBError::MutexPoisoned("SQL store write lock poisoned".to_string())
-                })?;
+                let mut store = write_store(&store_arc)?;
                 store.install_snapshot(&envelope.data)?;
             }
 
@@ -467,14 +437,9 @@ where
             })
         };
 
-        let stored = if self.inline_blocking {
-            task()
-        } else {
-            tokio::task::spawn_blocking(task)
-                .await
-                .map_err(|e| join_err_to_storage_err(subject.clone(), ErrorVerb::Write, e))?
-        }
-        .map_err(|e| db_err_to_storage_err(subject, ErrorVerb::Write, e))?;
+        let stored = run_blocking(self.inline_blocking, "snapshot install", task)
+            .await
+            .map_err(|e| io_storage_err(subject, ErrorVerb::Write, e))?;
 
         let mut guard = self.inner.lock().await;
         guard.last_applied = stored.meta.last_log_id;
@@ -492,6 +457,64 @@ where
             snapshot: Box::new(Cursor::new(snap.data.clone())),
         }))
     }
+}
+
+fn checkpoint_with_meta(
+    store: &mut SqlStore,
+    last_applied: Option<LogId<u64>>,
+    last_membership: &StoredMembership<u64, BasicNode>,
+) -> Result<(), DBError> {
+    let meta_bytes = encode_raft_meta(last_applied, last_membership)?;
+    store.checkpoint_all(Some((RAFT_STATE_META_KEY, &meta_bytes)))
+}
+
+fn put_meta_if_needed(
+    store: &mut SqlStore,
+    single_wal_apply: bool,
+    meta_bytes: &[u8],
+) -> Result<(), DBError> {
+    if !single_wal_apply {
+        store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
+    }
+    Ok(())
+}
+
+fn persist_meta_if_needed(
+    store: &mut SqlStore,
+    single_wal_apply: bool,
+    last_applied: Option<LogId<u64>>,
+    last_membership: &StoredMembership<u64, BasicNode>,
+) -> Result<(), DBError> {
+    if !single_wal_apply {
+        let meta_bytes = encode_raft_meta(last_applied, last_membership)?;
+        store.put_catalog_meta(RAFT_STATE_META_KEY, &meta_bytes)?;
+    }
+    Ok(())
+}
+
+fn read_store(store: &Arc<RwLock<SqlStore>>) -> Result<std::sync::RwLockReadGuard<'_, SqlStore>, DBError> {
+    store
+        .read()
+        .map_err(|_| DBError::MutexPoisoned("SQL store read lock poisoned".to_string()))
+}
+
+fn write_store(store: &Arc<RwLock<SqlStore>>) -> Result<std::sync::RwLockWriteGuard<'_, SqlStore>, DBError> {
+    store
+        .write()
+        .map_err(|_| DBError::MutexPoisoned("SQL store write lock poisoned".to_string()))
+}
+
+async fn run_blocking<T: Send + 'static>(
+    inline: bool,
+    label: &str,
+    task: impl FnOnce() -> Result<T, DBError> + Send + 'static,
+) -> Result<T, DBError> {
+    if inline {
+        return task();
+    }
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|e| DBError::StorageError(format!("{label} task join failed: {e}")))?
 }
 
 fn apply_normal_request(
@@ -513,9 +536,7 @@ fn apply_normal_request(
                             stmt,
                             SqlStatement::Begin | SqlStatement::Commit | SqlStatement::Rollback
                         ) {
-                            if !single_wal_apply {
-                                store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
-                            }
+                            put_meta_if_needed(store, single_wal_apply, meta_bytes)?;
                             return Ok((
                                 RaftSqlResponse::TxnErr(
                                     "BEGIN/COMMIT/ROLLBACK are not allowed inside AtomicTxn"
@@ -527,17 +548,13 @@ fn apply_normal_request(
                         parsed.push(stmt);
                     }
                     Err(err) => {
-                        if !single_wal_apply {
-                            store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
-                        }
+                        put_meta_if_needed(store, single_wal_apply, meta_bytes)?;
                         return Ok((RaftSqlResponse::TxnErr(err.to_string()), false));
                     }
                 }
             }
             if parsed.is_empty() {
-                if !single_wal_apply {
-                    store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
-                }
+                put_meta_if_needed(store, single_wal_apply, meta_bytes)?;
                 return Ok((RaftSqlResponse::TxnOk(Vec::new()), false));
             }
             let contains_ddl = parsed.iter().any(is_ddl_statement);
@@ -552,9 +569,7 @@ fn apply_normal_request(
                     Ok((RaftSqlResponse::TxnOk(results), contains_ddl))
                 }
                 Err(err) => {
-                    if !single_wal_apply {
-                        store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
-                    }
+                    put_meta_if_needed(store, single_wal_apply, meta_bytes)?;
                     Ok((RaftSqlResponse::TxnErr(err.to_string()), false))
                 }
             }
@@ -571,16 +586,12 @@ fn apply_normal_request(
                         valid_indices.push(idx);
                         valid_stmts.push(stmt);
                     }
-                    Err(err) => {
-                        slots[idx] = Err(err.to_string());
-                    }
+                    Err(err) => slots[idx] = Err(err.to_string()),
                 }
             }
 
             if valid_stmts.is_empty() {
-                if !single_wal_apply {
-                    store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
-                }
+                put_meta_if_needed(store, single_wal_apply, meta_bytes)?;
                 return Ok((RaftSqlResponse::Batch(slots), false));
             }
 
@@ -593,19 +604,18 @@ fn apply_normal_request(
                 secondary_indexes_enabled,
             );
             let ddl_committed = is_single_ddl && batch_results.first().is_some_and(Result::is_ok);
-            let mut needs_meta_fallback =
-                is_single_ddl && batch_results.first().is_some_and(Result::is_err);
-            let any_ok = batch_results.iter().any(Result::is_ok);
-            if !is_single_ddl && !any_ok {
-                needs_meta_fallback = true;
-            }
+            let needs_meta_fallback = if is_single_ddl {
+                batch_results.first().is_some_and(Result::is_err)
+            } else {
+                !batch_results.iter().any(Result::is_ok)
+            };
 
             for (idx, res) in valid_indices.into_iter().zip(batch_results) {
                 slots[idx] = res.map_err(|e| e.to_string());
             }
 
-            if !single_wal_apply && needs_meta_fallback {
-                store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
+            if needs_meta_fallback {
+                put_meta_if_needed(store, single_wal_apply, meta_bytes)?;
             }
 
             Ok((RaftSqlResponse::Batch(slots), ddl_committed))
@@ -617,9 +627,7 @@ fn apply_normal_request(
                 Ok((RaftSqlResponse::BinaryAppendOk(count), false))
             }
             Err(err) => {
-                if !single_wal_apply {
-                    store.put_catalog_meta(RAFT_STATE_META_KEY, meta_bytes)?;
-                }
+                put_meta_if_needed(store, single_wal_apply, meta_bytes)?;
                 Ok((RaftSqlResponse::TxnErr(err.to_string()), false))
             }
         },
@@ -703,25 +711,7 @@ fn write_snapshot_file(dir: &Path, bytes: &[u8]) -> Result<(), DBError> {
     Ok(())
 }
 
-fn db_err_to_storage_err(
-    subject: ErrorSubject<u64>,
-    verb: ErrorVerb,
-    err: DBError,
-) -> StorageError<u64> {
-    StorageError::IO {
-        source: StorageIOError::new(
-            subject,
-            verb,
-            openraft::anyerror::AnyError::new(&std::io::Error::other(err.to_string())),
-        ),
-    }
-}
-
-fn join_err_to_storage_err(
-    subject: ErrorSubject<u64>,
-    verb: ErrorVerb,
-    err: tokio::task::JoinError,
-) -> StorageError<u64> {
+fn io_storage_err(subject: ErrorSubject<u64>, verb: ErrorVerb, err: DBError) -> StorageError<u64> {
     StorageError::IO {
         source: StorageIOError::new(
             subject,

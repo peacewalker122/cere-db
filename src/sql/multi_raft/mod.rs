@@ -92,6 +92,29 @@ struct ShardGroup {
     members: BTreeMap<u64, String>,
 }
 
+impl ShardGroup {
+    async fn live_nodes_snapshot(&self) -> BTreeMap<u64, Arc<RaftSqlDatabase>> {
+        let guard = self.nodes.read().await;
+        guard
+            .iter()
+            .map(|(id, node)| (*id, Arc::clone(node)))
+            .collect()
+    }
+
+    async fn find_live_leader(
+        live_nodes: &BTreeMap<u64, Arc<RaftSqlDatabase>>,
+    ) -> Option<(u64, Arc<RaftSqlDatabase>)> {
+        for node in live_nodes.values() {
+            if let Some(leader_id) = node.current_leader().await
+                && let Some(leader_node) = live_nodes.get(&leader_id)
+            {
+                return Some((leader_id, Arc::clone(leader_node)));
+            }
+        }
+        None
+    }
+}
+
 pub struct MultiRaftCluster {
     config: MultiRaftConfig,
     shards: Vec<ShardGroup>,
@@ -108,7 +131,11 @@ impl MultiRaftCluster {
 
         let root = root.as_ref();
         fs::create_dir_all(root)?;
-        ensure_multi_raft_marker(root)?;
+        crate::sql::raft::ensure_marker_file(
+            root,
+            MULTI_RAFT_ROOT_MARKER,
+            MULTI_RAFT_MARKER_CONTENT,
+        )?;
 
         let mut shards = Vec::with_capacity(config.shard_count);
         for shard_id in 0..config.shard_count {
@@ -167,9 +194,7 @@ impl MultiRaftCluster {
         shard_key: i64,
         sql: &str,
     ) -> Result<QueryResult, DBError> {
-        let shard_id = self.shard_for_key(shard_key);
-        let node = self.select_node(shard_id).await?;
-        node.execute_async(sql).await
+        self.node_for_key(shard_key).await?.execute_async(sql).await
     }
 
     pub async fn execute_transaction_on_shard(
@@ -177,9 +202,10 @@ impl MultiRaftCluster {
         shard_key: i64,
         statements: &[&str],
     ) -> Result<Vec<QueryResult>, DBError> {
-        let shard_id = self.shard_for_key(shard_key);
-        let node = self.select_node(shard_id).await?;
-        node.execute_transaction_async(statements).await
+        self.node_for_key(shard_key)
+            .await?
+            .execute_transaction_async(statements)
+            .await
     }
 
     pub async fn append_binary_batch(
@@ -187,9 +213,10 @@ impl MultiRaftCluster {
         shard_key: i64,
         batch: BinaryAppendBatch,
     ) -> Result<usize, DBError> {
-        let shard_id = self.shard_for_key(shard_key);
-        let node = self.select_node(shard_id).await?;
-        node.append_binary_batch_async(batch).await
+        self.node_for_key(shard_key)
+            .await?
+            .append_binary_batch_async(batch)
+            .await
     }
 
     pub async fn fetch_binary_indexed(
@@ -198,9 +225,10 @@ impl MultiRaftCluster {
         req: BinaryIndexFetch,
         consistency: ReadConsistency,
     ) -> Result<Vec<BinaryRow>, DBError> {
-        let shard_id = self.shard_for_key(shard_key);
-        let node = self.select_node(shard_id).await?;
-        node.fetch_binary_indexed_async(req, consistency).await
+        self.node_for_key(shard_key)
+            .await?
+            .fetch_binary_indexed_async(req, consistency)
+            .await
     }
 
     pub async fn kill_physical_node(&self, node_id: u64) -> Result<(), DBError> {
@@ -212,15 +240,7 @@ impl MultiRaftCluster {
                 removed.push(node);
             }
         }
-        let mut first_err = None;
-        for node in removed {
-            if let Err(err) = node.shutdown().await
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
-        }
-        first_err.map_or(Ok(()), Err)
+        shutdown_nodes(removed).await
     }
 
     pub async fn restart_physical_node(&self, node_id: u64) -> Result<(), DBError> {
@@ -267,23 +287,11 @@ impl MultiRaftCluster {
     pub async fn shard_statuses(&self) -> Vec<MultiRaftShardStatus> {
         let mut statuses = Vec::with_capacity(self.shards.len());
         for shard in &self.shards {
-            let live_nodes: Vec<(u64, Arc<RaftSqlDatabase>)> = {
-                let guard = shard.nodes.read().await;
-                guard
-                    .iter()
-                    .map(|(id, node)| (*id, Arc::clone(node)))
-                    .collect()
-            };
-            let live_node_ids: Vec<u64> = live_nodes.iter().map(|(id, _)| *id).collect();
-            let mut leader_node_id = None;
-            for (_, node) in &live_nodes {
-                if let Some(leader) = node.current_leader().await
-                    && live_node_ids.contains(&leader)
-                {
-                    leader_node_id = Some(leader);
-                    break;
-                }
-            }
+            let live_nodes = shard.live_nodes_snapshot().await;
+            let live_node_ids: Vec<u64> = live_nodes.keys().copied().collect();
+            let leader_node_id = ShardGroup::find_live_leader(&live_nodes)
+                .await
+                .map(|(id, _)| id);
             statuses.push(MultiRaftShardStatus {
                 shard_id: shard.shard_id,
                 leader_node_id,
@@ -295,17 +303,14 @@ impl MultiRaftCluster {
 
     pub async fn verify_all_shards(&self) -> Result<(), DBError> {
         for shard in &self.shards {
-            let live_nodes: Vec<Arc<RaftSqlDatabase>> = {
-                let guard = shard.nodes.read().await;
-                guard.values().cloned().collect()
-            };
+            let live_nodes = shard.live_nodes_snapshot().await;
             if live_nodes.is_empty() {
                 return Err(DBError::StorageError(format!(
                     "shard {} has no live nodes to verify",
                     shard.shard_id
                 )));
             }
-            for node in live_nodes {
+            for node in live_nodes.into_values() {
                 node.verify_local_storage()?;
             }
         }
@@ -316,29 +321,14 @@ impl MultiRaftCluster {
         let deadline = tokio::time::Instant::now() + timeout;
         for shard in &self.shards {
             loop {
-                let live_nodes: BTreeMap<u64, Arc<RaftSqlDatabase>> = {
-                    let guard = shard.nodes.read().await;
-                    guard
-                        .iter()
-                        .map(|(id, node)| (*id, Arc::clone(node)))
-                        .collect()
-                };
+                let live_nodes = shard.live_nodes_snapshot().await;
                 if live_nodes.is_empty() {
                     return Err(DBError::StorageError(format!(
                         "shard {} has no live nodes",
                         shard.shard_id
                     )));
                 }
-                let mut found_live_leader = false;
-                for node in live_nodes.values() {
-                    if let Some(leader_id) = node.current_leader().await
-                        && live_nodes.contains_key(&leader_id)
-                    {
-                        found_live_leader = true;
-                        break;
-                    }
-                }
-                if found_live_leader {
+                if ShardGroup::find_live_leader(&live_nodes).await.is_some() {
                     break;
                 }
                 if tokio::time::Instant::now() >= deadline {
@@ -367,28 +357,18 @@ impl MultiRaftCluster {
         Ok(())
     }
 
+    async fn node_for_key(&self, shard_key: i64) -> Result<Arc<RaftSqlDatabase>, DBError> {
+        self.select_node(self.shard_for_key(shard_key)).await
+    }
+
     async fn select_node(&self, shard_id: usize) -> Result<Arc<RaftSqlDatabase>, DBError> {
-        let shard = self.shards.get(shard_id).ok_or_else(|| {
-            DBError::StorageError(format!("invalid shard_id {shard_id}"))
-        })?;
-        let live_nodes: BTreeMap<u64, Arc<RaftSqlDatabase>> = {
-            let guard = shard.nodes.read().await;
-            guard
-                .iter()
-                .map(|(id, node)| (*id, Arc::clone(node)))
-                .collect()
-        };
-        if live_nodes.is_empty() {
-            return Err(DBError::StorageError(format!(
-                "shard {shard_id} has no live nodes"
-            )));
-        }
-        for node in live_nodes.values() {
-            if let Some(leader_id) = node.current_leader().await
-                && let Some(leader_node) = live_nodes.get(&leader_id)
-            {
-                return Ok(Arc::clone(leader_node));
-            }
+        let shard = self
+            .shards
+            .get(shard_id)
+            .ok_or_else(|| DBError::StorageError(format!("invalid shard_id {shard_id}")))?;
+        let live_nodes = shard.live_nodes_snapshot().await;
+        if let Some((_, leader)) = ShardGroup::find_live_leader(&live_nodes).await {
+            return Ok(leader);
         }
         live_nodes.values().next().cloned().ok_or_else(|| {
             DBError::StorageError(format!("shard {shard_id} has no live nodes"))
@@ -420,25 +400,8 @@ async fn start_shard_group(
         .collect();
 
     let mut nodes = BTreeMap::new();
-    for node_id in 1..=(config.replication_factor as u64) {
-        let addr = match node_addrs.get(&node_id).copied() {
-            Some(addr) => addr,
-            None => {
-                let _ = shutdown_node_map(nodes).await;
-                return Err(DBError::StorageError(format!(
-                    "missing allocated address for shard {shard_id} node {node_id}"
-                )));
-            }
-        };
-        let dir = match node_dirs.get(&node_id) {
-            Some(dir) => dir,
-            None => {
-                let _ = shutdown_node_map(nodes).await;
-                return Err(DBError::StorageError(format!(
-                    "missing directory for shard {shard_id} node {node_id}"
-                )));
-            }
-        };
+    for (&node_id, &addr) in &node_addrs {
+        let dir = &node_dirs[&node_id];
         let node_cfg = build_node_config(
             &config.base_raft_config,
             shard_id,
@@ -516,24 +479,9 @@ fn allocate_loopback_addr() -> Result<SocketAddr, DBError> {
     Ok(addr)
 }
 
-fn ensure_multi_raft_marker(root: &Path) -> Result<(), DBError> {
-    let marker_path = root.join(MULTI_RAFT_ROOT_MARKER);
-    if marker_path.exists() {
-        let existing = fs::read(&marker_path)?;
-        if existing != MULTI_RAFT_MARKER_CONTENT {
-            return Err(DBError::Corrupted(
-                "unexpected CEREDB-MULTI-RAFT-V1 marker content".to_string(),
-            ));
-        }
-        return Ok(());
-    }
-    fs::write(&marker_path, MULTI_RAFT_MARKER_CONTENT)?;
-    Ok(())
-}
-
-async fn shutdown_node_map(nodes: BTreeMap<u64, Arc<RaftSqlDatabase>>) -> Result<(), DBError> {
+async fn shutdown_nodes(nodes: impl IntoIterator<Item = Arc<RaftSqlDatabase>>) -> Result<(), DBError> {
     let mut first_err = None;
-    for (_, node) in nodes {
+    for node in nodes {
         if let Err(err) = node.shutdown().await
             && first_err.is_none()
         {
@@ -541,6 +489,10 @@ async fn shutdown_node_map(nodes: BTreeMap<u64, Arc<RaftSqlDatabase>>) -> Result
         }
     }
     first_err.map_or(Ok(()), Err)
+}
+
+async fn shutdown_node_map(nodes: BTreeMap<u64, Arc<RaftSqlDatabase>>) -> Result<(), DBError> {
+    shutdown_nodes(nodes.into_values()).await
 }
 
 async fn shutdown_shard_groups(shards: Vec<ShardGroup>) -> Result<(), DBError> {
@@ -579,6 +531,17 @@ mod tests {
         cfg.election_timeout_min_ms = 120;
         cfg.election_timeout_max_ms = 240;
         cfg
+    }
+
+    fn outbox_row(shard_key: i64, txid: i64, id_offset: i64, payload: String) -> BinaryRow {
+        BinaryRow {
+            values: vec![
+                SqlValue::BigInt(shard_key * 100 + id_offset),
+                SqlValue::BigInt(shard_key),
+                SqlValue::BigInt(txid),
+                SqlValue::Text(payload),
+            ],
+        }
     }
 
     #[tokio::test]
@@ -634,20 +597,11 @@ mod tests {
             let cluster_ref = Arc::clone(&cluster);
             writers.spawn(async move {
                 let rows = (0i64..5)
-                    .map(|idx| BinaryRow {
-                        values: vec![
-                            SqlValue::BigInt(shard_key * 100 + idx),
-                            SqlValue::BigInt(shard_key),
-                            SqlValue::BigInt(10 + idx),
-                            SqlValue::Text(format!("msg-{shard_key}-{idx}")),
-                        ],
-                    })
+                    .map(|idx| outbox_row(shard_key, 10 + idx, idx, format!("msg-{shard_key}-{idx}")))
                     .collect();
-                let batch = BinaryAppendBatch {
-                    table: "outbox".to_string(),
-                    rows,
-                };
-                cluster_ref.append_binary_batch(shard_key, batch).await
+                cluster_ref
+                    .append_binary_batch(shard_key, BinaryAppendBatch { table: "outbox".to_string(), rows })
+                    .await
             });
         }
         while let Some(res) = writers.join_next().await {
@@ -694,14 +648,7 @@ mod tests {
         for shard_key in 0i64..4 {
             let batch = BinaryAppendBatch {
                 table: "outbox".to_string(),
-                rows: vec![BinaryRow {
-                    values: vec![
-                        SqlValue::BigInt(shard_key * 100 + 99),
-                        SqlValue::BigInt(shard_key),
-                        SqlValue::BigInt(99),
-                        SqlValue::Text(format!("after-kill-{shard_key}")),
-                    ],
-                }],
+                rows: vec![outbox_row(shard_key, 99, 99, format!("after-kill-{shard_key}"))],
             };
             assert_eq!(
                 cluster

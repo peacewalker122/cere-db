@@ -129,25 +129,27 @@ pub fn encode_frame(
     Ok(buf)
 }
 
-pub fn decode_frame(bytes: &[u8], max_frame_bytes: usize) -> Result<DecodedFrame, DBError> {
-    if bytes.len() < HEADER_LEN + CRC_LEN {
-        return Err(DBError::Corrupted("raft frame truncated".to_string()));
-    }
-    let req_id_bytes: [u8; 8] = bytes[0..8].try_into()?;
-    let req_id = u64::from_be_bytes(req_id_bytes);
-    let op = RpcOp::try_from(bytes[8])?;
-    let flags = bytes[9];
-    let len_bytes: [u8; 4] = bytes[10..14].try_into()?;
-    let payload_len = u32::from_be_bytes(len_bytes) as usize;
+fn checked_frame_total_len(payload_len: usize, max_frame_bytes: usize) -> Result<usize, DBError> {
     if payload_len > max_frame_bytes {
         return Err(DBError::Corrupted(format!(
             "raft frame payload {payload_len} exceeds max_frame_bytes {max_frame_bytes}"
         )));
     }
-    let expected_len = HEADER_LEN
+    HEADER_LEN
         .checked_add(payload_len)
         .and_then(|n| n.checked_add(CRC_LEN))
-        .ok_or_else(|| DBError::Corrupted("raft frame length overflow".to_string()))?;
+        .ok_or_else(|| DBError::Corrupted("raft frame length overflow".to_string()))
+}
+
+pub fn decode_frame(bytes: &[u8], max_frame_bytes: usize) -> Result<DecodedFrame, DBError> {
+    if bytes.len() < HEADER_LEN + CRC_LEN {
+        return Err(DBError::Corrupted("raft frame truncated".to_string()));
+    }
+    let req_id = u64::from_be_bytes(bytes[0..8].try_into()?);
+    let op = RpcOp::try_from(bytes[8])?;
+    let flags = bytes[9];
+    let payload_len = u32::from_be_bytes(bytes[10..14].try_into()?) as usize;
+    let expected_len = checked_frame_total_len(payload_len, max_frame_bytes)?;
     if bytes.len() != expected_len {
         return Err(DBError::Corrupted(format!(
             "raft frame length mismatch: expected {expected_len}, got {}",
@@ -155,8 +157,7 @@ pub fn decode_frame(bytes: &[u8], max_frame_bytes: usize) -> Result<DecodedFrame
         )));
     }
     let crc_offset = HEADER_LEN + payload_len;
-    let crc_bytes: [u8; 4] = bytes[crc_offset..].try_into()?;
-    let expected_crc = u32::from_be_bytes(crc_bytes);
+    let expected_crc = u32::from_be_bytes(bytes[crc_offset..].try_into()?);
     let actual_crc = crc32fast::hash(&bytes[..crc_offset]);
     if actual_crc != expected_crc {
         return Err(DBError::Corrupted(format!(
@@ -178,17 +179,8 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     let mut header = [0u8; HEADER_LEN];
     reader.read_exact(&mut header).await?;
     let _op = RpcOp::try_from(header[8])?;
-    let len_bytes: [u8; 4] = header[10..14].try_into()?;
-    let payload_len = u32::from_be_bytes(len_bytes) as usize;
-    if payload_len > max_frame_bytes {
-        return Err(DBError::Corrupted(format!(
-            "raft frame payload {payload_len} exceeds max_frame_bytes {max_frame_bytes}"
-        )));
-    }
-    let total_len = HEADER_LEN
-        .checked_add(payload_len)
-        .and_then(|n| n.checked_add(CRC_LEN))
-        .ok_or_else(|| DBError::Corrupted("raft frame length overflow".to_string()))?;
+    let payload_len = u32::from_be_bytes(header[10..14].try_into()?) as usize;
+    let total_len = checked_frame_total_len(payload_len, max_frame_bytes)?;
     let mut buf = vec![0u8; total_len];
     buf[..HEADER_LEN].copy_from_slice(&header);
     reader.read_exact(&mut buf[HEADER_LEN..]).await?;
@@ -234,14 +226,11 @@ impl PeerConn {
 
 fn fail_all_pending(pending: &Arc<Mutex<PendingMap>>, dead: &Arc<AtomicBool>, message: &str) {
     dead.store(true, Ordering::Release);
-    let drained: Vec<_> = match pending.lock() {
-        Ok(mut guard) => {
-            let keys: Vec<u64> = guard.keys().copied().collect();
-            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
-        }
-        Err(_) => Vec::new(),
-    };
-    for sender in drained {
+    let drained = pending
+        .lock()
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .unwrap_or_default();
+    for sender in drained.into_values() {
         let _ = sender.send(Err(DBError::StorageError(message.to_string())));
     }
 }
@@ -473,52 +462,57 @@ impl FaultInjectingRaftTransport {
         self
     }
 
-    pub fn drop_next(&self, count: usize) {
+    fn with_fault_state(&self, f: impl FnOnce(&mut FaultState)) {
         if let Ok(mut state) = self.state.lock() {
-            state.drop_next = state.drop_next.saturating_add(count);
+            f(&mut state);
         }
+    }
+
+    fn fail_storage(&self, msg: String) -> DBError {
+        self.failed_frames.fetch_add(1, Ordering::Release);
+        DBError::StorageError(msg)
+    }
+
+    pub fn drop_next(&self, count: usize) {
+        self.with_fault_state(|s| s.drop_next = s.drop_next.saturating_add(count));
     }
 
     pub fn fail_disconnect_next(&self, count: usize) {
-        if let Ok(mut state) = self.state.lock() {
-            state.fail_disconnect_next = state.fail_disconnect_next.saturating_add(count);
-        }
+        self.with_fault_state(|s| {
+            s.fail_disconnect_next = s.fail_disconnect_next.saturating_add(count);
+        });
     }
 
     pub fn corrupt_request_crc_next(&self, count: usize) {
-        if let Ok(mut state) = self.state.lock() {
-            state.corrupt_request_crc_next = state.corrupt_request_crc_next.saturating_add(count);
-        }
+        self.with_fault_state(|s| {
+            s.corrupt_request_crc_next = s.corrupt_request_crc_next.saturating_add(count);
+        });
     }
 
     pub fn corrupt_response_crc_next(&self, count: usize) {
-        if let Ok(mut state) = self.state.lock() {
-            state.corrupt_response_crc_next = state.corrupt_response_crc_next.saturating_add(count);
-        }
+        self.with_fault_state(|s| {
+            s.corrupt_response_crc_next = s.corrupt_response_crc_next.saturating_add(count);
+        });
     }
 
     pub fn partition_peer(&self, addr: impl Into<String>) {
-        if let Ok(mut state) = self.state.lock() {
-            state.partitioned.insert(normalize_tcp_addr(&addr.into()));
-        }
+        self.with_fault_state(|s| {
+            s.partitioned.insert(normalize_tcp_addr(&addr.into()));
+        });
     }
 
     pub fn heal_peer(&self, addr: &str) {
-        if let Ok(mut state) = self.state.lock() {
-            state.partitioned.remove(&normalize_tcp_addr(addr));
-        }
+        self.with_fault_state(|s| {
+            s.partitioned.remove(&normalize_tcp_addr(addr));
+        });
     }
 
     pub fn heal_all(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.partitioned.clear();
-        }
+        self.with_fault_state(|s| s.partitioned.clear());
     }
 
     pub fn set_delay(&self, delay: Duration) {
-        if let Ok(mut state) = self.state.lock() {
-            state.delay = delay;
-        }
+        self.with_fault_state(|s| s.delay = delay);
     }
 
     pub fn sent_frames(&self) -> u64 {
@@ -552,6 +546,15 @@ impl FaultInjectingRaftTransport {
     }
 }
 
+fn take_counter(counter: &mut usize) -> bool {
+    if *counter > 0 {
+        *counter -= 1;
+        true
+    } else {
+        false
+    }
+}
+
 impl RaftRpcTransport for FaultInjectingRaftTransport {
     fn send_frame<'a>(
         &'a self,
@@ -568,35 +571,14 @@ impl RaftRpcTransport for FaultInjectingRaftTransport {
                     return Err(DBError::MutexPoisoned("fault state lock poisoned".to_string()));
                 };
                 let partitioned = state.partitioned.contains(&normalized);
-                let drop_frame = if state.drop_next > 0 {
-                    state.drop_next -= 1;
-                    true
-                } else {
-                    false
-                };
-                let disconnect = if !drop_frame && state.fail_disconnect_next > 0 {
-                    state.fail_disconnect_next -= 1;
-                    true
-                } else {
-                    false
-                };
+                let drop_frame = take_counter(&mut state.drop_next);
+                let disconnect = !drop_frame && take_counter(&mut state.fail_disconnect_next);
                 let corrupt_req =
-                    if !drop_frame && !disconnect && state.corrupt_request_crc_next > 0 {
-                        state.corrupt_request_crc_next -= 1;
-                        true
-                    } else {
-                        false
-                    };
-                let corrupt_resp = if !drop_frame
+                    !drop_frame && !disconnect && take_counter(&mut state.corrupt_request_crc_next);
+                let corrupt_resp = !drop_frame
                     && !disconnect
                     && !corrupt_req
-                    && state.corrupt_response_crc_next > 0
-                {
-                    state.corrupt_response_crc_next -= 1;
-                    true
-                } else {
-                    false
-                };
+                    && take_counter(&mut state.corrupt_response_crc_next);
                 (
                     state.delay,
                     partitioned,
@@ -611,34 +593,22 @@ impl RaftRpcTransport for FaultInjectingRaftTransport {
                 tokio::time::sleep(delay).await;
             }
             if partitioned {
-                self.failed_frames.fetch_add(1, Ordering::Release);
-                return Err(DBError::StorageError(format!(
-                    "injected partition to peer {normalized}"
-                )));
+                return Err(self.fail_storage(format!("injected partition to peer {normalized}")));
             }
             if drop_frame {
-                self.failed_frames.fetch_add(1, Ordering::Release);
-                return Err(DBError::StorageError(format!(
-                    "injected frame drop to peer {normalized}"
-                )));
+                return Err(self.fail_storage(format!("injected frame drop to peer {normalized}")));
             }
             if disconnect {
-                self.failed_frames.fetch_add(1, Ordering::Release);
-                return Err(DBError::StorageError(format!(
-                    "injected disconnect to peer {normalized}"
-                )));
+                return Err(self.fail_storage(format!("injected disconnect to peer {normalized}")));
             }
             if corrupt_req {
                 return Err(self.corrupt_and_verify(op, &payload));
             }
 
-            let resp = match self.inner.send_frame(addr, op, payload).await {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    self.failed_frames.fetch_add(1, Ordering::Release);
-                    return Err(err);
-                }
-            };
+            let resp = self.inner.send_frame(addr, op, payload).await.map_err(|err| {
+                self.failed_frames.fetch_add(1, Ordering::Release);
+                err
+            })?;
             if corrupt_resp {
                 return Err(self.corrupt_and_verify(op, &resp));
             }
