@@ -127,20 +127,79 @@ enum ExpectedEntryKind {
     Directory,
 }
 
-pub(crate) fn ensure_not_sql_storage(path: &Path) -> Result<(), DBError> {
-    if std::fs::symlink_metadata(path.join(crate::storage::btree::SQL_ROOT_MARKER)).is_ok() {
-        return Err(DBError::StorageError(format!(
-            "{} is reserved by a SQL paged B-tree store ({})",
-            path.display(),
-            crate::storage::btree::SQL_ROOT_MARKER
-        )));
+impl ExpectedEntryKind {
+    fn matches(self, file_type: std::fs::FileType) -> bool {
+        match self {
+            Self::File => file_type.is_file(),
+            Self::Directory => file_type.is_dir(),
+        }
     }
-    if std::fs::symlink_metadata(path.join(crate::storage::cf_lsm::CF_LSM_ROOT_MARKER)).is_ok() {
-        return Err(DBError::StorageError(format!(
-            "{} is reserved by a SQL column-family LSM store ({})",
-            path.display(),
-            crate::storage::cf_lsm::CF_LSM_ROOT_MARKER
-        )));
+}
+
+const SQL_MARKERS: [(&str, &str); 2] = [
+    (
+        crate::storage::btree::SQL_ROOT_MARKER,
+        "SQL paged B-tree store",
+    ),
+    (
+        crate::storage::cf_lsm::CF_LSM_ROOT_MARKER,
+        "SQL column-family LSM store",
+    ),
+];
+
+fn sql_store_error(path: &Path, marker: &str, label: &str) -> DBError {
+    DBError::StorageError(format!("{} is reserved by a {label} ({marker})", path.display()))
+}
+
+fn stamp_crc32(bytes: &mut [u8]) {
+    let split = bytes.len() - 4;
+    let checksum = crc32fast::hash(&bytes[..split]);
+    bytes[split..].copy_from_slice(&checksum.to_be_bytes());
+}
+
+fn read_be_u32(bytes: &[u8], offset: usize, label: &str) -> Result<u32, DBError> {
+    bytes[offset..offset + 4]
+        .try_into()
+        .map(u32::from_be_bytes)
+        .map_err(|_| DBError::Corrupted(format!("Invalid {label}")))
+}
+
+fn read_be_u64(bytes: &[u8], offset: usize, label: &str) -> Result<u64, DBError> {
+    bytes[offset..offset + 8]
+        .try_into()
+        .map(u64::from_be_bytes)
+        .map_err(|_| DBError::Corrupted(format!("Invalid {label}")))
+}
+
+fn verify_trailing_crc32(bytes: &[u8], label: &str) -> Result<(), DBError> {
+    let split = bytes.len() - 4;
+    let checksum = read_be_u32(bytes, split, &format!("{label} checksum"))?;
+    if crc32fast::hash(&bytes[..split]) != checksum {
+        return Err(DBError::Corrupted(format!("{label} checksum mismatch")));
+    }
+    Ok(())
+}
+
+fn verify_versioned_frame(
+    bytes: &[u8],
+    expected_len: usize,
+    version: u8,
+    label: &str,
+) -> Result<(), DBError> {
+    if bytes.len() != expected_len {
+        return Err(DBError::Corrupted(format!("Invalid {label} length")));
+    }
+    if bytes[0] != version {
+        return Err(DBError::Corrupted(format!("Unsupported {label} version")));
+    }
+    verify_trailing_crc32(bytes, label)
+}
+
+pub(crate) fn ensure_not_sql_storage(path: &Path) -> Result<(), DBError> {
+    for (marker, label) in SQL_MARKERS {
+        if std::fs::symlink_metadata(path.join(marker)).is_ok() {
+            return Err(sql_store_error(path, marker, label));
+        }
     }
     Ok(())
 }
@@ -178,35 +237,18 @@ impl ReferenceValue {
         bytes[0] = REFERENCE_VALUE_VERSION;
         bytes[1..9].copy_from_slice(&self.generation.to_be_bytes());
         bytes[9..9 + WAL_VALUE_REF_ENCODED_SIZE].copy_from_slice(&self.reference.encode());
-        let checksum = crc32fast::hash(&bytes[..REFERENCE_VALUE_ENCODED_SIZE - 4]);
-        bytes[REFERENCE_VALUE_ENCODED_SIZE - 4..].copy_from_slice(&checksum.to_be_bytes());
+        stamp_crc32(&mut bytes);
         bytes
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, DBError> {
-        if bytes.len() != REFERENCE_VALUE_ENCODED_SIZE {
-            return Err(DBError::Corrupted("Invalid reference value length".into()));
-        }
-        if bytes[0] != REFERENCE_VALUE_VERSION {
-            return Err(DBError::Corrupted(
-                "Unsupported reference value version".into(),
-            ));
-        }
-        let checksum = u32::from_be_bytes(
-            bytes[REFERENCE_VALUE_ENCODED_SIZE - 4..]
-                .try_into()
-                .map_err(|_| DBError::Corrupted("Invalid reference value checksum".into()))?,
-        );
-        if crc32fast::hash(&bytes[..REFERENCE_VALUE_ENCODED_SIZE - 4]) != checksum {
-            return Err(DBError::Corrupted(
-                "Reference value checksum mismatch".into(),
-            ));
-        }
-        let generation = u64::from_be_bytes(
-            bytes[1..9]
-                .try_into()
-                .map_err(|_| DBError::Corrupted("Invalid reference value generation".into()))?,
-        );
+        verify_versioned_frame(
+            bytes,
+            REFERENCE_VALUE_ENCODED_SIZE,
+            REFERENCE_VALUE_VERSION,
+            "reference value",
+        )?;
+        let generation = read_be_u64(bytes, 1, "reference value generation")?;
         let reference = WalValueRef::decode(&bytes[9..9 + WAL_VALUE_REF_ENCODED_SIZE])?;
         let value = Self {
             generation,
@@ -243,41 +285,19 @@ impl CurrentState {
         bytes[0] = CURRENT_VERSION;
         bytes[1..9].copy_from_slice(&self.generation.to_be_bytes());
         bytes[9..17].copy_from_slice(&self.application_sequence_floor.to_be_bytes());
-        let checksum = crc32fast::hash(&bytes[..CURRENT_ENCODED_SIZE - 4]);
-        bytes[CURRENT_ENCODED_SIZE - 4..].copy_from_slice(&checksum.to_be_bytes());
+        stamp_crc32(&mut bytes);
         bytes
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, DBError> {
-        if bytes.len() != CURRENT_ENCODED_SIZE {
-            return Err(DBError::Corrupted("Invalid CURRENT length".into()));
-        }
-        if bytes[0] != CURRENT_VERSION {
-            return Err(DBError::Corrupted("Unsupported CURRENT version".into()));
-        }
-        let checksum = u32::from_be_bytes(
-            bytes[CURRENT_ENCODED_SIZE - 4..]
-                .try_into()
-                .map_err(|_| DBError::Corrupted("Invalid CURRENT checksum".into()))?,
-        );
-        if crc32fast::hash(&bytes[..CURRENT_ENCODED_SIZE - 4]) != checksum {
-            return Err(DBError::Corrupted("CURRENT checksum mismatch".into()));
-        }
-        let generation = u64::from_be_bytes(
-            bytes[1..9]
-                .try_into()
-                .map_err(|_| DBError::Corrupted("Invalid CURRENT generation".into()))?,
-        );
+        verify_versioned_frame(bytes, CURRENT_ENCODED_SIZE, CURRENT_VERSION, "CURRENT")?;
+        let generation = read_be_u64(bytes, 1, "CURRENT generation")?;
         if generation == 0 {
             return Err(DBError::Corrupted("Invalid CURRENT generation".into()));
         }
         Ok(Self {
             generation,
-            application_sequence_floor: u64::from_be_bytes(
-                bytes[9..17]
-                    .try_into()
-                    .map_err(|_| DBError::Corrupted("Invalid CURRENT sequence".into()))?,
-            ),
+            application_sequence_floor: read_be_u64(bytes, 9, "CURRENT sequence")?,
         })
     }
 }
@@ -289,8 +309,7 @@ impl RootMarker {
         let mut bytes = [0u8; ROOT_MARKER_ENCODED_SIZE];
         bytes[..16].copy_from_slice(ROOT_MARKER_MAGIC);
         bytes[16..24].copy_from_slice(&ROOT_MARKER_VERSION.to_be_bytes());
-        let checksum = crc32fast::hash(&bytes[..ROOT_MARKER_ENCODED_SIZE - 4]);
-        bytes[ROOT_MARKER_ENCODED_SIZE - 4..].copy_from_slice(&checksum.to_be_bytes());
+        stamp_crc32(&mut bytes);
         bytes
     }
 
@@ -305,25 +324,12 @@ impl RootMarker {
                 "Invalid experimental root marker magic".into(),
             ));
         }
-        let version = u64::from_be_bytes(
-            bytes[16..24]
-                .try_into()
-                .map_err(|_| DBError::Corrupted("Invalid root marker version".into()))?,
-        );
-        if version != ROOT_MARKER_VERSION {
+        if read_be_u64(bytes, 16, "root marker version")? != ROOT_MARKER_VERSION {
             return Err(DBError::Corrupted(
                 "Unsupported experimental root marker version".into(),
             ));
         }
-        let checksum = u32::from_be_bytes(
-            bytes[ROOT_MARKER_ENCODED_SIZE - 4..]
-                .try_into()
-                .map_err(|_| DBError::Corrupted("Invalid root marker checksum".into()))?,
-        );
-        if crc32fast::hash(&bytes[..ROOT_MARKER_ENCODED_SIZE - 4]) != checksum {
-            return Err(DBError::Corrupted("Root marker checksum mismatch".into()));
-        }
-        Ok(())
+        verify_trailing_crc32(bytes, "Root marker")
     }
 }
 
@@ -343,37 +349,18 @@ impl GenerationReservation {
         let mut bytes = [0u8; NEXT_GENERATION_ENCODED_SIZE];
         bytes[0] = NEXT_GENERATION_VERSION;
         bytes[1..9].copy_from_slice(&self.next_generation.to_be_bytes());
-        let checksum = crc32fast::hash(&bytes[..NEXT_GENERATION_ENCODED_SIZE - 4]);
-        bytes[NEXT_GENERATION_ENCODED_SIZE - 4..].copy_from_slice(&checksum.to_be_bytes());
+        stamp_crc32(&mut bytes);
         bytes
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, DBError> {
-        if bytes.len() != NEXT_GENERATION_ENCODED_SIZE {
-            return Err(DBError::Corrupted(
-                "Invalid generation reservation length".into(),
-            ));
-        }
-        if bytes[0] != NEXT_GENERATION_VERSION {
-            return Err(DBError::Corrupted(
-                "Unsupported generation reservation version".into(),
-            ));
-        }
-        let checksum = u32::from_be_bytes(
-            bytes[NEXT_GENERATION_ENCODED_SIZE - 4..]
-                .try_into()
-                .map_err(|_| DBError::Corrupted("Invalid reservation checksum".into()))?,
-        );
-        if crc32fast::hash(&bytes[..NEXT_GENERATION_ENCODED_SIZE - 4]) != checksum {
-            return Err(DBError::Corrupted(
-                "Generation reservation checksum mismatch".into(),
-            ));
-        }
-        let next_generation = u64::from_be_bytes(
-            bytes[1..9]
-                .try_into()
-                .map_err(|_| DBError::Corrupted("Invalid reserved generation".into()))?,
-        );
+        verify_versioned_frame(
+            bytes,
+            NEXT_GENERATION_ENCODED_SIZE,
+            NEXT_GENERATION_VERSION,
+            "generation reservation",
+        )?;
+        let next_generation = read_be_u64(bytes, 1, "reserved generation")?;
         if next_generation == 0 {
             return Err(DBError::Corrupted("Invalid reserved generation".into()));
         }
@@ -427,11 +414,7 @@ impl GenerationSeal {
                 "Unsupported generation seal version".into(),
             ));
         }
-        let segment_count = u32::from_be_bytes(
-            bytes[33..37]
-                .try_into()
-                .map_err(|_| DBError::Corrupted("Invalid generation seal segment count".into()))?,
-        ) as usize;
+        let segment_count = read_be_u32(bytes, 33, "generation seal segment count")? as usize;
         let expected_length = GENERATION_SEAL_HEADER_SIZE
             .checked_add(segment_count * GENERATION_SEAL_ENTRY_SIZE)
             .and_then(|length| length.checked_add(4))
@@ -439,24 +422,8 @@ impl GenerationSeal {
         if bytes.len() != expected_length {
             return Err(DBError::Corrupted("Invalid generation seal length".into()));
         }
-        let checksum = u32::from_be_bytes(
-            bytes[expected_length - 4..]
-                .try_into()
-                .map_err(|_| DBError::Corrupted("Invalid generation seal checksum".into()))?,
-        );
-        if crc32fast::hash(&bytes[..expected_length - 4]) != checksum {
-            return Err(DBError::Corrupted(
-                "Generation seal checksum mismatch".into(),
-            ));
-        }
-        let number = |offset: usize| -> u64 {
-            u64::from_be_bytes(
-                bytes[offset..offset + 8]
-                    .try_into()
-                    .expect("slice has 8 bytes"),
-            )
-        };
-        let generation = number(1);
+        verify_trailing_crc32(bytes, "Generation seal")?;
+        let generation = read_be_u64(bytes, 1, "generation seal generation")?;
         if generation == 0 {
             return Err(DBError::Corrupted(
                 "Invalid generation seal generation".into(),
@@ -466,13 +433,9 @@ impl GenerationSeal {
         for index in 0..segment_count {
             let offset = GENERATION_SEAL_HEADER_SIZE + index * GENERATION_SEAL_ENTRY_SIZE;
             let segment = WalSegmentFingerprint {
-                segment_id: number(offset),
-                length: number(offset + 8),
-                checksum: u32::from_be_bytes(
-                    bytes[offset + 16..offset + 20]
-                        .try_into()
-                        .expect("slice has 4 bytes"),
-                ),
+                segment_id: read_be_u64(bytes, offset, "generation seal segment id")?,
+                length: read_be_u64(bytes, offset + 8, "generation seal segment length")?,
+                checksum: read_be_u32(bytes, offset + 16, "generation seal segment checksum")?,
             };
             if wal_segments
                 .last()
@@ -488,9 +451,9 @@ impl GenerationSeal {
         }
         Ok(Self {
             generation,
-            application_sequence_floor: number(9),
-            max_live_application_sequence: number(17),
-            next_physical_lsn: number(25),
+            application_sequence_floor: read_be_u64(bytes, 9, "generation seal floor")?,
+            max_live_application_sequence: read_be_u64(bytes, 17, "generation seal max sequence")?,
+            next_physical_lsn: read_be_u64(bytes, 25, "generation seal next physical lsn")?,
             wal_segments,
         })
     }
@@ -765,27 +728,33 @@ impl ExperimentalEngine {
         key: &[u8],
         record: &MemtableRecord,
     ) -> Result<Vec<u8>, DBError> {
-        if record.record_type != RecordType::Put {
-            return Err(DBError::Corrupted(
-                "WAL reference index resolved a non-put record".into(),
-            ));
-        }
-        let value = ReferenceValue::decode(&record.value)?;
-        if value.generation != lease.generation {
-            return Err(DBError::Corrupted(
-                "WAL value reference generation mismatch".into(),
-            ));
-        }
-        if value.reference.application_sequence != record.lsn {
-            return Err(DBError::Corrupted(
-                "WAL value reference sequence mismatch".into(),
-            ));
-        }
-        lease
-            .wal
-            .read_value(&value.reference, key, record.lsn)
-            .await
+        resolve_wal_record(&lease.wal, lease.generation, key, record).await
     }
+}
+
+async fn resolve_wal_record(
+    wal: &WALManager,
+    generation: u64,
+    key: &[u8],
+    record: &MemtableRecord,
+) -> Result<Vec<u8>, DBError> {
+    if record.record_type != RecordType::Put {
+        return Err(DBError::Corrupted(
+            "WAL reference index resolved a non-put record".into(),
+        ));
+    }
+    let value = ReferenceValue::decode(&record.value)?;
+    if value.generation != generation {
+        return Err(DBError::Corrupted(
+            "WAL value reference generation mismatch".into(),
+        ));
+    }
+    if value.reference.application_sequence != record.lsn {
+        return Err(DBError::Corrupted(
+            "WAL value reference sequence mismatch".into(),
+        ));
+    }
+    wal.read_value(&value.reference, key, record.lsn).await
 }
 
 impl AsyncKVEngine for ExperimentalEngine {
@@ -975,19 +944,10 @@ fn classify_root(
     if entries.is_empty() {
         return Ok(StorageKind::Experimental);
     }
-    if entries.contains_key(OsStr::new(crate::storage::btree::SQL_ROOT_MARKER)) {
-        return Err(DBError::StorageError(format!(
-            "{} is reserved by a SQL paged B-tree store ({})",
-            root.display(),
-            crate::storage::btree::SQL_ROOT_MARKER
-        )));
-    }
-    if entries.contains_key(OsStr::new(crate::storage::cf_lsm::CF_LSM_ROOT_MARKER)) {
-        return Err(DBError::StorageError(format!(
-            "{} is reserved by a SQL column-family LSM store ({})",
-            root.display(),
-            crate::storage::cf_lsm::CF_LSM_ROOT_MARKER
-        )));
+    for (marker, label) in SQL_MARKERS {
+        if entries.contains_key(OsStr::new(marker)) {
+            return Err(sql_store_error(root, marker, label));
+        }
     }
     let has_kv2_artifact = [MANIFEST_FILE, "wal", "sstable"]
         .iter()
@@ -1037,17 +997,27 @@ fn classify_root(
     )))
 }
 
+async fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>, DBError> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn atomic_write_file(temporary: &Path, target: &Path, bytes: &[u8]) -> Result<(), DBError> {
+    write_temporary_bytes(temporary, bytes).await?;
+    tokio::fs::rename(temporary, target).await?;
+    sync_parent(target).await?;
+    Ok(())
+}
+
 async fn inspect_root(root: &Path) -> Result<RootFormat, DBError> {
-    let marker = match tokio::fs::read(root.join(ROOT_MARKER_FILE)).await {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
-    let current = match tokio::fs::read(root.join(CURRENT_FILE)).await {
-        Ok(bytes) => Some(CurrentState::decode(&bytes)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
+    let marker = read_optional_file(&root.join(ROOT_MARKER_FILE)).await?;
+    let current = read_optional_file(&root.join(CURRENT_FILE))
+        .await?
+        .map(|bytes| CurrentState::decode(&bytes))
+        .transpose()?;
     match (marker, current) {
         (Some(bytes), Some(current)) => {
             RootMarker::decode(&bytes)?;
@@ -1148,18 +1118,16 @@ async fn validate_generation(root: &Path, current: CurrentState) -> Result<(), D
     .await
 }
 
-async fn is_entry_kind(path: &Path, expected: ExpectedEntryKind) -> Result<bool, DBError> {
+async fn entry_matches_kind(path: &Path, expected: ExpectedEntryKind) -> Result<Option<bool>, DBError> {
     match tokio::fs::symlink_metadata(path).await {
-        Ok(metadata) => {
-            let file_type = metadata.file_type();
-            Ok(match expected {
-                ExpectedEntryKind::File => file_type.is_file(),
-                ExpectedEntryKind::Directory => file_type.is_dir(),
-            })
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(metadata) => Ok(Some(expected.matches(metadata.file_type()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+async fn is_entry_kind(path: &Path, expected: ExpectedEntryKind) -> Result<bool, DBError> {
+    Ok(entry_matches_kind(path, expected).await?.unwrap_or(false))
 }
 
 async fn require_entry_kind(
@@ -1178,25 +1146,13 @@ async fn require_entry_kind(
 }
 
 async fn optional_entry_kind(path: &Path, expected: ExpectedEntryKind) -> Result<(), DBError> {
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(metadata) => {
-            let file_type = metadata.file_type();
-            let valid = match expected {
-                ExpectedEntryKind::File => file_type.is_file(),
-                ExpectedEntryKind::Directory => file_type.is_dir(),
-            };
-            if valid {
-                Ok(())
-            } else {
-                Err(DBError::StorageError(format!(
-                    "unsafe storage artifact type at {}",
-                    path.display()
-                )))
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
+    if entry_matches_kind(path, expected).await? == Some(false) {
+        return Err(DBError::StorageError(format!(
+            "unsafe storage artifact type at {}",
+            path.display()
+        )));
     }
+    Ok(())
 }
 
 async fn validate_sstable_path(
@@ -1293,27 +1249,11 @@ async fn write_temporary_bytes(temporary: &Path, bytes: &[u8]) -> Result<(), DBE
 }
 
 async fn write_marker(path: &Path) -> Result<(), DBError> {
-    match tokio::fs::read(path).await {
-        Ok(bytes) => {
-            RootMarker::decode(&bytes)?;
-            return Ok(());
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    if let Some(bytes) = read_optional_file(path).await? {
+        RootMarker::decode(&bytes)?;
+        return Ok(());
     }
-    let temporary = path.with_extension("tmp");
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&temporary)
-        .await?;
-    file.write_all(&RootMarker::encode()).await?;
-    file.sync_all().await?;
-    drop(file);
-    tokio::fs::rename(&temporary, path).await?;
-    sync_parent(path).await?;
-    Ok(())
+    atomic_write_file(&path.with_extension("tmp"), path, &RootMarker::encode()).await
 }
 
 async fn generation_directory_ids(root: &Path) -> Result<Vec<u64>, DBError> {
@@ -1352,11 +1292,11 @@ fn parse_generation_name(name: &str) -> Option<u64> {
 }
 
 async fn read_generation_reservation(root: &Path) -> Result<u64, DBError> {
-    match tokio::fs::read(root.join(NEXT_GENERATION_FILE)).await {
-        Ok(bytes) => Ok(GenerationReservation::decode(&bytes)?.next_generation),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(error) => Err(error.into()),
-    }
+    Ok(read_optional_file(&root.join(NEXT_GENERATION_FILE))
+        .await?
+        .map(|bytes| GenerationReservation::decode(&bytes))
+        .transpose()?
+        .map_or(0, |reservation| reservation.next_generation))
 }
 
 async fn reserve_next_generation(root: &Path) -> Result<u64, DBError> {
@@ -1374,37 +1314,32 @@ async fn reserve_next_generation(root: &Path) -> Result<u64, DBError> {
     let reservation = GenerationReservation {
         next_generation: following,
     };
-    write_temporary_bytes(&root.join(NEXT_GENERATION_TEMP_FILE), &reservation.encode()).await?;
-    tokio::fs::rename(
-        root.join(NEXT_GENERATION_TEMP_FILE),
-        root.join(NEXT_GENERATION_FILE),
+    atomic_write_file(
+        &root.join(NEXT_GENERATION_TEMP_FILE),
+        &root.join(NEXT_GENERATION_FILE),
+        &reservation.encode(),
     )
     .await?;
-    tokio::fs::File::open(root).await?.sync_all().await?;
     Ok(next_generation)
 }
 
 async fn read_generation_seal(generation_dir: &Path) -> Result<Option<GenerationSeal>, DBError> {
-    match tokio::fs::read(generation_dir.join(GENERATION_SEAL_FILE)).await {
-        Ok(bytes) => GenerationSeal::decode(&bytes).map(Some),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+    read_optional_file(&generation_dir.join(GENERATION_SEAL_FILE))
+        .await?
+        .map(|bytes| GenerationSeal::decode(&bytes))
+        .transpose()
 }
 
 async fn write_generation_seal(
     generation_dir: &Path,
     seal: &GenerationSeal,
 ) -> Result<(), DBError> {
-    write_temporary_bytes(
+    atomic_write_file(
         &generation_dir.join(GENERATION_SEAL_TEMP_FILE),
+        &generation_dir.join(GENERATION_SEAL_FILE),
         &seal.encode(),
     )
-    .await?;
-    let path = generation_dir.join(GENERATION_SEAL_FILE);
-    tokio::fs::rename(generation_dir.join(GENERATION_SEAL_TEMP_FILE), &path).await?;
-    sync_parent(&path).await?;
-    Ok(())
+    .await
 }
 
 async fn wal_segment_census(wal_dir: &Path) -> Result<Vec<(u64, u64)>, DBError> {
@@ -1794,24 +1729,7 @@ async fn validate_reference_index(
     generation: u64,
 ) -> Result<(), DBError> {
     for (key, record) in inner.scan_records(..).await? {
-        if record.record_type != RecordType::Put {
-            return Err(DBError::Corrupted(
-                "new reference index contains a tombstone".into(),
-            ));
-        }
-        let reference = ReferenceValue::decode(&record.value)?;
-        if reference.generation != generation {
-            return Err(DBError::Corrupted(
-                "new reference index points at another generation".into(),
-            ));
-        }
-        if reference.reference.application_sequence != record.lsn {
-            return Err(DBError::Corrupted(
-                "new reference index sequence mismatch".into(),
-            ));
-        }
-        wal.read_value(&reference.reference, &key, record.lsn)
-            .await?;
+        resolve_wal_record(wal, generation, &key, &record).await?;
     }
     Ok(())
 }
@@ -1959,30 +1877,29 @@ mod tests {
         }
     }
 
+    fn assert_versioned_corruption<const N: usize, T, F>(mut encoded: [u8; N], decode: F)
+    where
+        F: Fn(&[u8]) -> Result<T, DBError>,
+    {
+        encoded[0] = 2;
+        assert!(decode(&encoded).is_err());
+        encoded[0] = 1;
+        encoded[5] ^= 0xFF;
+        assert!(decode(&encoded).is_err());
+        encoded[5] ^= 0xFF;
+        encoded[1..9].copy_from_slice(&0u64.to_be_bytes());
+        stamp_crc32(&mut encoded);
+        assert!(decode(&encoded).is_err());
+        assert!(decode(&encoded[..N - 1]).is_err());
+    }
+
     #[test]
     fn reference_value_roundtrips_and_rejects_corruption() {
         let value = ReferenceValue::new(7, reference());
         let encoded = value.encode();
         assert_eq!(encoded.len(), REFERENCE_VALUE_ENCODED_SIZE);
         assert_eq!(ReferenceValue::decode(&encoded).unwrap(), value);
-
-        let mut wrong_version = encoded;
-        wrong_version[0] = 2;
-        assert!(ReferenceValue::decode(&wrong_version).is_err());
-
-        let mut wrong_checksum = encoded;
-        wrong_checksum[20] ^= 0xff;
-        assert!(ReferenceValue::decode(&wrong_checksum).is_err());
-
-        let mut wrong_generation = encoded;
-        wrong_generation[1..9].copy_from_slice(&0u64.to_be_bytes());
-        let checksum = crc32fast::hash(&wrong_generation[..REFERENCE_VALUE_ENCODED_SIZE - 4]);
-        wrong_generation[REFERENCE_VALUE_ENCODED_SIZE - 4..]
-            .copy_from_slice(&checksum.to_be_bytes());
-        assert!(ReferenceValue::decode(&wrong_generation).is_err());
-
-        let truncated = &encoded[..REFERENCE_VALUE_ENCODED_SIZE - 1];
-        assert!(ReferenceValue::decode(truncated).is_err());
+        assert_versioned_corruption(encoded, ReferenceValue::decode);
     }
 
     #[test]
@@ -1994,16 +1911,7 @@ mod tests {
         let encoded = current.encode();
         assert_eq!(encoded.len(), CURRENT_ENCODED_SIZE);
         assert_eq!(CurrentState::decode(&encoded).unwrap(), current);
-
-        let mut corrupt = encoded;
-        corrupt[5] ^= 0x01;
-        assert!(CurrentState::decode(&corrupt).is_err());
-
-        let mut zero_generation = encoded;
-        zero_generation[1..9].copy_from_slice(&0u64.to_be_bytes());
-        let checksum = crc32fast::hash(&zero_generation[..CURRENT_ENCODED_SIZE - 4]);
-        zero_generation[CURRENT_ENCODED_SIZE - 4..].copy_from_slice(&checksum.to_be_bytes());
-        assert!(CurrentState::decode(&zero_generation).is_err());
+        assert_versioned_corruption(encoded, CurrentState::decode);
     }
 
     #[test]
@@ -2146,6 +2054,35 @@ mod tests {
         ExperimentalEngine::open(directory).await.unwrap()
     }
 
+    async fn run_faulted_clean(point: CleanFaultPoint) -> (tempfile::TempDir, ExperimentalEngine) {
+        let directory = tempfile::TempDir::new().unwrap();
+        let mut engine = cleanable_engine(directory.path()).await;
+        set_clean_fault(Some(point));
+        assert!(engine.clean().await.is_err());
+        set_clean_fault(None);
+        (directory, engine)
+    }
+
+    async fn assert_reopened_state(
+        root: &Path,
+        expected_generations: &[u64],
+        expected_pairs: &[(&[u8], &[u8])],
+        check_doomed_absent: bool,
+    ) {
+        let mut reopened = open_reopened(root).await;
+        for &(key, value) in expected_pairs {
+            assert_eq!(reopened.get(key).await.unwrap().unwrap().as_ref(), value);
+        }
+        if check_doomed_absent {
+            assert!(reopened.get(b"doomed").await.unwrap().is_none());
+        }
+        assert_eq!(
+            generation_directory_ids(root).await.unwrap(),
+            expected_generations
+        );
+        reopened.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn clean_fault_before_switch_keeps_old_engine_usable() {
         let _guard = CLEAN_TEST_LOCK.lock().await;
@@ -2153,11 +2090,7 @@ mod tests {
             CleanFaultPoint::BeforeCurrentTempWrite,
             CleanFaultPoint::AfterNewGenerationDurable,
         ] {
-            let directory = tempfile::TempDir::new().unwrap();
-            let mut engine = cleanable_engine(directory.path()).await;
-            set_clean_fault(Some(point));
-            assert!(engine.clean().await.is_err());
-            set_clean_fault(None);
+            let (directory, mut engine) = run_faulted_clean(point).await;
             assert_eq!(
                 engine.get(b"live").await.unwrap().unwrap().as_ref(),
                 b"value"
@@ -2172,31 +2105,20 @@ mod tests {
                 vec![INITIAL_GENERATION, INITIAL_GENERATION + 1]
             );
             drop(engine);
-            let mut reopened = open_reopened(directory.path()).await;
-            assert_eq!(
-                reopened.get(b"live").await.unwrap().unwrap().as_ref(),
-                b"value"
-            );
-            assert_eq!(
-                reopened.get(b"after").await.unwrap().unwrap().as_ref(),
-                b"ok"
-            );
-            assert_eq!(
-                generation_directory_ids(directory.path()).await.unwrap(),
-                vec![INITIAL_GENERATION]
-            );
-            reopened.shutdown().await.unwrap();
+            assert_reopened_state(
+                directory.path(),
+                &[INITIAL_GENERATION],
+                &[(b"live", b"value"), (b"after", b"ok")],
+                false,
+            )
+            .await;
         }
     }
 
     #[tokio::test]
     async fn clean_fault_after_poison_requires_reopen() {
         let _guard = CLEAN_TEST_LOCK.lock().await;
-        let directory = tempfile::TempDir::new().unwrap();
-        let mut engine = cleanable_engine(directory.path()).await;
-        set_clean_fault(Some(CleanFaultPoint::BeforeCurrentRename));
-        assert!(engine.clean().await.is_err());
-        set_clean_fault(None);
+        let (directory, mut engine) = run_faulted_clean(CleanFaultPoint::BeforeCurrentRename).await;
         assert!(engine.get(b"live").await.is_err());
         assert!(engine.scan(..).await.is_err());
         assert!(
@@ -2213,16 +2135,13 @@ mod tests {
             INITIAL_GENERATION
         );
         drop(engine);
-        let mut reopened = open_reopened(directory.path()).await;
-        assert_eq!(
-            reopened.get(b"live").await.unwrap().unwrap().as_ref(),
-            b"value"
-        );
-        assert_eq!(
-            generation_directory_ids(directory.path()).await.unwrap(),
-            vec![INITIAL_GENERATION]
-        );
-        reopened.shutdown().await.unwrap();
+        assert_reopened_state(
+            directory.path(),
+            &[INITIAL_GENERATION],
+            &[(b"live", b"value")],
+            false,
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -2241,26 +2160,24 @@ mod tests {
         set_clean_fault(None);
         assert!(engine.get(b"live").await.is_err());
         drop(engine);
-        let mut reopened = open_reopened(directory.path()).await;
-        assert_eq!(
-            reopened.get(b"live").await.unwrap().unwrap().as_ref(),
-            b"value"
-        );
         assert_eq!(
             read_current(directory.path()).await.unwrap().generation,
             INITIAL_GENERATION
         );
-        reopened.shutdown().await.unwrap();
+        assert_reopened_state(
+            directory.path(),
+            &[INITIAL_GENERATION],
+            &[(b"live", b"value")],
+            false,
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn clean_fault_after_current_durable_reopens_new_generation() {
         let _guard = CLEAN_TEST_LOCK.lock().await;
-        let directory = tempfile::TempDir::new().unwrap();
-        let mut engine = cleanable_engine(directory.path()).await;
-        set_clean_fault(Some(CleanFaultPoint::AfterCurrentDurableBeforeAdopt));
-        assert!(engine.clean().await.is_err());
-        set_clean_fault(None);
+        let (directory, engine) =
+            run_faulted_clean(CleanFaultPoint::AfterCurrentDurableBeforeAdopt).await;
         assert!(engine.get(b"live").await.is_err());
         assert_eq!(
             read_current(directory.path()).await.unwrap().generation,
@@ -2271,17 +2188,13 @@ mod tests {
             vec![INITIAL_GENERATION, INITIAL_GENERATION + 1]
         );
         drop(engine);
-        let mut reopened = open_reopened(directory.path()).await;
-        assert_eq!(
-            reopened.get(b"live").await.unwrap().unwrap().as_ref(),
-            b"value"
-        );
-        assert!(reopened.get(b"doomed").await.unwrap().is_none());
-        assert_eq!(
-            generation_directory_ids(directory.path()).await.unwrap(),
-            vec![INITIAL_GENERATION + 1]
-        );
-        reopened.shutdown().await.unwrap();
+        assert_reopened_state(
+            directory.path(),
+            &[INITIAL_GENERATION + 1],
+            &[(b"live", b"value")],
+            true,
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -2308,31 +2221,19 @@ mod tests {
             .unwrap();
         engine.shutdown().await.unwrap();
         drop(engine);
-        let mut reopened = open_reopened(directory.path()).await;
-        assert_eq!(
-            reopened
-                .get(b"after-clean")
-                .await
-                .unwrap()
-                .unwrap()
-                .as_ref(),
-            b"ok"
-        );
-        assert_eq!(
-            generation_directory_ids(directory.path()).await.unwrap(),
-            vec![INITIAL_GENERATION + 1]
-        );
-        reopened.shutdown().await.unwrap();
+        assert_reopened_state(
+            directory.path(),
+            &[INITIAL_GENERATION + 1],
+            &[(b"after-clean", b"ok")],
+            false,
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn aborted_generation_ids_are_not_reused() {
         let _guard = CLEAN_TEST_LOCK.lock().await;
-        let directory = tempfile::TempDir::new().unwrap();
-        let mut engine = cleanable_engine(directory.path()).await;
-        set_clean_fault(Some(CleanFaultPoint::BeforeCurrentTempWrite));
-        assert!(engine.clean().await.is_err());
-        set_clean_fault(None);
+        let (directory, engine) = run_faulted_clean(CleanFaultPoint::BeforeCurrentTempWrite).await;
         assert_eq!(
             read_generation_reservation(directory.path()).await.unwrap(),
             INITIAL_GENERATION + 2

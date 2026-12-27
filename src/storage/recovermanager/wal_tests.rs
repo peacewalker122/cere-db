@@ -12,18 +12,70 @@ async fn append_bytes(path: &Path, bytes: &[u8]) {
     file.sync_all().await.unwrap();
 }
 
+async fn open_wal(dir: &Path, segment_size: u64) -> WALManager {
+    WALManager::new(dir.to_path_buf(), segment_size)
+        .await
+        .unwrap()
+}
+
+async fn temp_wal(segment_size: u64) -> (tempfile::TempDir, WALManager) {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = open_wal(dir.path(), segment_size).await;
+    (dir, wal)
+}
+
+fn encode_legacy_segment(records: &[(RecordType, u64, &[u8], &[u8])]) -> Vec<u8> {
+    let mut bytes = WALHeader {
+        version: LEGACY_WAL_VERSION,
+        ..WALHeader::default()
+    }
+    .encode();
+    for &(record_type, lsn, key, value) in records {
+        let start = bytes.len();
+        bytes.push(record_type as u8);
+        bytes.extend_from_slice(&lsn.to_be_bytes());
+        bytes.extend_from_slice(&(key.len() as u64).to_be_bytes());
+        bytes.extend_from_slice(key);
+        bytes.extend_from_slice(&(value.len() as u64).to_be_bytes());
+        bytes.extend_from_slice(value);
+        let checksum = crc32fast::hash(&bytes[start..]);
+        bytes.extend_from_slice(&checksum.to_be_bytes());
+    }
+    bytes
+}
+
+fn make_wal_ref(
+    transaction_id: u64,
+    frame_length: usize,
+    commit_offset: u64,
+    commit_lsn: u64,
+    cmd: &LogCommand,
+) -> WalValueRef {
+    WalValueRef {
+        segment_id: 0,
+        transaction_id,
+        transaction_start_offset: WAL_HEADER_SIZE,
+        commit_offset,
+        commit_lsn,
+        frame_offset: WAL_HEADER_SIZE,
+        frame_length: frame_length as u32,
+        physical_lsn: transaction_id,
+        application_sequence: cmd.lsn,
+        record_type: cmd.record_type,
+        key_length: cmd.key.len() as u32,
+        key_checksum: crc32fast::hash(&cmd.key),
+        value_length: cmd.value.len() as u64,
+        value_checksum: crc32fast::hash(&cmd.value),
+    }
+}
+
 #[tokio::test]
 async fn atomic_batch_preserves_application_sequences_and_physical_chains() {
-    let directory = tempfile::tempdir().unwrap();
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let (directory, wal) = temp_wal(4096).await;
     let commands = vec![command(b"a", b"one", 10), command(b"b", b"two", 11)];
     wal.write_transaction(commands.clone()).await.unwrap();
     drop(wal);
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let wal = open_wal(directory.path(), 4096).await;
     assert_eq!(wal.recover_commands().await.unwrap(), commands);
     wal.append(command(b"c", b"three", 12)).await.unwrap();
     assert_eq!(wal.state.lock().await.next_lsn, 6);
@@ -32,23 +84,15 @@ async fn atomic_batch_preserves_application_sequences_and_physical_chains() {
 
 #[tokio::test]
 async fn engine_groups_recover_as_distinct_transactions_with_one_sync() {
-    let directory = tempfile::tempdir().unwrap();
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let (directory, wal) = temp_wal(4096).await;
     let first = vec![command(b"a", b"one", 70), command(b"b", b"two", 71)];
     let second = vec![command(b"c", b"three", 72)];
     wal.write_engine_transactions(vec![first.clone(), second.clone()], None)
         .await
         .unwrap();
-    assert_eq!(
-        wal.sync_data_count
-            .load(std::sync::atomic::Ordering::SeqCst),
-        1
-    );
+    assert_eq!(wal.sync_data_count(), 1);
     let mut analysis = Analysis::default();
-    let paths = segment_paths(directory.path(), None).await.unwrap();
-    for (_, path) in paths {
+    for (_, path) in segment_paths(directory.path(), None).await.unwrap() {
         scan_segment(&path, false, &mut analysis).await.unwrap();
     }
     assert_eq!(analysis.committed_transactions.len(), 2);
@@ -58,18 +102,13 @@ async fn engine_groups_recover_as_distinct_transactions_with_one_sync() {
         [first, second].concat()
     );
     drop(wal);
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let wal = open_wal(directory.path(), 4096).await;
     assert_eq!(wal.recover_commands().await.unwrap().len(), 3);
 }
 
 #[tokio::test]
 async fn invalid_later_group_writes_nothing_and_does_not_poison_writer() {
-    let directory = tempfile::tempdir().unwrap();
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let (directory, wal) = temp_wal(4096).await;
     let path = segment_path(directory.path(), 0);
     let before = tokio::fs::read(&path).await.unwrap();
     let result = wal
@@ -93,8 +132,7 @@ async fn invalid_later_group_writes_nothing_and_does_not_poison_writer() {
 
 #[tokio::test]
 async fn grouped_append_rotates_once_and_recovers_every_transaction() {
-    let directory = tempfile::tempdir().unwrap();
-    let wal = WALManager::new(directory.path().into(), 180).await.unwrap();
+    let (directory, wal) = temp_wal(180).await;
     let groups: Vec<_> = (0..4)
         .map(|n| vec![command(&[n], &[n; 40], n as u64 + 1)])
         .collect();
@@ -104,15 +142,14 @@ async fn grouped_append_rotates_once_and_recovers_every_transaction() {
     assert_eq!(wal.recover_commands().await.unwrap(), groups.concat());
     assert_eq!(wal.state.lock().await.next_lsn, 9);
     drop(wal);
-    let wal = WALManager::new(directory.path().into(), 180).await.unwrap();
+    let wal = open_wal(directory.path(), 180).await;
     assert_eq!(wal.recover_commands().await.unwrap(), groups.concat());
     assert_eq!(wal.state.lock().await.next_lsn, 9);
 }
 
 #[tokio::test]
 async fn every_torn_transaction_prefix_is_repaired_before_append() {
-    let source = tempfile::tempdir().unwrap();
-    let wal = WALManager::new(source.path().into(), 4096).await.unwrap();
+    let (source, wal) = temp_wal(4096).await;
     wal.append(command(b"base", b"winner", 1)).await.unwrap();
     let path = segment_path(source.path(), 0);
     let baseline = tokio::fs::read(&path).await.unwrap();
@@ -128,9 +165,7 @@ async fn every_torn_transaction_prefix_is_repaired_before_append() {
         tokio::fs::write(segment_path(directory.path(), 0), &complete[..cut])
             .await
             .unwrap();
-        let wal = WALManager::new(directory.path().into(), 4096)
-            .await
-            .unwrap();
+        let wal = open_wal(directory.path(), 4096).await;
         assert_eq!(
             wal.recover_commands().await.unwrap(),
             vec![command(b"base", b"winner", 1)],
@@ -138,9 +173,7 @@ async fn every_torn_transaction_prefix_is_repaired_before_append() {
         );
         wal.append(command(b"after", b"restart", 4)).await.unwrap();
         drop(wal);
-        let wal = WALManager::new(directory.path().into(), 4096)
-            .await
-            .unwrap();
+        let wal = open_wal(directory.path(), 4096).await;
         assert_eq!(
             wal.recover_commands().await.unwrap(),
             vec![
@@ -154,8 +187,7 @@ async fn every_torn_transaction_prefix_is_repaired_before_append() {
 
 #[tokio::test]
 async fn rotation_retains_all_acknowledged_updates() {
-    let directory = tempfile::tempdir().unwrap();
-    let wal = WALManager::new(directory.path().into(), 150).await.unwrap();
+    let (directory, wal) = temp_wal(150).await;
     for sequence in 1..=12 {
         wal.append(command(b"key", &[sequence as u8], sequence))
             .await
@@ -163,7 +195,7 @@ async fn rotation_retains_all_acknowledged_updates() {
     }
     wal.rotate_wal_file().await.unwrap();
     drop(wal);
-    let wal = WALManager::new(directory.path().into(), 150).await.unwrap();
+    let wal = open_wal(directory.path(), 150).await;
     let commands = wal.recover_commands().await.unwrap();
     assert_eq!(commands.len(), 12);
     assert_eq!(commands.last().unwrap().value, vec![12]);
@@ -174,25 +206,26 @@ async fn rotation_retains_all_acknowledged_updates() {
 
 #[tokio::test]
 async fn concurrent_writes_and_rotation_keep_one_physical_order() {
-    let directory = tempfile::tempdir().unwrap();
-    let wal = Arc::new(WALManager::new(directory.path().into(), 256).await.unwrap());
-    let mut tasks = Vec::new();
-    for sequence in 1u64..=32 {
-        let wal = Arc::clone(&wal);
-        tasks.push(tokio::spawn(async move {
-            wal.append(command(&sequence.to_be_bytes(), b"value", sequence))
-                .await
-                .unwrap();
-            if sequence % 4 == 0 {
-                wal.rotate_wal_file().await.unwrap();
-            }
-        }));
-    }
+    let (directory, wal) = temp_wal(256).await;
+    let wal = Arc::new(wal);
+    let tasks: Vec<_> = (1u64..=32)
+        .map(|sequence| {
+            let wal = Arc::clone(&wal);
+            tokio::spawn(async move {
+                wal.append(command(&sequence.to_be_bytes(), b"value", sequence))
+                    .await
+                    .unwrap();
+                if sequence % 4 == 0 {
+                    wal.rotate_wal_file().await.unwrap();
+                }
+            })
+        })
+        .collect();
     for task in tasks {
         task.await.unwrap();
     }
     drop(wal);
-    let wal = WALManager::new(directory.path().into(), 256).await.unwrap();
+    let wal = open_wal(directory.path(), 256).await;
     let commands = wal.recover_commands().await.unwrap();
     assert_eq!(commands.len(), 32);
     assert_eq!(
@@ -206,10 +239,7 @@ async fn concurrent_writes_and_rotation_keep_one_physical_order() {
 
 #[tokio::test]
 async fn complete_corruption_is_rejected_without_truncation() {
-    let directory = tempfile::tempdir().unwrap();
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let (directory, wal) = temp_wal(4096).await;
     wal.append(command(b"key", b"value", 1)).await.unwrap();
     drop(wal);
     let path = segment_path(directory.path(), 0);
@@ -245,9 +275,7 @@ async fn every_incomplete_newest_segment_header_prefix_is_completed_before_appen
                 let directory = tempfile::tempdir().unwrap();
                 let mut expected = Vec::new();
                 if has_prior_commit {
-                    let wal = WALManager::new(directory.path().into(), 4096)
-                        .await
-                        .unwrap();
+                    let wal = open_wal(directory.path(), 4096).await;
                     let prior = command(b"prior", b"committed", 1);
                     wal.append(prior.clone()).await.unwrap();
                     expected.push(prior);
@@ -263,17 +291,13 @@ async fn every_incomplete_newest_segment_header_prefix_is_completed_before_appen
                     assert_eq!(tokio::fs::read(&path).await.unwrap(), header[..cut]);
                     continue;
                 }
-                let wal = WALManager::new(directory.path().into(), 4096)
-                    .await
-                    .unwrap();
+                let wal = open_wal(directory.path(), 4096).await;
                 assert_eq!(wal.recover_commands().await.unwrap(), expected);
                 let after = command(b"after", b"restart", 2);
                 wal.append(after.clone()).await.unwrap();
                 expected.push(after);
                 drop(wal);
-                let wal = WALManager::new(directory.path().into(), 4096)
-                    .await
-                    .unwrap();
+                let wal = open_wal(directory.path(), 4096).await;
                 assert_eq!(wal.recover_commands().await.unwrap(), expected);
             }
         }
@@ -314,10 +338,7 @@ async fn malformed_newest_headers_and_incomplete_sealed_headers_are_not_repaired
 
 #[tokio::test]
 async fn segment_creation_does_not_clobber_an_existing_segment() {
-    let directory = tempfile::tempdir().unwrap();
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let (directory, wal) = temp_wal(4096).await;
     wal.append(command(b"key", b"committed", 1)).await.unwrap();
     let path = segment_path(directory.path(), 0);
     let bytes = tokio::fs::read(&path).await.unwrap();
@@ -328,35 +349,19 @@ async fn segment_creation_does_not_clobber_an_existing_segment() {
 #[tokio::test]
 async fn legacy_values_larger_than_version_two_limit_remain_readable() {
     let directory = tempfile::tempdir().unwrap();
-    let mut bytes = WALHeader {
-        version: LEGACY_WAL_VERSION,
-        ..WALHeader::default()
-    }
-    .encode();
-    let start = bytes.len();
-    let value_length = MAX_FRAME_SIZE + 1;
-    bytes.push(RecordType::Put as u8);
-    bytes.extend_from_slice(&7u64.to_be_bytes());
-    bytes.extend_from_slice(&3u64.to_be_bytes());
-    bytes.extend_from_slice(b"old");
-    bytes.extend_from_slice(&(value_length as u64).to_be_bytes());
-    bytes.resize(bytes.len() + value_length, 42);
-    bytes.extend_from_slice(&crc32fast::hash(&bytes[start..]).to_be_bytes());
+    let value = vec![42; MAX_FRAME_SIZE + 1];
+    let bytes = encode_legacy_segment(&[(RecordType::Put, 7, b"old", &value)]);
     let path = segment_path(directory.path(), 0);
     tokio::fs::write(&path, &bytes).await.unwrap();
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let wal = open_wal(directory.path(), 4096).await;
     wal.append(command(b"new", b"value", 8)).await.unwrap();
     drop(wal);
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let wal = open_wal(directory.path(), 4096).await;
     let records = wal.recover_commands().await.unwrap();
     assert_eq!(records.len(), 2);
     assert_eq!(records[0].key, b"old");
     assert_eq!(records[0].lsn, 7);
-    assert_eq!(records[0].value.len(), value_length);
+    assert_eq!(records[0].value.len(), value.len());
     assert!(records[0].value.iter().all(|byte| *byte == 42));
     assert_eq!(records[1], command(b"new", b"value", 8));
     assert_eq!(tokio::fs::read(path).await.unwrap(), bytes);
@@ -364,10 +369,7 @@ async fn legacy_values_larger_than_version_two_limit_remain_readable() {
 
 #[tokio::test]
 async fn oversized_version_two_frames_are_rejected_without_modifying_the_log() {
-    let directory = tempfile::tempdir().unwrap();
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let (directory, wal) = temp_wal(4096).await;
     let path = segment_path(directory.path(), 0);
     let original = tokio::fs::read(&path).await.unwrap();
     assert!(
@@ -425,12 +427,8 @@ async fn checksum_valid_broken_chains_are_rejected() {
             record: TransactionRecord::Commit,
         },
     ] {
-        let directory = tempfile::tempdir().unwrap();
-        drop(
-            WALManager::new(directory.path().into(), 4096)
-                .await
-                .unwrap(),
-        );
+        let (directory, wal) = temp_wal(4096).await;
+        drop(wal);
         append_bytes(
             &segment_path(directory.path(), 0),
             &encode_frame(&frame).unwrap(),
@@ -446,15 +444,15 @@ async fn checksum_valid_broken_chains_are_rejected() {
 
 #[tokio::test]
 async fn incomplete_sealed_segment_is_rejected() {
-    let directory = tempfile::tempdir().unwrap();
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let (directory, wal) = temp_wal(4096).await;
     wal.append(command(b"key", b"value", 1)).await.unwrap();
     wal.rotate_wal_file().await.unwrap();
     drop(wal);
-    let path = segment_path(directory.path(), 0);
-    let file = OpenOptions::new().write(true).open(path).await.unwrap();
+    let file = OpenOptions::new()
+        .write(true)
+        .open(segment_path(directory.path(), 0))
+        .await
+        .unwrap();
     file.set_len(40).await.unwrap();
     assert!(
         WALManager::new(directory.path().into(), 4096)
@@ -466,49 +464,24 @@ async fn incomplete_sealed_segment_is_rejected() {
 #[tokio::test]
 async fn legacy_wal_is_read_without_rewriting_and_new_writes_use_version_two() {
     let directory = tempfile::tempdir().unwrap();
-    let mut bytes = WALHeader {
-        version: LEGACY_WAL_VERSION,
-        ..WALHeader::default()
-    }
-    .encode();
-    let mut record = vec![1];
-    record.extend_from_slice(&7u64.to_be_bytes());
-    record.extend_from_slice(&3u64.to_be_bytes());
-    record.extend_from_slice(b"old");
-    record.extend_from_slice(&5u64.to_be_bytes());
-    record.extend_from_slice(b"value");
-    record.extend_from_slice(&crc32fast::hash(&record).to_be_bytes());
-    bytes.extend_from_slice(&record);
-    tokio::fs::write(segment_path(directory.path(), 0), &bytes)
-        .await
-        .unwrap();
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let bytes = encode_legacy_segment(&[(RecordType::Put, 7, b"old", b"value")]);
+    let path = segment_path(directory.path(), 0);
+    tokio::fs::write(&path, &bytes).await.unwrap();
+    let wal = open_wal(directory.path(), 4096).await;
     wal.append(command(b"new", b"value", 8)).await.unwrap();
-    assert_eq!(
-        tokio::fs::read(segment_path(directory.path(), 0))
-            .await
-            .unwrap(),
-        bytes
-    );
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
     assert_eq!(
         wal.recover_commands().await.unwrap(),
         vec![command(b"old", b"value", 7), command(b"new", b"value", 8)]
     );
     drop(wal);
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let wal = open_wal(directory.path(), 4096).await;
     assert_eq!(wal.recover_commands().await.unwrap().len(), 2);
 }
 
 #[tokio::test]
 async fn rejected_input_does_not_poison_writer() {
-    let directory = tempfile::tempdir().unwrap();
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let (_directory, wal) = temp_wal(4096).await;
     assert!(wal.write_transaction(Vec::new()).await.is_err());
     assert!(
         wal.append(LogCommand::new(
@@ -530,10 +503,7 @@ async fn rejected_input_does_not_poison_writer() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn failed_io_poisons_writer_until_reopen() {
-    let directory = tempfile::tempdir().unwrap();
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let (directory, wal) = temp_wal(4096).await;
     wal.state.lock().await.file = OpenOptions::new()
         .write(true)
         .open("/dev/full")
@@ -546,9 +516,7 @@ async fn failed_io_poisons_writer_until_reopen() {
     assert!(wal.append(command(b"key", b"value", 1)).await.is_err());
     assert!(wal.rotate_wal_file().await.is_err());
     drop(wal);
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let wal = open_wal(directory.path(), 4096).await;
     wal.append(command(b"key", b"value", 1)).await.unwrap();
 }
 
@@ -753,75 +721,26 @@ async fn read_value_returns_exact_values_and_rejects_reference_mismatch() {
     assert!(wal.read_value(&references[0], b"empty", 2).await.is_err());
 
     let base = references[1].clone();
-    let mut forged = Vec::new();
-    forged.push({
-        let mut value = base.clone();
-        value.physical_lsn += 1;
-        value
-    });
-    forged.push({
-        let mut value = base.clone();
-        value.frame_offset += 1;
-        value
-    });
-    forged.push({
-        let mut value = base.clone();
-        value.frame_length += 1;
-        value
-    });
-    forged.push({
-        let mut value = base.clone();
-        value.transaction_start_offset += 1;
-        value
-    });
-    forged.push({
-        let mut value = base.clone();
-        value.commit_offset += 1;
-        value
-    });
-    forged.push({
-        let mut value = base.clone();
-        value.commit_lsn += 1;
-        value
-    });
-    forged.push({
-        let mut value = base.clone();
-        value.transaction_id += 1;
-        value
-    });
-    forged.push({
-        let mut value = base.clone();
-        value.application_sequence += 1;
-        value
-    });
-    forged.push({
-        let mut value = base.clone();
-        value.key_length += 1;
-        value
-    });
-    forged.push({
-        let mut value = base.clone();
-        value.key_checksum ^= 1;
-        value
-    });
-    forged.push({
-        let mut value = base.clone();
-        value.value_length += 1;
-        value
-    });
-    forged.push({
-        let mut value = base.clone();
-        value.value_checksum ^= 1;
-        value
-    });
-    forged.push({
-        let mut value = base.clone();
-        value.segment_id += 1;
-        value
-    });
-    for reference in forged {
+    let mutators: [fn(&mut WalValueRef); 13] = [
+        |v| v.physical_lsn += 1,
+        |v| v.frame_offset += 1,
+        |v| v.frame_length += 1,
+        |v| v.transaction_start_offset += 1,
+        |v| v.commit_offset += 1,
+        |v| v.commit_lsn += 1,
+        |v| v.transaction_id += 1,
+        |v| v.application_sequence += 1,
+        |v| v.key_length += 1,
+        |v| v.key_checksum ^= 1,
+        |v| v.value_length += 1,
+        |v| v.value_checksum ^= 1,
+        |v| v.segment_id += 1,
+    ];
+    for mutate in mutators {
+        let mut forged = base.clone();
+        mutate(&mut forged);
         assert!(
-            wal.read_value(&reference, &commands[1].key, commands[1].lsn)
+            wal.read_value(&forged, &commands[1].key, commands[1].lsn)
                 .await
                 .is_err()
         );
@@ -837,10 +756,7 @@ async fn read_value_returns_exact_values_and_rejects_reference_mismatch() {
 
 #[tokio::test]
 async fn value_ref_encoding_round_trips_and_rejects_tampering() {
-    let directory = tempfile::tempdir().unwrap();
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let (_directory, wal) = temp_wal(4096).await;
     let receipts = wal
         .append_engine_transactions_with_receipts(vec![vec![command(b"key", b"value", 1)]], None)
         .await
@@ -855,23 +771,21 @@ async fn value_ref_encoding_round_trips_and_rejects_tampering() {
         assert!(WalValueRef::decode(&corrupt).is_err(), "offset {offset}");
     }
     assert!(WalValueRef::decode(&encoded[..WAL_VALUE_REF_ENCODED_SIZE - 1]).is_err());
-    let mut invalid = reference.clone();
-    invalid.transaction_id = 0;
-    assert!(WalValueRef::decode(&invalid.encode()).is_err());
-    let mut invalid = reference.clone();
-    invalid.transaction_start_offset = WAL_HEADER_SIZE - 1;
-    assert!(WalValueRef::decode(&invalid.encode()).is_err());
-    let mut invalid = reference;
-    invalid.record_type = RecordType::Delete;
-    assert!(WalValueRef::decode(&invalid.encode()).is_err());
+    let invalidators: [fn(&mut WalValueRef); 3] = [
+        |r| r.transaction_id = 0,
+        |r| r.transaction_start_offset = WAL_HEADER_SIZE - 1,
+        |r| r.record_type = RecordType::Delete,
+    ];
+    for invalidate in invalidators {
+        let mut invalid = reference.clone();
+        invalidate(&mut invalid);
+        assert!(WalValueRef::decode(&invalid.encode()).is_err());
+    }
 }
 
 #[tokio::test]
 async fn read_value_rejects_corrupted_frames_and_missing_segments() {
-    let directory = tempfile::tempdir().unwrap();
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let (directory, wal) = temp_wal(4096).await;
     let receipts = wal
         .append_engine_transactions_with_receipts(
             vec![vec![
@@ -897,10 +811,7 @@ async fn read_value_rejects_corrupted_frames_and_missing_segments() {
 
 #[tokio::test]
 async fn read_value_rejects_legacy_segment_headers() {
-    let directory = tempfile::tempdir().unwrap();
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let (directory, wal) = temp_wal(4096).await;
     let receipts = wal
         .append_engine_transactions_with_receipts(vec![vec![command(b"key", b"value", 1)]], None)
         .await
@@ -920,39 +831,26 @@ async fn read_value_rejects_legacy_segment_headers() {
 
 #[tokio::test]
 async fn read_value_rejects_uncommitted_and_non_commit_references() {
-    let directory = tempfile::tempdir().unwrap();
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let (directory, wal) = temp_wal(4096).await;
     let torn = command(b"torn", b"value", 1);
-    let update = Frame {
+    let frame = encode_frame(&Frame {
         lsn: 1,
         transaction_id: 1,
         previous_lsn: 0,
         record: TransactionRecord::Update(torn.clone()),
-    };
-    let frame = encode_frame(&update).unwrap();
+    })
+    .unwrap();
     append_bytes(&segment_path(directory.path(), 0), &frame).await;
-    let reference = WalValueRef {
-        segment_id: 0,
-        transaction_id: 1,
-        transaction_start_offset: WAL_HEADER_SIZE,
-        commit_offset: WAL_HEADER_SIZE + frame.len() as u64,
-        commit_lsn: 2,
-        frame_offset: WAL_HEADER_SIZE,
-        frame_length: frame.len() as u32,
-        physical_lsn: 1,
-        application_sequence: 1,
-        record_type: RecordType::Put,
-        key_length: torn.key.len() as u32,
-        key_checksum: crc32fast::hash(&torn.key),
-        value_length: torn.value.len() as u64,
-        value_checksum: crc32fast::hash(&torn.value),
-    };
+    let reference = make_wal_ref(
+        1,
+        frame.len(),
+        WAL_HEADER_SIZE + frame.len() as u64,
+        2,
+        &torn,
+    );
     assert!(wal.read_value(&reference, b"torn", 1).await.is_err());
 
-    let second = tempfile::tempdir().unwrap();
-    let wal = WALManager::new(second.path().into(), 4096).await.unwrap();
+    let (_second, wal) = temp_wal(4096).await;
     let receipts = wal
         .append_engine_transactions_with_receipts(
             vec![vec![command(b"a", b"one", 1), command(b"b", b"two", 2)]],
@@ -969,25 +867,11 @@ async fn read_value_rejects_uncommitted_and_non_commit_references() {
 #[tokio::test]
 async fn recovery_refs_reject_legacy_records_while_normal_recovery_works() {
     let directory = tempfile::tempdir().unwrap();
-    let mut bytes = WALHeader {
-        version: LEGACY_WAL_VERSION,
-        ..WALHeader::default()
-    }
-    .encode();
-    let mut record = vec![1];
-    record.extend_from_slice(&7u64.to_be_bytes());
-    record.extend_from_slice(&3u64.to_be_bytes());
-    record.extend_from_slice(b"old");
-    record.extend_from_slice(&5u64.to_be_bytes());
-    record.extend_from_slice(b"value");
-    record.extend_from_slice(&crc32fast::hash(&record).to_be_bytes());
-    bytes.extend_from_slice(&record);
+    let bytes = encode_legacy_segment(&[(RecordType::Put, 7, b"old", b"value")]);
     tokio::fs::write(segment_path(directory.path(), 0), &bytes)
         .await
         .unwrap();
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let wal = open_wal(directory.path(), 4096).await;
     assert_eq!(
         wal.recover_commands().await.unwrap(),
         vec![command(b"old", b"value", 7)]
@@ -1000,10 +884,7 @@ async fn recovery_refs_reject_legacy_records_while_normal_recovery_works() {
 
 #[tokio::test]
 async fn read_value_rejects_overflowing_transaction_lsn_chain() {
-    let directory = tempfile::tempdir().unwrap();
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let (directory, wal) = temp_wal(4096).await;
     let selected = command(b"selected", b"value", 1);
     let transaction_id = u64::MAX - 1;
     let first = encode_frame(&Frame {
@@ -1027,24 +908,18 @@ async fn read_value_rejects_overflowing_transaction_lsn_chain() {
         record: TransactionRecord::Commit,
     })
     .unwrap();
-    let reference = WalValueRef {
-        segment_id: 0,
+    let reference = make_wal_ref(
         transaction_id,
-        transaction_start_offset: WAL_HEADER_SIZE,
-        commit_offset: WAL_HEADER_SIZE + first.len() as u64 + second.len() as u64,
-        commit_lsn: u64::MAX,
-        frame_offset: WAL_HEADER_SIZE,
-        frame_length: first.len() as u32,
-        physical_lsn: transaction_id,
-        application_sequence: selected.lsn,
-        record_type: RecordType::Put,
-        key_length: selected.key.len() as u32,
-        key_checksum: crc32fast::hash(&selected.key),
-        value_length: selected.value.len() as u64,
-        value_checksum: crc32fast::hash(&selected.value),
-    };
-    let bytes = [first, second, commit].concat();
-    append_bytes(&segment_path(directory.path(), 0), &bytes).await;
+        first.len(),
+        WAL_HEADER_SIZE + first.len() as u64 + second.len() as u64,
+        u64::MAX,
+        &selected,
+    );
+    append_bytes(
+        &segment_path(directory.path(), 0),
+        &[first, second, commit].concat(),
+    )
+    .await;
     let result = wal
         .read_value(&reference, &selected.key, selected.lsn)
         .await;
@@ -1054,10 +929,7 @@ async fn read_value_rejects_overflowing_transaction_lsn_chain() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn failed_receipted_append_returns_no_receipts_and_does_not_advance_state() {
-    let directory = tempfile::tempdir().unwrap();
-    let wal = WALManager::new(directory.path().into(), 4096)
-        .await
-        .unwrap();
+    let (_directory, wal) = temp_wal(4096).await;
     let before = {
         let state = wal.state.lock().await;
         (state.next_lsn, state.size)
@@ -1103,10 +975,7 @@ async fn normal_append_skips_planned_updates_and_writes_receipted_bytes() {
         .collect();
     let tail = vec![command(b"tail", b"value", 200)];
 
-    let normal_dir = tempfile::tempdir().unwrap();
-    let normal = WALManager::new(normal_dir.path().into(), 300)
-        .await
-        .unwrap();
+    let (normal_dir, normal) = temp_wal(300).await;
     normal
         .write_engine_transactions(groups.clone(), None)
         .await
@@ -1115,15 +984,12 @@ async fn normal_append_skips_planned_updates_and_writes_receipted_bytes() {
     normal.write_transaction(tail.clone()).await.unwrap();
     assert_eq!(normal.planned_update_count(), 0);
     normal
-        .write_engine_transaction(tail.clone(), None)
+        .write_engine_transactions(vec![tail.clone()], None)
         .await
         .unwrap();
     assert_eq!(normal.planned_update_count(), 0);
 
-    let receipted_dir = tempfile::tempdir().unwrap();
-    let receipted = WALManager::new(receipted_dir.path().into(), 300)
-        .await
-        .unwrap();
+    let (receipted_dir, receipted) = temp_wal(300).await;
     let mut references = flatten(
         &receipted
             .append_engine_transactions_with_receipts(groups.clone(), None)

@@ -1,17 +1,15 @@
-use std::{
-    borrow::Cow,
-    io::{Cursor, Read, Seek, SeekFrom},
-};
+use std::io::{Cursor, Read, Seek};
 
-use tokio::io::AsyncReadExt;
 use tokio::io::{AsyncRead, AsyncSeek};
 
 use crate::{
     error::DBError,
     storage::{
-        checksum::{calculate_crc32, verify_crc32},
+        block::{
+            RawBlock, append_crc32, async_decode_raw_block, decode_raw_block, encode_block_header,
+        },
         constant::SSTABLE_BLOCK_SIZE,
-        record::{MemtableRecord, Record},
+        record::MemtableRecord,
     },
 };
 
@@ -155,165 +153,46 @@ impl BlockBuilder {
 
 impl Block {
     pub fn encode(&self) -> Vec<u8> {
-        let mut buf = Vec::new();
-
-        // Encode first key length and first key
-        let first_key_len = self.first_key.len() as u32;
-        buf.extend_from_slice(&first_key_len.to_be_bytes());
-        buf.extend_from_slice(&self.first_key);
-
-        // Encode last key length and last key
-        let last_key_len = self.last_key.len() as u32;
-        buf.extend_from_slice(&last_key_len.to_be_bytes());
-        buf.extend_from_slice(&self.last_key);
-
-        // Encode record count
-        buf.extend_from_slice(&self.record_count.to_be_bytes());
-
-        // Encode data size
-        buf.extend_from_slice(&self.data_size.to_be_bytes());
-
+        let mut buf = encode_block_header(
+            &self.first_key,
+            &self.last_key,
+            self.record_count,
+            self.data_size,
+        );
         if let Some(records) = &self.data {
             for record in records {
                 buf.extend_from_slice(&record.encode(&record.key));
             }
         }
-
-        // Append CRC32 checksum covering header + records
-        let checksum = calculate_crc32(&buf);
-        buf.extend_from_slice(&checksum.to_be_bytes());
-
+        append_crc32(&mut buf);
         buf
     }
 
-    pub fn decode<T: Read + Seek>(mut data: &mut T, offset: u64) -> Result<Self, DBError> {
-        // 1. Move the cursor (purely for state consistency, though we use slice offsets)
-        data.seek(SeekFrom::Start(offset))?;
-
-        // 2. Read full block data for checksum verification
-        //    We read header + records first, then verify CRC32
-        let mut len_buf = [0u8; 4];
-        data.read_exact(&mut len_buf)?;
-        let first_key_len = u32::from_be_bytes(len_buf) as usize;
-
-        let mut first_key = vec![0u8; first_key_len];
-        data.read_exact(&mut first_key)?;
-
-        data.read_exact(&mut len_buf)?;
-        let last_key_len = u32::from_be_bytes(len_buf) as usize;
-
-        let mut last_key = vec![0u8; last_key_len];
-        data.read_exact(&mut last_key)?;
-
-        data.read_exact(&mut len_buf)?;
-        let record_count = u32::from_be_bytes(len_buf);
-
-        data.read_exact(&mut len_buf)?;
-        let data_size = u32::from_be_bytes(len_buf);
-
-        let mut record_bytes = vec![0u8; data_size as usize];
-        data.read_exact(&mut record_bytes)?;
-
-        // 3. Read the CRC32 checksum
-        let mut checksum_buf = [0u8; 4];
-        data.read_exact(&mut checksum_buf)?;
-        let stored_checksum = u32::from_be_bytes(checksum_buf);
-
-        // 4. Reconstruct the data for verification
-        let mut block_data = Vec::new();
-        block_data.extend_from_slice(&(first_key_len as u32).to_be_bytes());
-        block_data.extend_from_slice(&first_key);
-        block_data.extend_from_slice(&(last_key_len as u32).to_be_bytes());
-        block_data.extend_from_slice(&last_key);
-        block_data.extend_from_slice(&record_count.to_be_bytes());
-        block_data.extend_from_slice(&data_size.to_be_bytes());
-        block_data.extend_from_slice(&record_bytes);
-
-        // 5. Verify checksum
-        verify_crc32(&block_data, stored_checksum)?;
-
-        // 6. Decode records from the record bytes
-        let mut cursor = Cursor::new(record_bytes);
-        let mut records = Vec::with_capacity(record_count as usize);
-        for _ in 0..record_count {
-            let record = MemtableRecord::decode(&mut cursor)?;
-            records.push(record);
-        }
-
-        Ok(Block {
-            offset,
-            first_key: first_key.to_vec(),
-            last_key: last_key.to_vec(),
-            record_count,
-            data_size,
-            data: Some(records),
-        })
+    pub fn decode<T: Read + Seek>(data: &mut T, offset: u64) -> Result<Self, DBError> {
+        decode_memtable_block(decode_raw_block(data, offset)?, offset)
     }
 
     pub async fn async_decode<T: AsyncRead + AsyncSeek + Unpin>(
-        mut data: &mut T,
+        data: &mut T,
     ) -> Result<Self, DBError> {
-        // 1. Decode First Key
-        let mut len_buf = [0u8; 4];
-        data.read_exact(&mut len_buf).await?;
-        let first_key_len = u32::from_be_bytes(len_buf) as usize;
-
-        let mut first_key = vec![0u8; first_key_len];
-        data.read_exact(&mut first_key).await?;
-
-        // 2. Decode Last Key
-        data.read_exact(&mut len_buf).await?;
-        let last_key_len = u32::from_be_bytes(len_buf) as usize;
-
-        let mut last_key = vec![0u8; last_key_len];
-        data.read_exact(&mut last_key).await?;
-
-        // 3. Decode record_count and data_size
-        data.read_exact(&mut len_buf).await?;
-        let record_count = u32::from_be_bytes(len_buf);
-
-        data.read_exact(&mut len_buf).await?;
-        let data_size = u32::from_be_bytes(len_buf);
-
-        // 4. Read record data
-        let mut record_bytes = vec![0u8; data_size as usize];
-        data.read_exact(&mut record_bytes).await?;
-
-        // 5. Read the CRC32 checksum
-        let mut checksum_buf = [0u8; 4];
-        data.read_exact(&mut checksum_buf).await?;
-        let stored_checksum = u32::from_be_bytes(checksum_buf);
-
-        // 6. Reconstruct block data for verification
-        let mut block_data = Vec::new();
-        block_data.extend_from_slice(&(first_key_len as u32).to_be_bytes());
-        block_data.extend_from_slice(&first_key);
-        block_data.extend_from_slice(&(last_key_len as u32).to_be_bytes());
-        block_data.extend_from_slice(&last_key);
-        block_data.extend_from_slice(&record_count.to_be_bytes());
-        block_data.extend_from_slice(&data_size.to_be_bytes());
-        block_data.extend_from_slice(&record_bytes);
-
-        // 7. Verify checksum
-        verify_crc32(&block_data, stored_checksum)?;
-
-        // 8. Decode records from the record bytes
-        let mut cursor = Cursor::new(record_bytes);
-        let mut records = Vec::with_capacity(record_count as usize);
-        for _ in 0..record_count {
-            let record = MemtableRecord::decode(&mut cursor)?;
-            records.push(record);
-        }
-
-        Ok(Block {
-            offset: 0, // async decode doesn't have offset context, set to 0 or handle differently if needed
-            first_key: first_key.to_vec(),
-            last_key: last_key.to_vec(),
-            record_count,
-            data_size,
-            data: Some(records),
-        })
+        decode_memtable_block(async_decode_raw_block(data).await?, 0)
     }
+}
+
+fn decode_memtable_block(raw: RawBlock, offset: u64) -> Result<Block, DBError> {
+    let mut cursor = Cursor::new(raw.record_data);
+    let mut records = Vec::with_capacity(raw.record_count as usize);
+    for _ in 0..raw.record_count {
+        records.push(MemtableRecord::decode(&mut cursor)?);
+    }
+    Ok(Block {
+        offset,
+        first_key: raw.first_key,
+        last_key: raw.last_key,
+        record_count: raw.record_count,
+        data_size: raw.data_size,
+        data: Some(records),
+    })
 }
 
 #[cfg(test)]
@@ -321,208 +200,106 @@ mod tests {
     use super::*;
     use crate::storage::record::RecordType;
 
-    #[test]
-    fn test_block_builder_initial_state() {
-        // Test that BlockBuilder starts in empty state
-        let builder = BlockBuilder::new(0);
-
-        assert!(builder.is_empty());
-        assert_eq!(builder.size(), 0);
+    fn put_rec(value: &[u8], lsn: u64) -> MemtableRecord {
+        MemtableRecord::new(value.to_vec(), RecordType::Put, lsn)
     }
 
-    #[test]
-    fn test_block_builder_add_record() {
-        // Test adding a single record to the block builder
-        let mut builder = BlockBuilder::new(0);
-
-        let key1 = b"key1";
-        let memtable_record = MemtableRecord::new(b"value1".to_vec(), RecordType::Put, 1000);
-
-        let result = builder.add_record(&key1.to_vec(), &memtable_record);
-        assert!(matches!(result, BlockBuilderState::EnoughSpace));
-
-        assert!(!builder.is_empty());
-        // size() returns number of records (data.len()), not byte size
-        assert_eq!(builder.size(), 1);
-    }
-
-    #[test]
-    fn test_block_builder_add_multiple_records() {
-        // Test adding multiple records to the block builder
-        let mut builder = BlockBuilder::new(0);
-
-        // Add first record
-        let key1 = b"key1";
-        let record1 = MemtableRecord::new(b"value1".to_vec(), RecordType::Put, 1000);
-        let result = builder.add_record(&key1.to_vec(), &record1);
-        assert!(matches!(result, BlockBuilderState::EnoughSpace));
-
-        // Add second record
-        let key2 = b"key2";
-        let record2 = MemtableRecord::new(b"value2".to_vec(), RecordType::Put, 2000);
-        let result = builder.add_record(&key2.to_vec(), &record2);
-        assert!(matches!(result, BlockBuilderState::EnoughSpace));
-
-        let actual_size =
-            record1.record_length(&key1.to_vec()) + record2.record_length(&key2.to_vec());
-
-        // Verify record count
-        assert_eq!(builder.data_size, actual_size);
-    }
-
-    #[test]
-    fn test_block_builder_block_full() {
-        // Test that adding a large record triggers BlockBuilderState::Full
-        let mut builder = BlockBuilder::new(0);
-
-        let key1 = b"key1";
-        let memtable_record = MemtableRecord::new(b"value1".to_vec(), RecordType::Put, 1000);
-        assert!(matches!(
-            builder.add_record(&key1.to_vec(), &memtable_record),
-            BlockBuilderState::EnoughSpace
-        ));
-
-        // Add a large record that exceeds block size
-        let key2 = b"key2";
-        let large_value = vec![0u8; SSTABLE_BLOCK_SIZE];
-        let large_record = MemtableRecord::new(large_value, RecordType::Put, 2000);
-
-        let result = builder.add_record(&key2.to_vec(), &large_record);
-        assert!(matches!(result, BlockBuilderState::Full(_, _)));
-
-        if let BlockBuilderState::Full(block, block_data) = result {
-            assert_eq!(block.offset, 0);
-            assert_eq!(block.first_key, key1.to_vec());
-            assert_eq!(block.last_key, key1.to_vec());
-            assert_eq!(block.record_count, 1);
-            // add_record returns encoded block_data (header + records)
-            // build() returns empty vec, but add_record on Full returns data
-            assert!(!block_data.is_empty());
+    fn add_records(builder: &mut BlockBuilder, records: &[(&[u8], MemtableRecord)]) {
+        for (key, record) in records {
+            assert!(matches!(
+                builder.add_record(&key.to_vec(), record),
+                BlockBuilderState::EnoughSpace
+            ));
         }
     }
 
     #[test]
-    fn test_block_builder_build() {
-        // Test building a block with records
+    fn test_block_builder_initial_and_empty_states() {
+        for offset in [0u64, 8192u64] {
+            let builder = BlockBuilder::new(offset);
+            assert!(builder.is_empty());
+            assert_eq!(builder.size(), 0);
+            assert!(builder.build().is_none());
+        }
+    }
+
+    #[test]
+    fn test_block_builder_add_and_build() {
         let mut builder = BlockBuilder::new(0);
+        let r1 = put_rec(b"value1", 1000);
+        let r2 = put_rec(b"value2", 2000);
+        add_records(&mut builder, &[(b"key1", r1.clone()), (b"key2", r2.clone())]);
 
-        let key1 = b"key1";
-        let memtable_record = MemtableRecord::new(b"value1".to_vec(), RecordType::Put, 1000);
-        assert!(matches!(
-            builder.add_record(&key1.to_vec(), &memtable_record),
-            BlockBuilderState::EnoughSpace
-        ));
+        assert!(!builder.is_empty());
+        assert_eq!(builder.size(), 2);
+        let expected_bytes = r1.record_length(&b"key1".to_vec()) + r2.record_length(&b"key2".to_vec());
+        assert_eq!(builder.data_size, expected_bytes);
 
-        let result = builder.build();
-        assert!(result.is_some());
-
-        let (block, data) = result.unwrap();
-
+        let (block, data) = builder.build().unwrap();
         assert_eq!(block.offset, 0);
-        assert_eq!(block.first_key, key1.to_vec());
-        assert_eq!(block.last_key, key1.to_vec());
-        assert_eq!(block.record_count, 1);
-        // Note: build() returns empty vec - caller is expected to encode manually
+        assert_eq!(block.first_key, b"key1".to_vec());
+        assert_eq!(block.last_key, b"key2".to_vec());
+        assert_eq!(block.record_count, 2);
         assert!(data.is_empty());
     }
 
     #[test]
-    fn test_block_builder_build_empty() {
-        // Test building an empty block returns None
-        let builder = BlockBuilder::new(0);
-
-        let result = builder.build();
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_block_builder_with_non_zero_offset() {
-        // Test that BlockBuilder correctly uses the provided offset
-        let test_offset = 8192u64;
-        let builder = BlockBuilder::new(test_offset);
-
-        assert!(builder.is_empty());
-        assert_eq!(builder.size(), 0);
-    }
-
-    #[test]
-    fn test_block_builder_first_last_key_tracking() {
-        // Test that first_key and last_key are correctly tracked
+    fn test_block_builder_block_full() {
         let mut builder = BlockBuilder::new(0);
+        add_records(&mut builder, &[(b"key1", put_rec(b"value1", 1000))]);
 
-        let key1 = b"aaa";
-        let record1 = MemtableRecord::new(b"value1".to_vec(), RecordType::Put, 1000);
-        assert!(matches!(
-            builder.add_record(&key1.to_vec(), &record1),
-            BlockBuilderState::EnoughSpace
-        ));
+        let large = MemtableRecord::new(vec![0u8; SSTABLE_BLOCK_SIZE], RecordType::Put, 2000);
+        match builder.add_record(&b"key2".to_vec(), &large) {
+            BlockBuilderState::Full(block, block_data) => {
+                assert_eq!(block.offset, 0);
+                assert_eq!(block.first_key, b"key1".to_vec());
+                assert_eq!(block.last_key, b"key1".to_vec());
+                assert_eq!(block.record_count, 1);
+                assert!(!block_data.is_empty());
+            }
+            BlockBuilderState::EnoughSpace => panic!("expected Full state"),
+        }
+    }
 
-        let key2 = b"mmm";
-        let record2 = MemtableRecord::new(b"value2".to_vec(), RecordType::Put, 2000);
-        assert!(matches!(
-            builder.add_record(&key2.to_vec(), &record2),
-            BlockBuilderState::EnoughSpace
-        ));
-
-        let key3 = b"zzz";
-        let record3 = MemtableRecord::new(b"value3".to_vec(), RecordType::Put, 3000);
-        assert!(matches!(
-            builder.add_record(&key3.to_vec(), &record3),
-            BlockBuilderState::EnoughSpace
-        ));
-
+    #[test]
+    fn test_block_builder_keys_and_delete_records() {
+        let mut builder = BlockBuilder::new(0);
+        add_records(
+            &mut builder,
+            &[
+                (b"aaa", put_rec(b"value1", 1000)),
+                (b"mmm", put_rec(b"value2", 2000)),
+                (b"zzz", put_rec(b"value3", 3000)),
+            ],
+        );
         let (block, _) = builder.build().unwrap();
-
         assert_eq!(block.first_key, b"aaa".to_vec());
         assert_eq!(block.last_key, b"zzz".to_vec());
         assert_eq!(block.record_count, 3);
+
+        let mut delete_builder = BlockBuilder::new(0);
+        add_records(
+            &mut delete_builder,
+            &[
+                (b"key1", put_rec(b"value1", 1000)),
+                (b"key2", MemtableRecord::new(Vec::new(), RecordType::Delete, 2000)),
+            ],
+        );
+        let (delete_block, _) = delete_builder.build().unwrap();
+        assert_eq!(delete_block.record_count, 2);
+
+        let mut empty_key_builder = BlockBuilder::new(0);
+        add_records(&mut empty_key_builder, &[(b"", put_rec(b"", 1))]);
+        let (empty_key_block, _) = empty_key_builder
+            .build()
+            .expect("single empty key block should build");
+        assert!(empty_key_block.first_key.is_empty());
+        assert!(empty_key_block.last_key.is_empty());
+        assert_eq!(empty_key_block.record_count, 1);
     }
 
     #[test]
-    fn test_block_builder_with_delete_records() {
-        // Test that Delete (tombstone) records work correctly
-        let mut builder = BlockBuilder::new(0);
-
-        let key1 = b"key1";
-        let put_record = MemtableRecord::new(b"value1".to_vec(), RecordType::Put, 1000);
-        assert!(matches!(
-            builder.add_record(&key1.to_vec(), &put_record),
-            BlockBuilderState::EnoughSpace
-        ));
-
-        let key2 = b"key2";
-        let delete_record = MemtableRecord::new(Vec::new(), RecordType::Delete, 2000);
-        assert!(matches!(
-            builder.add_record(&key2.to_vec(), &delete_record),
-            BlockBuilderState::EnoughSpace
-        ));
-
-        let (block, _) = builder.build().unwrap();
-
-        assert_eq!(block.record_count, 2);
-    }
-
-    #[test]
-    fn test_block_builder_size_calculation() {
-        // Test that size() returns the number of records (data.len())
-        let mut builder = BlockBuilder::new(0);
-
-        let key = b"test_key";
-        let value = b"test_value";
-        let record = MemtableRecord::new(value.to_vec(), RecordType::Put, 1000);
-
-        assert!(matches!(
-            builder.add_record(&key.to_vec(), &record),
-            BlockBuilderState::EnoughSpace
-        ));
-
-        // size() returns number of records, not byte size
-        assert_eq!(builder.size(), 1);
-    }
-
-    #[test]
-    fn test_block_encode_header() {
-        // Test Block::encode produces correct header + CRC32 checksum
+    fn test_block_encode_header_and_key_lengths() {
         let block = Block {
             offset: 0,
             first_key: b"first".to_vec(),
@@ -531,79 +308,36 @@ mod tests {
             data_size: 100,
             data: None,
         };
-
         let encoded = block.encode();
+        assert_eq!(encoded.len(), 4 + 5 + 4 + 4 + 4 + 4 + 4);
+        assert_eq!(u32::from_be_bytes(encoded[0..4].try_into().unwrap()), 5);
+        assert_eq!(u32::from_be_bytes(encoded[9..13].try_into().unwrap()), 4);
+        assert_eq!(u32::from_be_bytes(encoded[17..21].try_into().unwrap()), 5);
+        assert_eq!(u32::from_be_bytes(encoded[21..25].try_into().unwrap()), 100);
+        assert_ne!(
+            u32::from_be_bytes(encoded[encoded.len() - 4..].try_into().unwrap()),
+            0
+        );
 
-        // Verify header structure:
-        // first_key_len (4 bytes) + first_key + last_key_len (4 bytes) + last_key + record_count (4 bytes) + data_size (4 bytes) + CRC32 (4 bytes)
-        assert_eq!(encoded.len(), 4 + 5 + 4 + 4 + 4 + 4 + 4); // 29 bytes
-
-        // Parse and verify
-        let first_key_len =
-            u32::from_be_bytes([encoded[0], encoded[1], encoded[2], encoded[3]]) as usize;
-        assert_eq!(first_key_len, 5);
-
-        let last_key_len =
-            u32::from_be_bytes([encoded[9], encoded[10], encoded[11], encoded[12]]) as usize;
-        assert_eq!(last_key_len, 4);
-
-        let record_count = u32::from_be_bytes([encoded[17], encoded[18], encoded[19], encoded[20]]);
-        assert_eq!(record_count, 5);
-
-        let data_size = u32::from_be_bytes([encoded[21], encoded[22], encoded[23], encoded[24]]);
-        assert_eq!(data_size, 100);
-
-        // Verify CRC32 checksum is present in last 4 bytes
-        let checksum_bytes = &encoded[encoded.len() - 4..];
-        let stored_checksum = u32::from_be_bytes([
-            checksum_bytes[0],
-            checksum_bytes[1],
-            checksum_bytes[2],
-            checksum_bytes[3],
-        ]);
-        assert_ne!(stored_checksum, 0, "CRC32 checksum should be non-zero");
-    }
-
-    #[test]
-    fn test_block_with_various_key_lengths() {
-        // Test Block metadata with various key sizes
-        let test_cases = vec![
-            (b"k".to_vec(), b"key".to_vec(), 1),
-            (b"short".to_vec(), b"key".to_vec(), 5),
-            (vec![b'x'; 100], b"key".to_vec(), 100),
-        ];
-
-        for (first_key, last_key, key_len) in test_cases {
+        for (first_key, key_len) in [
+            (b"k".to_vec(), 1u32),
+            (b"short".to_vec(), 5),
+            (vec![b'x'; 100], 100),
+        ] {
             let block = Block {
                 offset: 0,
-                first_key: first_key.clone(),
-                last_key: last_key.clone(),
+                first_key,
+                last_key: b"key".to_vec(),
                 record_count: 1,
                 data_size: 50,
                 data: None,
             };
-
             let encoded = block.encode();
             assert!(!encoded.is_empty());
-
-            // Verify first_key is correctly encoded
-            let encoded_first_key_len =
-                u32::from_be_bytes([encoded[0], encoded[1], encoded[2], encoded[3]]) as usize;
-            assert_eq!(encoded_first_key_len, key_len);
+            assert_eq!(
+                u32::from_be_bytes(encoded[0..4].try_into().unwrap()),
+                key_len
+            );
         }
-    }
-
-    #[test]
-    fn test_block_builder_handles_single_empty_key() {
-        let mut builder = BlockBuilder::new(0);
-        let record = MemtableRecord::new(vec![], RecordType::Put, 1);
-        assert!(matches!(
-            builder.add_record(&vec![], &record),
-            BlockBuilderState::EnoughSpace
-        ));
-        let (block, _) = builder.build().expect("single empty key block should build");
-        assert!(block.first_key.is_empty());
-        assert!(block.last_key.is_empty());
-        assert_eq!(block.record_count, 1);
     }
 }

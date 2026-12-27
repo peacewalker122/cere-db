@@ -8,14 +8,12 @@ use std::path::{Path, PathBuf};
 
 use openraft::storage::{LogFlushed, RaftLogStorage};
 use openraft::{
-    Entry, ErrorSubject, ErrorVerb, LogId, LogState, OptionalSend, RaftLogReader, RaftTypeConfig,
-    StorageError, StorageIOError, Vote,
+    Entry, ErrorSubject, ErrorVerb, LogId, LogState, OptionalSend, RaftLogReader, StorageError,
+    StorageIOError, Vote,
 };
 
 use crate::error::DBError;
 use crate::storage::raft::types::TypeConfig;
-
-use std::fmt::Debug;
 
 /// Shared inner state behind an `Arc`.
 #[derive(Clone)]
@@ -44,36 +42,11 @@ impl LogStore {
     pub async fn open(raft_dir: &Path) -> Result<Self, DBError> {
         tokio::fs::create_dir_all(raft_dir).await?;
 
-        let entries_path = raft_dir.join("entries.dat");
-        let vote_path = raft_dir.join("vote");
-
-        // Load existing entries
-        let entries = if entries_path.exists() {
-            let buf = tokio::fs::read(&entries_path).await?;
-            if buf.is_empty() {
-                Vec::new()
-            } else {
-                bincode::deserialize(&buf)
-                    .map_err(|e| DBError::StorageError(format!("log deserialize: {e}")))?
-            }
-        } else {
-            Vec::new()
-        };
-
-        // Load existing vote
-        let vote = if vote_path.exists() {
-            let buf = tokio::fs::read(&vote_path).await?;
-            if buf.is_empty() {
-                None
-            } else {
-                Some(
-                    bincode::deserialize(&buf)
-                        .map_err(|e| DBError::StorageError(format!("vote deserialize: {e}")))?,
-                )
-            }
-        } else {
-            None
-        };
+        let entries: Vec<Entry<TypeConfig>> =
+            load_bincode(&raft_dir.join("entries.dat"), "log")
+                .await?
+                .unwrap_or_default();
+        let vote = load_bincode(&raft_dir.join("vote"), "vote").await?;
 
         log::info!(
             "LogStore open at {} ({} entries, vote={:?})",
@@ -109,7 +82,42 @@ impl LogStore {
     }
 }
 
-// ── Helper ───────────────────────────────────────────────────────────────────
+impl Inner {
+    async fn get_entries<RB: RangeBounds<u64>>(&self, range: RB) -> Vec<Entry<TypeConfig>> {
+        use std::ops::Bound;
+        let entries = self.entries.lock().await;
+        let start = match range.start_bound() {
+            Bound::Included(i) => *i as usize,
+            Bound::Excluded(i) => *i as usize + 1,
+            Bound::Unbounded => 0,
+        };
+        let end = match range.end_bound() {
+            Bound::Included(i) => *i as usize + 1,
+            Bound::Excluded(i) => *i as usize,
+            Bound::Unbounded => entries.len(),
+        };
+        if start >= entries.len() || start >= end {
+            return Vec::new();
+        }
+        entries[start..end.min(entries.len())].to_vec()
+    }
+}
+
+async fn load_bincode<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    label: &str,
+) -> Result<Option<T>, DBError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let buf = tokio::fs::read(path).await?;
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    bincode::deserialize(&buf)
+        .map(Some)
+        .map_err(|e| DBError::StorageError(format!("{label} deserialize: {e}")))
+}
 
 fn io_error<E: Into<std::io::Error>>(
     subject: ErrorSubject<u64>,
@@ -130,71 +138,24 @@ fn io_error_msg(
     verb: ErrorVerb,
     msg: impl ToString,
 ) -> StorageError<u64> {
-    StorageError::IO {
-        source: StorageIOError::new(
-            subject,
-            verb,
-            openraft::anyerror::AnyError::new(&std::io::Error::new(
-                std::io::ErrorKind::Other,
-                msg.to_string(),
-            )),
-        ),
-    }
+    io_error(subject, verb, std::io::Error::other(msg.to_string()))
 }
-
-// ── RaftLogReader (for LogStore itself, as required by the super-trait) ──
 
 impl RaftLogReader<TypeConfig> for LogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + std::fmt::Debug + OptionalSend>(
         &mut self,
         range: RB,
     ) -> Result<Vec<Entry<TypeConfig>>, StorageError<u64>> {
-        use std::ops::Bound;
-        let entries = self.inner.entries.lock().await;
-        let start = match range.start_bound() {
-            Bound::Included(i) => *i as usize,
-            Bound::Excluded(i) => *i as usize + 1,
-            Bound::Unbounded => 0,
-        };
-        let end = match range.end_bound() {
-            Bound::Included(i) => *i as usize + 1,
-            Bound::Excluded(i) => *i as usize,
-            Bound::Unbounded => entries.len(),
-        };
-
-        if start >= entries.len() || start >= end {
-            return Ok(Vec::new());
-        }
-        let end = end.min(entries.len());
-        Ok(entries[start..end].to_vec())
+        Ok(self.inner.get_entries(range).await)
     }
 }
-
-// ── RaftLogReader for the dedicated reader handle ──
 
 impl RaftLogReader<TypeConfig> for LogReader {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + std::fmt::Debug + OptionalSend>(
         &mut self,
         range: RB,
     ) -> Result<Vec<Entry<TypeConfig>>, StorageError<u64>> {
-        use std::ops::Bound;
-        let entries = self.inner.entries.lock().await;
-        let start = match range.start_bound() {
-            Bound::Included(i) => *i as usize,
-            Bound::Excluded(i) => *i as usize + 1,
-            Bound::Unbounded => 0,
-        };
-        let end = match range.end_bound() {
-            Bound::Included(i) => *i as usize + 1,
-            Bound::Excluded(i) => *i as usize,
-            Bound::Unbounded => entries.len(),
-        };
-
-        if start >= entries.len() || start >= end {
-            return Ok(Vec::new());
-        }
-        let end = end.min(entries.len());
-        Ok(entries[start..end].to_vec())
+        Ok(self.inner.get_entries(range).await)
     }
 }
 

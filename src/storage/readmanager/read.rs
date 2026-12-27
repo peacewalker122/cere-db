@@ -61,18 +61,10 @@ impl ReadManager {
         // and keep the highest LSN per key.
         for entry in self.memtable.range(collect_range_bounds(&range)) {
             let (key, lsn) = entry.key();
-            let record = entry.value();
             if *lsn > sequence_number {
                 continue;
             }
-            let candidate = record.clone();
-            let is_newer = merged
-                .get(key)
-                .map(|current| is_newer_record(&candidate, current))
-                .unwrap_or(true);
-            if is_newer {
-                merged.insert(key.clone(), candidate);
-            }
+            merge_candidate(&mut merged, key.clone(), entry.value().clone());
         }
 
         // 2. Scan SSTable levels
@@ -89,6 +81,15 @@ impl ReadManager {
         Ok(results)
     }
 
+    async fn open_sstable_reader(
+        &self,
+        path: &str,
+    ) -> Result<tokio::io::BufReader<tokio::fs::File>, DBError> {
+        let template = self.manifest.get_or_open_file(path).await?;
+        let file = template.try_clone().await?;
+        Ok(tokio::io::BufReader::new(file))
+    }
+
     async fn scan_sstables(
         &self,
         manifest_snapshot: &ManifestSnapshot,
@@ -96,11 +97,8 @@ impl ReadManager {
         sequence_number: u64,
         merged: &mut HashMap<Vec<u8>, MemtableRecord>,
     ) -> Result<(), DBError> {
-        let mut levels: Vec<(&u32, &Vec<SSTableMeta>)> = manifest_snapshot.levels.iter().collect();
-        levels.sort_by_key(|(level, _)| **level);
-
-        for (_level, files) in levels.into_iter() {
-            for sstable in files.iter() {
+        for (_level, files) in sorted_levels(manifest_snapshot) {
+            for sstable in files {
                 self.scan_single_sstable(sstable, range, sequence_number, merged)
                     .await?;
             }
@@ -115,20 +113,14 @@ impl ReadManager {
         sequence_number: u64,
         merged: &mut HashMap<Vec<u8>, MemtableRecord>,
     ) -> Result<(), DBError> {
-        // Quick range check: skip SSTable if its key range doesn't overlap scan range
         if !ranges_overlap(range, &sstable.smallest_key, &sstable.largest_key) {
             return Ok(());
         }
 
-        let template = self.manifest.get_or_open_file(&sstable.path).await?;
-        let file = template.try_clone().await?;
-        let mut reader = tokio::io::BufReader::new(file);
-
+        let mut reader = self.open_sstable_reader(&sstable.path).await?;
         let (footer, index, _bloom) = SSTableCodec::deserialize_sections(&mut reader).await?;
 
-        // Iterate through blocks that overlap the scan range
-        for index_entry in index.iter() {
-            // Skip blocks whose entire key range is outside our scan range
+        for index_entry in &index {
             if !ranges_overlap(range, &index_entry.first_key, &index_entry.last_key) {
                 continue;
             }
@@ -137,24 +129,12 @@ impl ReadManager {
                 SSTableCodec::get_block(&mut reader, &footer, &index, &index_entry.first_key)
                     .await?;
 
-            if let Some(records) = block.data {
-                for record in records {
-                    if record.lsn > sequence_number {
-                        continue;
-                    }
-                    // Check if key is within range
-                    if !key_in_range(&record.key, range) {
-                        continue;
-                    }
-                    let key = record.key.clone();
-                    let is_newer = merged
-                        .get(&key)
-                        .map(|current| is_newer_record(&record, current))
-                        .unwrap_or(true);
-                    if is_newer {
-                        merged.insert(key, record);
-                    }
+            for record in block.data.into_iter().flatten() {
+                if record.lsn > sequence_number || !key_in_range(&record.key, range) {
+                    continue;
                 }
+                let key = record.key.clone();
+                merge_candidate(merged, key, record);
             }
         }
         Ok(())
@@ -183,21 +163,15 @@ impl ReadManager {
         }
 
         let manifest_snapshot = self.manifest.snapshot().await;
-        let res = self
-            .get_from_sstable(&manifest_snapshot, &key, sequence_number)
-            .await?;
-
-        Ok(res)
+        self.get_from_sstable(&manifest_snapshot, &key).await
     }
 
     async fn get_from_sstable(
         &self,
         manifest_snapshot: &ManifestSnapshot,
         key: &[u8],
-        sequence_number: u64,
     ) -> Result<Option<MemtableRecord>, DBError> {
-        let mut levels: Vec<(&u32, &Vec<SSTableMeta>)> = manifest_snapshot.levels.iter().collect();
-        levels.sort_by_key(|(level, _)| **level);
+        let levels = sorted_levels(manifest_snapshot);
 
         log::info!(
             "Searching for key {:?} in SSTables across levels: {:?}",
@@ -212,44 +186,30 @@ impl ReadManager {
                 .collect::<Vec<String>>()
         );
 
-        for (level, files) in levels.into_iter() {
-            if *level == 0 {
-                // Level 0 files can overlap in key range. Must check ALL files and
-                // return the version with the highest LSN to avoid stale reads.
+        for (level, files) in levels {
+            let found = if level == 0 {
                 let mut best: Option<MemtableRecord> = None;
-                for sstable in files.iter() {
-                    if let Some(record) = self
-                        .get_from_single_sstable(sstable, key, sequence_number)
-                        .await?
-                    {
-                        let is_newer = best
-                            .as_ref()
-                            .map(|current| record.lsn > current.lsn)
-                            .unwrap_or(true);
-                        if is_newer {
+                for sstable in files {
+                    if let Some(record) = self.get_from_single_sstable(sstable, key).await? {
+                        if best.as_ref().is_none_or(|current| record.lsn > current.lsn) {
                             best = Some(record);
                         }
                     }
                 }
-                if let Some(record) = best {
-                    match record.record_type {
-                        RecordType::Delete => return Ok(None),
-                        _ => return Ok(Some(record)),
-                    }
-                }
+                best
             } else {
-                // Deeper levels are non-overlapping — first match is correct.
+                let mut found = None;
                 for sstable in files.iter().rev() {
-                    if let Some(record) = self
-                        .get_from_single_sstable(sstable, key, sequence_number)
-                        .await?
-                    {
-                        match record.record_type {
-                            RecordType::Delete => return Ok(None),
-                            _ => return Ok(Some(record)),
-                        }
+                    if let Some(record) = self.get_from_single_sstable(sstable, key).await? {
+                        found = Some(record);
+                        break;
                     }
                 }
+                found
+            };
+
+            if let Some(record) = found {
+                return Ok((record.record_type != RecordType::Delete).then_some(record));
             }
         }
 
@@ -260,15 +220,8 @@ impl ReadManager {
         &self,
         sstable: &SSTableMeta,
         key: &[u8],
-        sequence_number: u64,
     ) -> Result<Option<MemtableRecord>, DBError> {
-        // Use cached file handle for OS page cache reuse.
-        // try_clone() gives an independent handle with its own file position.
-        let template = self.manifest.get_or_open_file(&sstable.path).await?;
-        let file = template.try_clone().await?;
-
-        let mut reader = tokio::io::BufReader::new(file);
-
+        let mut reader = self.open_sstable_reader(&sstable.path).await?;
         let (footer, index, bloom) = SSTableCodec::deserialize_sections(&mut reader).await?;
         if !bloom.contains(key) {
             return Ok(None);
@@ -280,7 +233,7 @@ impl ReadManager {
             sstable.path
         );
 
-        for index_entry in index.iter() {
+        for index_entry in &index {
             if key < index_entry.first_key.as_slice() || key > index_entry.last_key.as_slice() {
                 continue;
             }
@@ -289,16 +242,40 @@ impl ReadManager {
                 SSTableCodec::get_block(&mut reader, &footer, &index, &index_entry.first_key)
                     .await?;
 
-            if let Some(records) = block.data {
-                for record in records {
-                    if record.key == key {
-                        return Ok(Some(record));
-                    }
-                }
+            if let Some(record) = block
+                .data
+                .into_iter()
+                .flatten()
+                .find(|record| record.key == key)
+            {
+                return Ok(Some(record));
             }
         }
 
         Ok(None)
+    }
+}
+
+fn sorted_levels(snapshot: &ManifestSnapshot) -> Vec<(u32, &[SSTableMeta])> {
+    let mut levels: Vec<(u32, &[SSTableMeta])> = snapshot
+        .levels
+        .iter()
+        .map(|(level, files)| (*level, files.as_slice()))
+        .collect();
+    levels.sort_by_key(|(level, _)| *level);
+    levels
+}
+
+fn merge_candidate(
+    merged: &mut HashMap<Vec<u8>, MemtableRecord>,
+    key: Vec<u8>,
+    candidate: MemtableRecord,
+) {
+    if merged
+        .get(&key)
+        .is_none_or(|current| is_newer_record(&candidate, current))
+    {
+        merged.insert(key, candidate);
     }
 }
 
@@ -336,65 +313,34 @@ fn collect_range_bounds(
     (start, end)
 }
 
-/// Check if an SSTable's key range overlaps with the scan range.
 fn ranges_overlap(range: &impl RangeBounds<Vec<u8>>, sst_start: &[u8], sst_end: &[u8]) -> bool {
     use std::ops::Bound;
 
-    let range_start: Option<&[u8]> = match range.start_bound() {
-        Bound::Included(key) | Bound::Excluded(key) => Some(key.as_slice()),
-        Bound::Unbounded => None,
+    let before_start = match range.start_bound() {
+        Bound::Included(start) | Bound::Excluded(start) => sst_end < start.as_slice(),
+        Bound::Unbounded => false,
     };
-    let range_end: Option<&[u8]> = match range.end_bound() {
-        Bound::Included(key) | Bound::Excluded(key) => Some(key.as_slice()),
-        Bound::Unbounded => None,
+    let after_end = match range.end_bound() {
+        Bound::Included(end) | Bound::Excluded(end) => sst_start > end.as_slice(),
+        Bound::Unbounded => false,
     };
-
-    // If range has an end and SSTable starts after it → no overlap
-    if let Some(end) = range_end {
-        if sst_start > end {
-            return false;
-        }
-    }
-    // If range has a start and SSTable ends before it → no overlap
-    if let Some(start) = range_start {
-        if sst_end < start {
-            return false;
-        }
-    }
-    true
+    !before_start && !after_end
 }
 
-/// Check if a key falls within the given range.
 fn key_in_range(key: &[u8], range: &impl RangeBounds<Vec<u8>>) -> bool {
     use std::ops::Bound;
 
-    match range.start_bound() {
-        Bound::Included(start) => {
-            if key < start.as_slice() {
-                return false;
-            }
-        }
-        Bound::Excluded(start) => {
-            if key <= start.as_slice() {
-                return false;
-            }
-        }
-        Bound::Unbounded => {}
-    }
-    match range.end_bound() {
-        Bound::Included(end) => {
-            if key > end.as_slice() {
-                return false;
-            }
-        }
-        Bound::Excluded(end) => {
-            if key >= end.as_slice() {
-                return false;
-            }
-        }
-        Bound::Unbounded => {}
-    }
-    true
+    let after_start = match range.start_bound() {
+        Bound::Included(start) => key >= start.as_slice(),
+        Bound::Excluded(start) => key > start.as_slice(),
+        Bound::Unbounded => true,
+    };
+    let before_end = match range.end_bound() {
+        Bound::Included(end) => key <= end.as_slice(),
+        Bound::Excluded(end) => key < end.as_slice(),
+        Bound::Unbounded => true,
+    };
+    after_start && before_end
 }
 
 #[cfg(test)]
@@ -403,49 +349,10 @@ mod tests {
     use crate::storage::{recovermanager::wal::WALManager, writemanager::write::WriteComponent};
     use crate::testing::with_temp_dir;
 
-    #[tokio::test]
-    async fn get_returns_latest_visible_version_for_snapshot_sequence_number() {
-        let temp_dir = with_temp_dir("readmanager-mvcc", |p| p);
-
-        let memtable = Arc::new(SkipMap::new());
-        let key = b"mvcc-key".to_vec();
-
-        memtable.insert(
-            (key.clone(), 1),
-            MemtableRecord::new(b"value-v1".to_vec(), RecordType::Put, 1),
-        );
-        memtable.insert(
-            (key.clone(), 3),
-            MemtableRecord::new(b"value-v3".to_vec(), RecordType::Put, 3),
-        );
-        memtable.insert(
-            (key.clone(), 5),
-            MemtableRecord::new(b"value-v5".to_vec(), RecordType::Put, 5),
-        );
-
-        let manifest_manager = Arc::new(
-            ManifestManager::load_or_create(temp_dir.join("MANIFEST"))
-                .await
-                .unwrap(),
-        );
-
-        let manager = ReadManager::new(memtable, manifest_manager);
-
-        let record = manager.get(key, 4).await.unwrap();
-
-        assert!(record.is_some());
-        let record = record.unwrap();
-        assert_eq!(record.value, b"value-v3".to_vec());
-        assert_eq!(record.lsn, 3);
-    }
-
-    #[tokio::test]
-    async fn get_reads_from_sstable_when_memtable_misses() {
-        let temp_dir = with_temp_dir("readmanager-sstable", |p| p);
-
+    async fn setup_sstable_fixture(tag: &str) -> (Arc<ManifestManager>, WriteComponent) {
+        let temp_dir = with_temp_dir(tag, |p| p);
         std::fs::create_dir_all(temp_dir.join("sstable/level-0")).unwrap();
         std::fs::create_dir_all(temp_dir.join("wal")).unwrap();
-
         let wal_manager = WALManager::new(temp_dir.join("wal"), 1024 * 1024)
             .await
             .unwrap();
@@ -454,42 +361,66 @@ mod tests {
                 .await
                 .unwrap(),
         );
-
-        let mut write_component = WriteComponent::new(
+        let write_component = WriteComponent::new(
             temp_dir.join("sstable"),
             Arc::new(wal_manager),
             Arc::clone(&manifest),
             0,
             Arc::new(crate::storage::config::StorageConfig::default()),
         );
+        (manifest, write_component)
+    }
 
-        let key = b"sstable-key".to_vec();
-        let flush_memtable: SkipMap<(Vec<u8>, u64), MemtableRecord> = SkipMap::new();
-        flush_memtable.insert(
-            (key.clone(), 7),
-            MemtableRecord::new(b"sstable-value".to_vec(), RecordType::Put, 7),
-        );
-        let flush_result = write_component
-            .flush(Arc::new(flush_memtable))
-            .await
-            .unwrap();
-
-        // Write SSTable to disk (caller owns file I/O, not WriteComponent)
-        let mut file = tokio::fs::File::create(&flush_result.sstable_path)
-            .await
-            .unwrap();
-        tokio::io::AsyncWriteExt::write_all(&mut file, &flush_result.data)
+    async fn flush_and_write(
+        write_component: &mut WriteComponent,
+        entries: &[(&[u8], &[u8], u64)],
+    ) -> String {
+        let memtable: SkipMap<(Vec<u8>, u64), MemtableRecord> = SkipMap::new();
+        for &(key, value, lsn) in entries {
+            memtable.insert(
+                (key.to_vec(), lsn),
+                MemtableRecord::new(value.to_vec(), RecordType::Put, lsn),
+            );
+        }
+        let result = write_component.flush(Arc::new(memtable)).await.unwrap();
+        let mut file = tokio::fs::File::create(&result.sstable_path).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut file, &result.data)
             .await
             .unwrap();
         file.sync_all().await.unwrap();
+        result.sstable_path
+    }
 
-        let active_memtable: Arc<SkipMap<(Vec<u8>, u64), MemtableRecord>> =
-            Arc::new(SkipMap::new());
-        let manager = ReadManager::new(active_memtable, manifest);
+    #[tokio::test]
+    async fn get_returns_latest_visible_version_for_snapshot_sequence_number() {
+        let temp_dir = with_temp_dir("readmanager-mvcc", |p| p);
+        let memtable = Arc::new(SkipMap::new());
+        let key = b"mvcc-key".to_vec();
+        for (lsn, value) in [(1, b"value-v1"), (3, b"value-v3"), (5, b"value-v5")] {
+            memtable.insert(
+                (key.clone(), lsn),
+                MemtableRecord::new(value.to_vec(), RecordType::Put, lsn),
+            );
+        }
+        let manifest_manager = Arc::new(
+            ManifestManager::load_or_create(temp_dir.join("MANIFEST"))
+                .await
+                .unwrap(),
+        );
+        let manager = ReadManager::new(memtable, manifest_manager);
+        let record = manager.get(key, 4).await.unwrap().unwrap();
+        assert_eq!(record.value, b"value-v3".to_vec());
+        assert_eq!(record.lsn, 3);
+    }
 
-        let record = manager.get(key, 7).await.unwrap();
-        assert!(record.is_some());
-        let record = record.unwrap();
+    #[tokio::test]
+    async fn get_reads_from_sstable_when_memtable_misses() {
+        let (manifest, mut write_component) = setup_sstable_fixture("readmanager-sstable").await;
+        let key = b"sstable-key".to_vec();
+        let sstable_path = flush_and_write(&mut write_component, &[(b"sstable-key", b"sstable-value", 7)]).await;
+
+        let manager = ReadManager::new(Arc::new(SkipMap::new()), manifest);
+        let record = manager.get(key, 7).await.unwrap().unwrap();
         assert_eq!(record.value, b"sstable-value".to_vec());
         assert_eq!(record.record_type, RecordType::Put);
         assert_eq!(record.lsn, 7);
@@ -512,87 +443,31 @@ mod tests {
             tokio::fs::remove_file(compaction_path).await.unwrap();
         });
         tokio::task::yield_now().await;
-        assert!(std::fs::metadata(&flush_result.sstable_path).is_ok());
+        assert!(std::fs::metadata(&sstable_path).is_ok());
         let delayed_read = manager
-            .get_from_single_sstable(&snapshot.levels[&0][0], b"sstable-key", 7)
+            .get_from_single_sstable(&snapshot.levels[&0][0], b"sstable-key")
             .await
             .unwrap();
         assert_eq!(delayed_read.unwrap().value, b"sstable-value");
         drop(read_lease);
         ready_rx.await.unwrap();
         compaction.await.unwrap();
-        assert!(std::fs::metadata(&flush_result.sstable_path).is_err());
+        assert!(std::fs::metadata(&sstable_path).is_err());
     }
 
     #[tokio::test]
     async fn l0_overlap_returns_highest_lsn() {
-        // Regression test for Issue #11: L0 overlapping SSTables should
-        // return the Put with the highest LSN, not just the first match.
-        let temp_dir = with_temp_dir("readmanager-l0-overlap", |p| p);
+        let (manifest, mut write_component) = setup_sstable_fixture("readmanager-l0-overlap").await;
+        flush_and_write(&mut write_component, &[(b"overlap-key", b"old-value", 5)]).await;
+        flush_and_write(&mut write_component, &[(b"overlap-key", b"new-value", 10)]).await;
 
-        std::fs::create_dir_all(temp_dir.join("sstable/level-0")).unwrap();
-        std::fs::create_dir_all(temp_dir.join("wal")).unwrap();
-
-        let wal_manager = WALManager::new(temp_dir.join("wal"), 1024 * 1024)
+        let manager = ReadManager::new(Arc::new(SkipMap::new()), manifest);
+        let record = manager
+            .get(b"overlap-key".to_vec(), 10)
             .await
-            .unwrap();
-        let manifest = Arc::new(
-            ManifestManager::load_or_create(temp_dir.join("MANIFEST"))
-                .await
-                .unwrap(),
-        );
-
-        let mut write_component = WriteComponent::new(
-            temp_dir.join("sstable"),
-            Arc::new(wal_manager),
-            Arc::clone(&manifest),
-            0,
-            Arc::new(crate::storage::config::StorageConfig::default()),
-        );
-
-        let key = b"overlap-key".to_vec();
-
-        // Flush 1: older version (LSN=5)
-        let mt1: SkipMap<(Vec<u8>, u64), MemtableRecord> = SkipMap::new();
-        mt1.insert(
-            (key.clone(), 5),
-            MemtableRecord::new(b"old-value".to_vec(), RecordType::Put, 5),
-        );
-        let r1 = write_component.flush(Arc::new(mt1)).await.unwrap();
-        let mut file = tokio::fs::File::create(&r1.sstable_path).await.unwrap();
-        tokio::io::AsyncWriteExt::write_all(&mut file, &r1.data)
-            .await
-            .unwrap();
-        file.sync_all().await.unwrap();
-
-        // Flush 2: newer version (LSN=10) — overlapping with flush 1 in L0
-        let mt2: SkipMap<(Vec<u8>, u64), MemtableRecord> = SkipMap::new();
-        mt2.insert(
-            (key.clone(), 10),
-            MemtableRecord::new(b"new-value".to_vec(), RecordType::Put, 10),
-        );
-        let r2 = write_component.flush(Arc::new(mt2)).await.unwrap();
-        let mut file = tokio::fs::File::create(&r2.sstable_path).await.unwrap();
-        tokio::io::AsyncWriteExt::write_all(&mut file, &r2.data)
-            .await
-            .unwrap();
-        file.sync_all().await.unwrap();
-
-        // Read via new ReadManager (empty memtable)
-        let active_memtable: Arc<SkipMap<(Vec<u8>, u64), MemtableRecord>> =
-            Arc::new(SkipMap::new());
-        let manager = ReadManager::new(active_memtable, manifest);
-
-        let record = manager.get(key.clone(), 10).await.unwrap();
-        assert!(
-            record.is_some(),
-            "Should find the key in overlapping L0 files"
-        );
-        let record = record.unwrap();
-        assert_eq!(
-            record.value, b"new-value",
-            "Should return the value with the highest LSN"
-        );
-        assert_eq!(record.lsn, 10, "Should return LSN=10 (newest) not LSN=5");
+            .unwrap()
+            .expect("Should find the key in overlapping L0 files");
+        assert_eq!(record.value, b"new-value");
+        assert_eq!(record.lsn, 10);
     }
 }

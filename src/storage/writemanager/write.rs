@@ -10,7 +10,7 @@ use std::{path::PathBuf, sync::Arc};
 use crossbeam_skiplist::SkipMap;
 use tokio::io::AsyncWriteExt;
 
-use super::admission::{AdmissionQueue, MAX_DRAIN_BYTES, MAX_DRAIN_REQUESTS};
+use super::admission::{AdmissionQueue, MAX_DRAIN_BYTES, MAX_DRAIN_REQUESTS, Request};
 use crate::api::api::BatchOperation;
 use crate::error::DBError;
 use crate::storage::{
@@ -44,12 +44,6 @@ pub struct CheckpointResult {
     pub data: Vec<u8>,
 }
 
-/// WriteComponent handles checkpoint operations
-///
-/// Responsibilities:
-/// - Convert memtable (SkipMap) to SSTable
-/// - Write SSTable to disk
-/// - Return checkpoint metadata
 /// WriteComponent handles checkpoint operations
 ///
 /// Responsibilities:
@@ -256,56 +250,23 @@ impl WriteComponent {
                 Ok(None) | Err(_) => return,
             };
             let _writer = Arc::clone(&self.writer_lock).lock_owned().await;
-            let current = self.current_sequence_number();
-            let mut next_lsn = current;
-            let mut groups = Vec::with_capacity(requests.len());
-            let mut build_error = None;
-            for request in &requests {
-                let mut commands = Vec::with_capacity(request.operations.len());
-                for operation in &request.operations {
-                    next_lsn = match next_lsn.checked_add(1) {
-                        Some(lsn) => lsn,
-                        None => {
-                            build_error = Some("batch sequence exhausted".to_string());
-                            break;
-                        }
-                    };
-                    let command = match operation {
-                        BatchOperation::Put { key, value } => {
-                            LogCommand::new(RecordType::Put, key.clone(), value.clone(), next_lsn)
-                        }
-                        BatchOperation::Delete { key } => {
-                            LogCommand::new(RecordType::Delete, key.clone(), Vec::new(), next_lsn)
-                        }
-                    };
-                    commands.push(command);
-                }
-                if build_error.is_some() {
-                    break;
-                }
-                groups.push(commands);
-            }
-            let result = if let Some(message) = build_error {
-                Err(DBError::StorageError(message))
-            } else {
-                match &self.payload_mode {
+            let result = match build_command_groups(self.current_sequence_number(), &requests) {
+                Err(error) => Err(error),
+                Ok((groups, next_lsn)) => match &self.payload_mode {
                     PayloadMode::Inline => self
                         .wal_manager
                         .write_engine_transactions(groups.clone(), self.checkpoint_owner.as_ref())
                         .await
                         .map(|()| {
-                            for commands in groups {
-                                for command in commands {
-                                    self.append_to_memtable(
-                                        command.key,
-                                        command.value,
-                                        command.record_type,
-                                        command.lsn,
-                                    );
-                                }
-                            }
-                            self.sequence_number
-                                .store(next_lsn, std::sync::atomic::Ordering::SeqCst);
+                            self.apply_writes(
+                                groups.into_iter().flatten().map(|command| MemtableWrite {
+                                    key: command.key,
+                                    value: command.value,
+                                    record_type: command.record_type,
+                                    lsn: command.lsn,
+                                }),
+                                next_lsn,
+                            );
                         }),
                     PayloadMode::WalReference { generation, .. } => self
                         .wal_manager
@@ -317,25 +278,22 @@ impl WriteComponent {
                         .and_then(|receipts| {
                             encode_reference_writes(*generation, &groups, receipts)
                         })
-                        .map(|writes| {
-                            for write in writes {
-                                self.append_to_memtable(
-                                    write.key,
-                                    write.value,
-                                    write.record_type,
-                                    write.lsn,
-                                );
-                            }
-                            self.sequence_number
-                                .store(next_lsn, std::sync::atomic::Ordering::SeqCst);
-                        }),
-                }
+                        .map(|writes| self.apply_writes(writes, next_lsn)),
+                },
             };
             for request in requests {
                 let request_result = result.as_ref().map(|()| ()).map_err(Self::clone_db_error);
                 let _ = self.admission.complete(request, request_result);
             }
         }
+    }
+
+    fn apply_writes(&self, writes: impl IntoIterator<Item = MemtableWrite>, final_lsn: u64) {
+        for write in writes {
+            self.append_to_memtable(write.key, write.value, write.record_type, write.lsn);
+        }
+        self.sequence_number
+            .store(final_lsn, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn clone_db_error(error: &DBError) -> DBError {
@@ -492,9 +450,7 @@ impl WriteComponent {
             bloom_filter.insert(key);
 
             match block_builder.add_record(key, record) {
-                BlockBuilderState::EnoughSpace => {
-                    // DO NOTHING
-                }
+                BlockBuilderState::EnoughSpace => {}
                 BlockBuilderState::Full(block, _) => {
                     log::debug!(
                         "Block full with first_key={}, last_key={}, record_count={}, data_size={}",
@@ -503,63 +459,17 @@ impl WriteComponent {
                         block.record_count,
                         block.data_size
                     );
-
-                    block_builder.add_record(&key, &record);
-
-                    // TODO: remove the index insertion later.
-                    sparse_index.push(SparseIndexEntry {
-                        first_key: block.first_key.clone(),
-                        block_offset: encoded_offset,
-                        last_key: block.last_key.clone(),
-                        record_count: block.record_count,
-                    });
-                    encoded_offset += block.data_size as u64;
-                    block_entries.push(block);
+                    block_builder.add_record(key, record);
+                    push_block(&mut sparse_index, &mut block_entries, &mut encoded_offset, block);
                 }
             }
         }
 
-        // flush the last block if it has any records
         if let Some((block, _)) = block_builder.build() {
-            sparse_index.push(SparseIndexEntry {
-                first_key: block.first_key.clone(),
-                block_offset: encoded_offset,
-                last_key: block.last_key.clone(),
-                record_count: block.record_count,
-            });
-            block_entries.push(block);
+            push_block(&mut sparse_index, &mut block_entries, &mut encoded_offset, block);
         }
 
-        let mut index_block = Vec::new();
-        index_block.extend_from_slice(&(sparse_index.len() as u64).to_be_bytes());
-        for entry in sparse_index.iter() {
-            index_block.extend_from_slice(&entry.encode());
-        }
-
-        let mut serialized_keys = std::collections::BTreeSet::new();
-        for block in &block_entries {
-            for record in block.data.as_ref().into_iter().flatten() {
-                let Some(expected) = valid_records.get(&record.key) else {
-                    return Err(DBError::Corrupted(
-                        "SSTable block contains a record outside the flush snapshot".into(),
-                    ));
-                };
-                if !serialized_keys.insert(record.key.clone())
-                    || expected.lsn != record.lsn
-                    || expected.record_type != record.record_type
-                    || expected.value != record.value
-                {
-                    return Err(DBError::Corrupted(
-                        "SSTable block records do not cover the flush snapshot".into(),
-                    ));
-                }
-            }
-        }
-        if serialized_keys.len() != valid_records.len() {
-            return Err(DBError::Corrupted(
-                "SSTable blocks omit records from the flush snapshot".into(),
-            ));
-        }
+        verify_flush_coverage(&block_entries, &valid_records)?;
 
         let codec = SSTableCodec::new(block_entries, sparse_index, bloom_filter.clone());
         let (encoded, footer) = codec.serialize();
@@ -653,6 +563,81 @@ impl WriteComponent {
     }
 }
 
+fn build_command_groups(
+    start_lsn: u64,
+    requests: &[Request],
+) -> Result<(Vec<Vec<LogCommand>>, u64), DBError> {
+    let mut next_lsn = start_lsn;
+    let mut groups = Vec::with_capacity(requests.len());
+    for request in requests {
+        let mut commands = Vec::with_capacity(request.operations.len());
+        for operation in &request.operations {
+            next_lsn = next_lsn
+                .checked_add(1)
+                .ok_or_else(|| DBError::StorageError("batch sequence exhausted".to_string()))?;
+            let command = match operation {
+                BatchOperation::Put { key, value } => {
+                    LogCommand::new(RecordType::Put, key.clone(), value.clone(), next_lsn)
+                }
+                BatchOperation::Delete { key } => {
+                    LogCommand::new(RecordType::Delete, key.clone(), Vec::new(), next_lsn)
+                }
+            };
+            commands.push(command);
+        }
+        groups.push(commands);
+    }
+    Ok((groups, next_lsn))
+}
+
+fn push_block(
+    sparse_index: &mut Vec<SparseIndexEntry>,
+    block_entries: &mut Vec<Block>,
+    encoded_offset: &mut u64,
+    block: Block,
+) {
+    sparse_index.push(SparseIndexEntry {
+        first_key: block.first_key.clone(),
+        block_offset: *encoded_offset,
+        last_key: block.last_key.clone(),
+        record_count: block.record_count,
+    });
+    *encoded_offset += block.data_size as u64;
+    block_entries.push(block);
+}
+
+fn verify_flush_coverage(
+    block_entries: &[Block],
+    valid_records: &std::collections::BTreeMap<Vec<u8>, MemtableRecord>,
+) -> Result<(), DBError> {
+    let mut serialized_keys = std::collections::BTreeSet::new();
+    for record in block_entries
+        .iter()
+        .flat_map(|block| block.data.iter().flatten())
+    {
+        let Some(expected) = valid_records.get(&record.key) else {
+            return Err(DBError::Corrupted(
+                "SSTable block contains a record outside the flush snapshot".into(),
+            ));
+        };
+        if !serialized_keys.insert(record.key.clone())
+            || expected.lsn != record.lsn
+            || expected.record_type != record.record_type
+            || expected.value != record.value
+        {
+            return Err(DBError::Corrupted(
+                "SSTable block records do not cover the flush snapshot".into(),
+            ));
+        }
+    }
+    if serialized_keys.len() != valid_records.len() {
+        return Err(DBError::Corrupted(
+            "SSTable blocks omit records from the flush snapshot".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn encode_reference_writes(
     generation: u64,
     groups: &[Vec<LogCommand>],
@@ -737,7 +722,6 @@ mod tests {
     async fn build_write_component(temp_dir: &std::path::Path) -> WriteComponent {
         std::fs::create_dir_all(temp_dir.join("sstable/level-0")).unwrap();
         std::fs::create_dir_all(temp_dir.join("wal")).unwrap();
-
         let wal_manager = WALManager::new_with_checkpoint(temp_dir.join("wal"), 1024 * 1024, None)
             .await
             .unwrap();
@@ -746,7 +730,6 @@ mod tests {
                 .await
                 .unwrap(),
         );
-
         WriteComponent::new(
             temp_dir.join("sstable"),
             Arc::new(wal_manager),
@@ -754,6 +737,46 @@ mod tests {
             0,
             Arc::new(crate::storage::config::StorageConfig::default()),
         )
+    }
+
+    async fn test_writer() -> (tempfile::TempDir, WriteComponent) {
+        let dir = tempfile::tempdir().unwrap();
+        let component = build_write_component(dir.path()).await;
+        (dir, component)
+    }
+
+    fn count_wal_segments(root: &std::path::Path) -> usize {
+        std::fs::read_dir(root.join("wal"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".log"))
+            .count()
+    }
+
+    fn memtable_with(
+        entries: &[(&[u8], &[u8], RecordType, u64)],
+    ) -> Arc<SkipMap<(Vec<u8>, u64), MemtableRecord>> {
+        let memtable = SkipMap::new();
+        for &(key, value, record_type, lsn) in entries {
+            memtable.insert(
+                (key.to_vec(), lsn),
+                MemtableRecord::new(value.to_vec(), record_type, lsn),
+            );
+        }
+        Arc::new(memtable)
+    }
+
+    fn put_op(key: &[u8], value: &[u8]) -> BatchOperation {
+        BatchOperation::Put {
+            key: key.to_vec(),
+            value: value.to_vec(),
+        }
+    }
+
+    async fn wait_for_ticket(component: &WriteComponent, target: u64) {
+        while component.admission.last_admitted_ticket().unwrap() < target {
+            tokio::task::yield_now().await;
+        }
     }
 
     #[test]
@@ -767,7 +790,6 @@ mod tests {
             }
             error => panic!("unexpected cloned error: {error:?}"),
         }
-
         assert!(matches!(
             WriteComponent::clone_db_error(&DBError::NotFound),
             DBError::NotFound
@@ -786,8 +808,7 @@ mod tests {
 
     #[tokio::test]
     async fn active_flush_preserves_cloned_writes_and_shared_accounting() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut component = build_write_component(directory.path()).await;
+        let (_dir, mut component) = test_writer().await;
         component
             .apply_replicated_command(LogCommand::new(
                 RecordType::Put,
@@ -822,8 +843,7 @@ mod tests {
 
     #[tokio::test]
     async fn owner_clone_shares_checkpoint_authority_and_reclaims_wal() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut owner = build_write_component(directory.path()).await;
+        let (dir, mut owner) = test_writer().await;
         let clone = owner.clone();
         clone
             .put(b"cloned-write".to_vec(), b"durable".to_vec())
@@ -838,28 +858,20 @@ mod tests {
             .recovery_checkpoint
             .unwrap();
         assert_eq!(checkpoint.committed_sequence, 1);
-        let segments = std::fs::read_dir(directory.path().join("wal"))
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".log"))
-            .count();
-        assert_eq!(segments, 1);
+        assert_eq!(count_wal_segments(dir.path()), 1);
     }
 
     #[tokio::test]
     async fn active_flush_publishes_trusted_checkpoint_but_public_flush_does_not() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut component = build_write_component(directory.path()).await;
+        let (_dir, mut component) = test_writer().await;
         component
             .put(b"key".to_vec(), b"value".to_vec())
             .await
             .unwrap();
-        let partial = SkipMap::new();
-        partial.insert(
-            (b"partial".to_vec(), 999),
-            MemtableRecord::new(b"supplied".to_vec(), RecordType::Put, 999),
-        );
-        component.flush(Arc::new(partial)).await.unwrap();
+        component
+            .flush(memtable_with(&[(b"partial", b"supplied", RecordType::Put, 999)]))
+            .await
+            .unwrap();
         assert!(
             component
                 .manifest_manager
@@ -883,28 +895,17 @@ mod tests {
 
     #[tokio::test]
     async fn default_oversized_batch_is_fully_checkpointed_and_recovered() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut component = build_write_component(directory.path()).await;
+        let (dir, mut component) = test_writer().await;
         let operations = (0..850)
-            .map(|index| BatchOperation::Put {
-                key: format!("k{index:04}").into_bytes(),
-                value: vec![(index % 251) as u8; 5000],
-            })
+            .map(|index| put_op(format!("k{index:04}").as_bytes(), &vec![(index % 251) as u8; 5000]))
             .collect();
         component.write_batch(operations).await.unwrap();
         assert_eq!(component.current_sequence_number(), 850);
-        let result = component.flush_active_memtable().await.unwrap();
-        assert_eq!(result.record_count, 850);
-
-        let segments = std::fs::read_dir(directory.path().join("wal"))
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".log"))
-            .count();
-        assert_eq!(segments, 1);
+        assert_eq!(component.flush_active_memtable().await.unwrap().record_count, 850);
+        assert_eq!(count_wal_segments(dir.path()), 1);
         drop(component);
 
-        let database = crate::storage::kv2::KV2::open_with_defaults(directory.path())
+        let database = crate::storage::kv2::KV2::open_with_defaults(dir.path())
             .await
             .unwrap();
         for index in 0..850 {
@@ -923,64 +924,32 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_records_at_block_boundaries_are_all_serialized() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut component = build_write_component(directory.path()).await;
+        let (dir, mut component) = test_writer().await;
+        let expected = [
+            (b"00-large-first".as_slice(), vec![1; 5000]),
+            (b"01-small".as_slice(), b"small-a".to_vec()),
+            (b"02-large-middle".as_slice(), vec![2; 5000]),
+            (b"03-small".as_slice(), b"small-b".to_vec()),
+            (b"04-large-last".as_slice(), vec![3; 5000]),
+        ];
         component
-            .write_batch(vec![
-                BatchOperation::Put {
-                    key: b"00-large-first".to_vec(),
-                    value: vec![1; 5000],
-                },
-                BatchOperation::Put {
-                    key: b"01-small".to_vec(),
-                    value: b"small-a".to_vec(),
-                },
-                BatchOperation::Put {
-                    key: b"02-large-middle".to_vec(),
-                    value: vec![2; 5000],
-                },
-                BatchOperation::Put {
-                    key: b"03-small".to_vec(),
-                    value: b"small-b".to_vec(),
-                },
-                BatchOperation::Put {
-                    key: b"04-large-last".to_vec(),
-                    value: vec![3; 5000],
-                },
-            ])
+            .write_batch(expected.iter().map(|(k, v)| put_op(k, v)).collect())
             .await
             .unwrap();
-        let result = component.flush_active_memtable().await.unwrap();
-        assert_eq!(result.record_count, 5);
+        assert_eq!(component.flush_active_memtable().await.unwrap().record_count, 5);
         drop(component);
 
-        let database = crate::storage::kv2::KV2::open_with_defaults(directory.path())
+        let database = crate::storage::kv2::KV2::open_with_defaults(dir.path())
             .await
             .unwrap();
-        for (key, expected) in [
-            (b"00-large-first".as_slice(), vec![1; 5000]),
-            (b"02-large-middle".as_slice(), vec![2; 5000]),
-            (b"04-large-last".as_slice(), vec![3; 5000]),
-        ] {
-            assert_eq!(
-                database.get(key).await.unwrap().unwrap().as_ref(),
-                &expected
-            );
+        for (key, value) in expected {
+            assert_eq!(database.get(key).await.unwrap().unwrap().as_ref(), &value);
         }
-        assert_eq!(
-            database.get(b"01-small").await.unwrap().unwrap().as_ref(),
-            b"small-a"
-        );
-        assert_eq!(
-            database.get(b"03-small").await.unwrap().unwrap().as_ref(),
-            b"small-b"
-        );
     }
 
     #[tokio::test]
     async fn direct_wal_mutation_prevents_checkpoint_publication() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut component = build_write_component(directory.path()).await;
+        let (_dir, mut component) = test_writer().await;
         component
             .wal_manager
             .write_log(
@@ -1023,7 +992,7 @@ mod tests {
         );
         let mut component = WriteComponent::new(
             directory.path().join("sstable"),
-            Arc::clone(&wal_manager),
+            wal_manager,
             Arc::clone(&manifest_manager),
             0,
             Arc::new(StorageConfig::default()),
@@ -1033,7 +1002,6 @@ mod tests {
             .await
             .unwrap();
         component.flush_active_memtable().await.unwrap();
-
         assert!(
             manifest_manager
                 .snapshot()
@@ -1051,8 +1019,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_active_flush_retains_shared_entries_for_retry() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut component = build_write_component(directory.path()).await;
+        let (_dir, mut component) = test_writer().await;
         component
             .put(b"old".to_vec(), b"yes".to_vec())
             .await
@@ -1073,26 +1040,21 @@ mod tests {
             .put(b"new".to_vec(), b"yes".to_vec())
             .await
             .unwrap();
-        let result = component.flush_active_memtable().await.unwrap();
-        assert_eq!(result.record_count, 3);
+        assert_eq!(component.flush_active_memtable().await.unwrap().record_count, 3);
         assert!(reader.is_empty());
         assert_eq!(component.memtable_size_bytes(), 0);
     }
 
     #[tokio::test]
     async fn failed_sstable_write_preserves_wal_without_publishing_manifest() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut component = build_write_component(&directory.path().to_path_buf()).await;
+        let (dir, mut component) = test_writer().await;
         component
             .put(b"key".to_vec(), b"value".to_vec())
             .await
             .unwrap();
-        tokio::fs::remove_dir(directory.path().join("sstable/level-0"))
-            .await
-            .unwrap();
-        tokio::fs::write(directory.path().join("sstable/level-0"), b"obstruction")
-            .await
-            .unwrap();
+        let level0 = dir.path().join("sstable/level-0");
+        tokio::fs::remove_dir(&level0).await.unwrap();
+        tokio::fs::write(&level0, b"obstruction").await.unwrap();
         assert!(component.flush_active_memtable().await.is_err());
         assert_eq!(component.active_memtable_handle().len(), 1);
         assert_eq!(component.memtable_size_bytes(), 8);
@@ -1106,264 +1068,139 @@ mod tests {
 
     #[tokio::test]
     async fn flush_persists_memtable_and_updates_manifest() {
-        let temp_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let mut write_component = build_write_component(&temp_dir).await;
-
-        let memtable: SkipMap<(Vec<u8>, u64), MemtableRecord> = SkipMap::new();
-        memtable.insert(
-            (b"key1".to_vec(), 1),
-            MemtableRecord::new(b"value1".to_vec(), RecordType::Put, 1),
-        );
-        memtable.insert(
-            (b"key2".to_vec(), 2),
-            MemtableRecord::new(Vec::new(), RecordType::Delete, 2),
-        );
-
-        let result = write_component.flush(Arc::new(memtable)).await.unwrap();
+        let (_dir, mut write_component) = test_writer().await;
+        let result = write_component
+            .flush(memtable_with(&[
+                (b"key1", b"value1", RecordType::Put, 1),
+                (b"key2", b"", RecordType::Delete, 2),
+            ]))
+            .await
+            .unwrap();
 
         assert_eq!(result.record_count, 2);
         assert_eq!(result.level, 0);
-
         let snapshot = write_component.manifest_manager.snapshot().await;
         let level0_files = snapshot.levels.get(&0).unwrap();
         assert_eq!(level0_files.len(), 1);
         assert_eq!(level0_files[0].record_count, 2);
-        // bloom_offset and bloom_size are set from the serialized SSTable footer
-        assert!(
-            level0_files[0].bloom_size > 0,
-            "bloom filter should have non-zero size in manifest"
-        );
+        assert!(level0_files[0].bloom_size > 0);
         assert_eq!(
             tokio::fs::read(&result.sstable_path).await.unwrap(),
             result.data
         );
-        assert!(!result.data.is_empty(), "flush should return encoded data");
-
+        assert!(!result.data.is_empty());
         assert!(snapshot.active_wal_segment > 0);
-
-        std::fs::remove_dir_all(temp_dir).unwrap();
     }
 
     #[tokio::test]
     async fn flush_persists_bloom_filter_metadata_for_memtable_keys() {
-        let temp_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let mut write_component = build_write_component(&temp_dir).await;
-
-        let memtable: SkipMap<(Vec<u8>, u64), MemtableRecord> = SkipMap::new();
-        memtable.insert(
-            (b"key-z".to_vec(), 1),
-            MemtableRecord::new(b"value-z".to_vec(), RecordType::Put, 1),
-        );
-        memtable.insert(
-            (b"key-a".to_vec(), 2),
-            MemtableRecord::new(b"value-a".to_vec(), RecordType::Put, 2),
-        );
-        memtable.insert(
-            (b"key-m".to_vec(), 3),
-            MemtableRecord::new(b"value-m".to_vec(), RecordType::Put, 3),
-        );
-
-        let _ = write_component.flush(Arc::new(memtable)).await.unwrap();
-
+        let (_dir, mut write_component) = test_writer().await;
+        write_component
+            .flush(memtable_with(&[
+                (b"key-z", b"value-z", RecordType::Put, 1),
+                (b"key-a", b"value-a", RecordType::Put, 2),
+                (b"key-m", b"value-m", RecordType::Put, 3),
+            ]))
+            .await
+            .unwrap();
         let snapshot = write_component.manifest_manager.snapshot().await;
         let level0_files = snapshot.levels.get(&0).unwrap();
         assert_eq!(level0_files.len(), 1);
-        // Bloom filter metadata is stored as offset+size rather than inline bitmap
-        assert!(
-            level0_files[0].bloom_size > 0,
-            "bloom filter should have non-zero size in manifest metadata"
-        );
-        assert!(
-            level0_files[0].bloom_offset > 0,
-            "bloom filter should have non-zero offset in manifest metadata"
-        );
-
-        std::fs::remove_dir_all(temp_dir).unwrap();
+        assert!(level0_files[0].bloom_size > 0);
+        assert!(level0_files[0].bloom_offset > 0);
     }
 
     #[tokio::test]
-    async fn flush_twice_registers_two_sstables_with_incrementing_ids() {
-        let temp_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let mut write_component = build_write_component(&temp_dir).await;
-
-        let first_memtable: SkipMap<(Vec<u8>, u64), MemtableRecord> = SkipMap::new();
-        first_memtable.insert(
-            (b"first-key".to_vec(), 1),
-            MemtableRecord::new(b"first-value".to_vec(), RecordType::Put, 1),
-        );
-
-        let second_memtable: SkipMap<(Vec<u8>, u64), MemtableRecord> = SkipMap::new();
-        second_memtable.insert(
-            (b"second-key".to_vec(), 2),
-            MemtableRecord::new(b"second-value".to_vec(), RecordType::Put, 2),
-        );
-
-        let _ = write_component
-            .flush(Arc::new(first_memtable))
+    async fn flush_twice_registers_two_sstables_and_rotates_wal() {
+        let (_dir, mut write_component) = test_writer().await;
+        write_component
+            .flush(memtable_with(&[(b"first-key", b"first-value", RecordType::Put, 1)]))
             .await
             .unwrap();
-        let _ = write_component
-            .flush(Arc::new(second_memtable))
+        let first_segment = write_component
+            .manifest_manager
+            .snapshot()
+            .await
+            .active_wal_segment;
+        assert!(first_segment > 0);
+
+        write_component
+            .flush(memtable_with(&[(b"second-key", b"second-value", RecordType::Put, 2)]))
             .await
             .unwrap();
-
         let snapshot = write_component.manifest_manager.snapshot().await;
         let level0_files = snapshot.levels.get(&0).unwrap();
         assert_eq!(level0_files.len(), 2);
         assert_eq!(level0_files[0].file_id, 1);
         assert_eq!(level0_files[1].file_id, 2);
         assert_eq!(snapshot.next_file_id, 3);
-
-        std::fs::remove_dir_all(temp_dir).unwrap();
+        assert!(snapshot.active_wal_segment > first_segment);
     }
 
     #[tokio::test]
-    async fn flush_rotates_wal_on_each_successful_flush() {
-        let temp_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let mut write_component = build_write_component(&temp_dir).await;
-
-        let memtable: SkipMap<(Vec<u8>, u64), MemtableRecord> = SkipMap::new();
-        memtable.insert(
-            (b"wal-key".to_vec(), 1),
-            MemtableRecord::new(b"wal-value".to_vec(), RecordType::Put, 1),
-        );
-
-        let _ = write_component.flush(Arc::new(memtable)).await.unwrap();
-
-        let snapshot_after_first = write_component.manifest_manager.snapshot().await;
-        let first_segment = snapshot_after_first.active_wal_segment;
-        assert!(first_segment > 0);
-
-        let second_memtable: SkipMap<(Vec<u8>, u64), MemtableRecord> = SkipMap::new();
-        second_memtable.insert(
-            (b"wal-key-2".to_vec(), 2),
-            MemtableRecord::new(b"wal-value-2".to_vec(), RecordType::Put, 2),
-        );
-
-        let _ = write_component
-            .flush(Arc::new(second_memtable))
+    async fn single_writes_and_replicated_command_update_memtable_and_size() {
+        let (_dir, writer) = test_writer().await;
+        writer
+            .put(b"put-key".to_vec(), b"put-value".to_vec())
             .await
             .unwrap();
-        let snapshot_after_second = write_component.manifest_manager.snapshot().await;
-        assert!(snapshot_after_second.active_wal_segment > first_segment);
-
-        std::fs::remove_dir_all(temp_dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn put_appends_put_record_to_memtable_and_updates_size() {
-        let temp_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let write_component = build_write_component(&temp_dir).await;
-
-        let key = b"put-key".to_vec();
-        let value = b"put-value".to_vec();
-
-        write_component
-            .put(key.clone(), value.clone())
-            .await
-            .unwrap();
-
-        assert_eq!(write_component.memtable.len(), 1);
-
-        let entry = write_component.memtable.iter().next().unwrap();
-        assert_eq!(&entry.key().0, &key);
-        assert_eq!(entry.key().1, 1);
-
-        let record = entry.value();
-        assert_eq!(record.record_type, RecordType::Put);
-        assert_eq!(record.value, value);
-        assert_eq!(record.lsn, 1);
-
+        assert_eq!(writer.memtable.len(), 1);
         assert_eq!(
-            write_component
-                .memtable_size
-                .load(std::sync::atomic::Ordering::SeqCst),
-            key.len() + b"put-value".len()
+            writer.memtable_size_bytes(),
+            b"put-key".len() + b"put-value".len()
         );
+        let entry = writer.memtable.iter().next().unwrap();
+        assert_eq!(entry.key(), &(b"put-key".to_vec(), 1));
+        assert_eq!(entry.value().record_type, RecordType::Put);
+        assert_eq!(entry.value().value, b"put-value".to_vec());
+        assert_eq!(entry.value().lsn, 1);
 
-        std::fs::remove_dir_all(temp_dir).unwrap();
-    }
+        let (_dir, writer) = test_writer().await;
+        writer.delete(b"delete-key".to_vec()).await.unwrap();
+        assert_eq!(writer.memtable.len(), 1);
+        assert_eq!(writer.memtable_size_bytes(), b"delete-key".len());
+        let entry = writer.memtable.iter().next().unwrap();
+        assert_eq!(entry.key(), &(b"delete-key".to_vec(), 1));
+        assert_eq!(entry.value().record_type, RecordType::Delete);
+        assert!(entry.value().value.is_empty());
+        assert_eq!(entry.value().lsn, 1);
 
-    #[tokio::test]
-    async fn delete_appends_tombstone_record_to_memtable_and_updates_size() {
-        let temp_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let write_component = build_write_component(&temp_dir).await;
-
-        let key = b"delete-key".to_vec();
-
-        write_component.delete(key.clone()).await.unwrap();
-
-        assert_eq!(write_component.memtable.len(), 1);
-
-        let entry = write_component.memtable.iter().next().unwrap();
-        assert_eq!(&entry.key().0, &key);
-        assert_eq!(entry.key().1, 1);
-
-        let record = entry.value();
-        assert_eq!(record.record_type, RecordType::Delete);
-        assert!(record.value.is_empty());
-        assert_eq!(record.lsn, 1);
-
-        assert_eq!(
-            write_component
-                .memtable_size
-                .load(std::sync::atomic::Ordering::SeqCst),
-            key.len()
-        );
-
-        std::fs::remove_dir_all(temp_dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn apply_replicated_command_applies_without_wal_write_and_tracks_sequence() {
-        let temp_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let write_component = build_write_component(&temp_dir).await;
-
-        let cmd = LogCommand::new(
-            RecordType::Put,
-            b"rep-key".to_vec(),
-            b"rep-value".to_vec(),
-            7,
-        );
-        write_component.apply_replicated_command(cmd).await;
-
-        assert_eq!(write_component.memtable.len(), 1);
-        let entry = write_component.memtable.iter().next().unwrap();
-        assert_eq!(&entry.key().0, &b"rep-key".to_vec());
-        assert_eq!(entry.key().1, 7);
+        let (_dir, writer) = test_writer().await;
+        writer
+            .apply_replicated_command(LogCommand::new(
+                RecordType::Put,
+                b"rep-key".to_vec(),
+                b"rep-value".to_vec(),
+                7,
+            ))
+            .await;
+        assert_eq!(writer.memtable.len(), 1);
+        let entry = writer.memtable.iter().next().unwrap();
+        assert_eq!(entry.key(), &(b"rep-key".to_vec(), 7));
         assert_eq!(entry.value().record_type, RecordType::Put);
         assert_eq!(entry.value().value, b"rep-value".to_vec());
-        assert_eq!(write_component.current_sequence_number(), 7);
-
-        std::fs::remove_dir_all(temp_dir).unwrap();
+        assert_eq!(writer.current_sequence_number(), 7);
     }
 
     #[tokio::test]
     async fn cancelled_batch_waiting_for_admission_capacity_is_not_admitted() {
-        let directory = tempfile::tempdir().unwrap();
-        let component = build_write_component(directory.path()).await;
+        let (_dir, component) = test_writer().await;
         let held = Arc::clone(&component.writer_lock).lock_owned().await;
-        let mut tasks = Vec::new();
-        for index in 0..super::super::admission::MAX_ADMITTED_REQUESTS {
-            let writer = component.clone();
-            tasks.push(tokio::spawn(async move {
-                writer
-                    .put(format!("key-{index}").into_bytes(), b"value".to_vec())
-                    .await
-            }));
-        }
-        while component.admission.last_admitted_ticket().unwrap()
-            < u64::from(super::super::admission::MAX_ADMITTED_REQUESTS)
-        {
-            tokio::task::yield_now().await;
-        }
+        let tasks: Vec<_> = (0..super::super::admission::MAX_ADMITTED_REQUESTS)
+            .map(|index| {
+                let writer = component.clone();
+                tokio::spawn(async move {
+                    writer
+                        .put(format!("key-{index}").into_bytes(), b"value".to_vec())
+                        .await
+                })
+            })
+            .collect();
+        wait_for_ticket(
+            &component,
+            u64::from(super::super::admission::MAX_ADMITTED_REQUESTS),
+        )
+        .await;
         let writer = component.clone();
         let waiting = tokio::spawn(async move {
             writer
@@ -1377,33 +1214,18 @@ mod tests {
         for task in tasks {
             task.await.unwrap().unwrap();
         }
-        assert_eq!(
-            component.admission.last_admitted_ticket().unwrap(),
-            u64::from(super::super::admission::MAX_ADMITTED_REQUESTS)
-        );
-        assert_eq!(
-            component.current_sequence_number(),
-            u64::from(super::super::admission::MAX_ADMITTED_REQUESTS)
-        );
+        let max = u64::from(super::super::admission::MAX_ADMITTED_REQUESTS);
+        assert_eq!(component.admission.last_admitted_ticket().unwrap(), max);
+        assert_eq!(component.current_sequence_number(), max);
     }
 
     #[tokio::test]
     async fn cancelled_admitted_batch_finishes_publication() {
-        let directory = tempfile::tempdir().unwrap();
-        let component = build_write_component(directory.path()).await;
+        let (_dir, component) = test_writer().await;
         let held = Arc::clone(&component.writer_lock).lock_owned().await;
         let writer = component.clone();
-        let task = tokio::spawn(async move {
-            writer
-                .write_batch(vec![BatchOperation::Put {
-                    key: b"committed".to_vec(),
-                    value: b"value".to_vec(),
-                }])
-                .await
-        });
-        while component.admission.last_admitted_ticket().unwrap() == 0 {
-            tokio::task::yield_now().await;
-        }
+        let task = tokio::spawn(async move { writer.write_batch(vec![put_op(b"committed", b"value")]).await });
+        wait_for_ticket(&component, 1).await;
         task.abort();
         let _ = task.await;
         drop(held);
@@ -1414,20 +1236,20 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_requests_share_wal_sync_and_publish_distinct_sequences() {
-        let directory = tempfile::tempdir().unwrap();
-        let component = build_write_component(directory.path()).await;
+        let (_dir, component) = test_writer().await;
         let start = Arc::new(tokio::sync::Barrier::new(17));
-        let mut tasks = Vec::new();
-        for index in 0..16u8 {
-            let writer = component.clone();
-            let start = Arc::clone(&start);
-            tasks.push(tokio::spawn(async move {
-                start.wait().await;
-                writer
-                    .put(vec![index], vec![index, index.wrapping_add(1)])
-                    .await
-            }));
-        }
+        let tasks: Vec<_> = (0..16u8)
+            .map(|index| {
+                let writer = component.clone();
+                let start = Arc::clone(&start);
+                tokio::spawn(async move {
+                    start.wait().await;
+                    writer
+                        .put(vec![index], vec![index, index.wrapping_add(1)])
+                        .await
+                })
+            })
+            .collect();
         start.wait().await;
         for task in tasks {
             task.await.unwrap().unwrap();
@@ -1445,8 +1267,7 @@ mod tests {
 
     #[tokio::test]
     async fn flush_barrier_includes_admitted_writes_before_checkpointing() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut component = build_write_component(directory.path()).await;
+        let (_dir, mut component) = test_writer().await;
         let held = Arc::clone(&component.writer_lock).lock_owned().await;
         let writer = component.clone();
         let write = tokio::spawn(async move {
@@ -1454,17 +1275,14 @@ mod tests {
                 .put(b"before-flush".to_vec(), b"durable".to_vec())
                 .await
         });
-        while component.admission.last_admitted_ticket().unwrap() == 0 {
-            tokio::task::yield_now().await;
-        }
+        wait_for_ticket(&component, 1).await;
         let manifest = Arc::clone(&component.manifest_manager);
         let flush = tokio::spawn(async move { component.flush_active_memtable().await });
         tokio::task::yield_now().await;
         assert!(!flush.is_finished());
         drop(held);
         write.await.unwrap().unwrap();
-        let checkpoint = flush.await.unwrap().unwrap();
-        assert_eq!(checkpoint.record_count, 1);
+        assert_eq!(flush.await.unwrap().unwrap().record_count, 1);
         assert_eq!(
             manifest
                 .snapshot()
@@ -1478,20 +1296,13 @@ mod tests {
 
     #[tokio::test]
     async fn admission_ticket_order_matches_published_sequence_order() {
-        let directory = tempfile::tempdir().unwrap();
-        let component = build_write_component(directory.path()).await;
+        let (_dir, component) = test_writer().await;
         let mut completions = Vec::new();
         let mut expected = Vec::new();
         for key in 0..12u8 {
             let request = component
                 .admission
-                .enqueue(
-                    vec![BatchOperation::Put {
-                        key: vec![key],
-                        value: vec![key],
-                    }],
-                    64,
-                )
+                .enqueue(vec![put_op(&[key], &[key])], 64)
                 .await
                 .unwrap();
             expected.push((vec![key], request.ticket));
@@ -1512,11 +1323,7 @@ mod tests {
 
     #[tokio::test]
     async fn batch_limits_are_rejected_before_admission() {
-        let too_large = vec![BatchOperation::Put {
-            key: vec![0; MAX_WAL_FRAME_BYTES],
-            value: Vec::new(),
-        }];
-        assert!(validate_batch(&too_large).is_err());
+        assert!(validate_batch(&[put_op(&vec![0; MAX_WAL_FRAME_BYTES], &[])]).is_err());
         assert_eq!(validate_batch(&[]).unwrap(), 37);
     }
 

@@ -37,9 +37,14 @@ pub(crate) struct Request {
 }
 
 pub(crate) struct Enqueued {
+    #[cfg(test)]
     pub(crate) ticket: u64,
     pub(crate) completion: oneshot::Receiver<Result<(), DBError>>,
     pub(crate) should_start_runner: bool,
+}
+
+fn closed_err() -> DBError {
+    DBError::StorageError("write admission is closed".into())
 }
 
 impl AdmissionQueue {
@@ -57,6 +62,13 @@ impl AdmissionQueue {
         }))
     }
 
+    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, State>, DBError> {
+        self.0
+            .state
+            .lock()
+            .map_err(|_| DBError::MutexPoisoned("write admission queue".into()))
+    }
+
     pub(crate) async fn enqueue(
         &self,
         operations: Vec<BatchOperation>,
@@ -68,7 +80,7 @@ impl AdmissionQueue {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| DBError::StorageError("write admission is closed".into()))?;
+            .map_err(|_| closed_err())?;
         let byte_permits = estimated_bytes.min(ADMITTED_BYTE_BUDGET as usize).max(1) as u32;
         let bytes = self
             .0
@@ -76,13 +88,9 @@ impl AdmissionQueue {
             .clone()
             .acquire_many_owned(byte_permits)
             .await
-            .map_err(|_| DBError::StorageError("write admission is closed".into()))?;
+            .map_err(|_| closed_err())?;
         let (completion, receiver) = oneshot::channel();
-        let mut state = self
-            .0
-            .state
-            .lock()
-            .map_err(|_| DBError::MutexPoisoned("write admission queue".into()))?;
+        let mut state = self.lock_state()?;
         let ticket = state
             .next_ticket
             .checked_add(1)
@@ -99,6 +107,7 @@ impl AdmissionQueue {
         let should_start_runner = !state.running;
         state.running = true;
         Ok(Enqueued {
+            #[cfg(test)]
             ticket,
             completion: receiver,
             should_start_runner,
@@ -110,11 +119,7 @@ impl AdmissionQueue {
         max_requests: usize,
         max_bytes: usize,
     ) -> Result<Option<Vec<Request>>, DBError> {
-        let mut state = self
-            .0
-            .state
-            .lock()
-            .map_err(|_| DBError::MutexPoisoned("write admission queue".into()))?;
+        let mut state = self.lock_state()?;
         if state.requests.is_empty() {
             state.running = false;
             return Ok(None);
@@ -152,11 +157,7 @@ impl AdmissionQueue {
         let Request {
             ticket, completion, ..
         } = request;
-        let mut state = self
-            .0
-            .state
-            .lock()
-            .map_err(|_| DBError::MutexPoisoned("write admission queue".into()))?;
+        let mut state = self.lock_state()?;
         if ticket != state.completed_ticket + 1 || ticket > state.next_ticket {
             return Err(DBError::StorageError(
                 "out-of-order write completion".into(),
@@ -170,11 +171,7 @@ impl AdmissionQueue {
     }
 
     pub(crate) fn last_admitted_ticket(&self) -> Result<u64, DBError> {
-        self.0
-            .state
-            .lock()
-            .map(|state| state.next_ticket)
-            .map_err(|_| DBError::MutexPoisoned("write admission queue".into()))
+        Ok(self.lock_state()?.next_ticket)
     }
 
     pub(crate) async fn await_completed_through(&self, ticket: u64) -> Result<(), DBError> {
@@ -182,14 +179,7 @@ impl AdmissionQueue {
             let notified = self.0.completed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let complete = self
-                .0
-                .state
-                .lock()
-                .map_err(|_| DBError::MutexPoisoned("write admission queue".into()))?
-                .completed_ticket
-                >= ticket;
-            if complete {
+            if self.lock_state()?.completed_ticket >= ticket {
                 return Ok(());
             }
             notified.await;
@@ -219,6 +209,10 @@ mod tests {
         queue.enqueue(operation(key), bytes).await.unwrap()
     }
 
+    fn drain_one(queue: &AdmissionQueue, max_bytes: usize) -> Request {
+        queue.drain_ready(1, max_bytes).unwrap().unwrap().remove(0)
+    }
+
     #[tokio::test]
     async fn drains_fifo_in_bounded_batches() {
         let queue = AdmissionQueue::new();
@@ -235,7 +229,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [1, 2]
         );
-        assert_eq!(queue.drain_ready(2, 8).unwrap().unwrap()[0].ticket, 3);
+        assert_eq!(drain_one(&queue, 8).ticket, 3);
         assert_eq!(third.ticket, 3);
     }
 
@@ -248,10 +242,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished());
         queue
-            .complete(
-                queue.drain_ready(1, usize::MAX).unwrap().unwrap().remove(0),
-                Ok(()),
-            )
+            .complete(drain_one(&queue, usize::MAX), Ok(()))
             .unwrap();
         assert_eq!(waiter.await.unwrap().ticket, 2);
         drop(oversized);
@@ -307,11 +298,7 @@ mod tests {
         let mut requests = requests.into_iter();
         queue.complete(requests.next().unwrap(), Ok(())).unwrap();
         barrier.await.unwrap();
-        assert!(
-            queue
-                .complete(queue.drain_ready(1, 1).unwrap().unwrap().remove(0), Ok(()))
-                .is_ok()
-        );
+        assert!(queue.complete(drain_one(&queue, 1), Ok(())).is_ok());
         assert!(first.completion.await.unwrap().is_ok());
         assert!(second.completion.await.unwrap().is_ok());
     }
@@ -372,8 +359,7 @@ mod tests {
     async fn complete_rejects_out_of_order_tickets_without_panicking() {
         let queue = AdmissionQueue::new();
         enqueue(&queue, 1, 1).await;
-        let request = queue.drain_ready(1, 1).unwrap().unwrap().remove(0);
-        assert!(queue.complete(request, Ok(())).is_ok());
+        assert!(queue.complete(drain_one(&queue, 1), Ok(())).is_ok());
         assert!(matches!(
             queue.complete(
                 Request {

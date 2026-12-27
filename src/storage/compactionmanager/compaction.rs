@@ -1,19 +1,37 @@
 //! Range-selected leveled compaction with atomic publication of partitioned outputs.
 
-use std::{io::Cursor, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 use tokio::io::AsyncWriteExt;
 
 use crate::error::DBError;
 use crate::storage::{
-    bloom::{self, BloomFilterWrapper},
+    bloom::BloomFilterWrapper,
     config::StorageConfig,
-    index::SparseIndexEntry,
     manifest_codec::{ManifestManager, SSTableMeta},
     record::{MemtableRecord, RecordType},
     sstable_codec::SSTableCodec,
     writemanager::block::{Block, BlockBuilder, BlockBuilderState},
 };
+
+fn check_cancelled(cancel: &tokio_util::sync::CancellationToken) -> Result<(), DBError> {
+    if cancel.is_cancelled() {
+        return Err(DBError::StorageError("compaction cancelled".to_string()));
+    }
+    Ok(())
+}
+
+async fn load_sstable(path: &str) -> Result<SSTableCodec, DBError> {
+    let sstable_file = tokio::fs::File::open(path).await?;
+    let mut read_buffer = tokio::io::BufReader::new(sstable_file);
+    let (footer, index, bloom) = SSTableCodec::deserialize_sections(&mut read_buffer).await?;
+    let blocks = SSTableCodec::get_all_blocks(&mut read_buffer, &footer, &index).await?;
+    Ok(SSTableCodec {
+        blocks,
+        index,
+        bloom,
+    })
+}
 
 /// Coalesce queued L0 triggers and drain byte debt in deeper levels.
 pub(crate) async fn compact_levels(
@@ -31,9 +49,7 @@ pub(crate) async fn compact_levels(
     }
     let mut requested = Some(requested_level);
     loop {
-        if cancel.is_cancelled() {
-            return Err(DBError::StorageError("compaction cancelled".into()));
-        }
+        check_cancelled(&cancel)?;
         let snapshot = manifest.snapshot().await;
         let mut pending = requested.take().filter(|level| {
             snapshot.levels.get(level).is_some_and(|files| {
@@ -92,20 +108,13 @@ pub async fn compaction(
 ) -> Result<SSTableCodec, DBError> {
     let _compaction_lease = manifest.compaction_lease().await;
     let snapshot = manifest.snapshot().await;
-    if cancel.is_cancelled() {
-        return Err(DBError::StorageError("compaction cancelled".to_string()));
-    }
+    check_cancelled(&cancel)?;
 
-    let manifest_level = snapshot.levels.get(&level);
-
-    if manifest_level.is_none() {
-        return Err(DBError::StorageError(format!(
-            "Level {} not found in manifest",
-            level
-        )));
-    }
-
-    let mut current_level_files = manifest_level.unwrap().clone();
+    let mut current_level_files = snapshot
+        .levels
+        .get(&level)
+        .ok_or_else(|| DBError::StorageError(format!("Level {} not found in manifest", level)))?
+        .clone();
     current_level_files.sort_by_key(|meta| meta.file_id);
     let next_level = level
         .checked_add(1)
@@ -163,20 +172,8 @@ pub async fn compaction(
     // provisioning the sstables, we need to read the sstables from the disk, and then we can merge them to 1 file, and then we can update the manifest file with the new level store information
 
     for level_store in &merge_candidates {
-        if cancel.is_cancelled() {
-            return Err(DBError::StorageError("compaction cancelled".to_string()));
-        }
-        let sstable_file = tokio::fs::File::open(&level_store.path).await?;
-        let mut read_buffer = tokio::io::BufReader::new(sstable_file);
-        let (footer, index, bloom) = SSTableCodec::deserialize_sections(&mut read_buffer).await?;
-        let sstable_blocks =
-            SSTableCodec::get_all_blocks(&mut read_buffer, &footer, &index).await?;
-
-        sstables.push(SSTableCodec {
-            blocks: sstable_blocks,
-            index,
-            bloom, // TODO: we can read the bloom filter from the disk, but for now we just create a new one, because we will rebuild the bloom filter when we merge the files.
-        });
+        check_cancelled(&cancel)?;
+        sstables.push(load_sstable(&level_store.path).await?);
     }
 
     let mut protected_ranges = Vec::new();
@@ -195,15 +192,11 @@ pub async fn compaction(
     let merged_sstable =
         merge_files_with_reclamation(sstables, &config, &cancel, Some(&protected_ranges)).await?;
 
-    if cancel.is_cancelled() {
-        return Err(DBError::StorageError("compaction cancelled".to_string()));
-    }
+    check_cancelled(&cancel)?;
 
     let mut outputs = Vec::new();
     for table in partition_output(&merged_sstable, &config) {
-        if cancel.is_cancelled() {
-            return Err(DBError::StorageError("compaction cancelled".into()));
-        }
+        check_cancelled(&cancel)?;
         outputs.push(
             write_compaction_output(&manifest, &current_level_files[0].path, next_level, &table)
                 .await?,
@@ -211,9 +204,7 @@ pub async fn compaction(
     }
 
     let _publication_lease = manifest.publication_lease().await;
-    if cancel.is_cancelled() {
-        return Err(DBError::StorageError("compaction cancelled".to_string()));
-    }
+    check_cancelled(&cancel)?;
     manifest
         .publish_compaction(&snapshot, &merge_candidates, outputs)
         .await?;
@@ -354,9 +345,7 @@ async fn compute_meta_range(
     meta: &SSTableMeta,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<(Vec<u8>, Vec<u8>)>, DBError> {
-    if cancel.is_cancelled() {
-        return Err(DBError::StorageError("compaction cancelled".to_string()));
-    }
+    check_cancelled(cancel)?;
 
     if !meta.smallest_key.is_empty() && !meta.largest_key.is_empty() {
         return Ok(Some((meta.smallest_key.clone(), meta.largest_key.clone())));
@@ -375,9 +364,7 @@ async fn compute_level_range(
     let mut range: Option<(Vec<u8>, Vec<u8>)> = None;
 
     for meta in metas {
-        if cancel.is_cancelled() {
-            return Err(DBError::StorageError("compaction cancelled".to_string()));
-        }
+        check_cancelled(cancel)?;
         if let Some((smallest, largest)) = compute_meta_range(meta, cancel).await? {
             range = Some(match range {
                 Some((cur_min, cur_max)) => (cur_min.min(smallest), cur_max.max(largest)),
@@ -408,9 +395,7 @@ async fn merge_files_with_reclamation(
         std::collections::BTreeMap::new();
 
     for sstable in &sstables {
-        if cancel.is_cancelled() {
-            return Err(DBError::StorageError("compaction cancelled".to_string()));
-        }
+        check_cancelled(cancel)?;
         for block in &sstable.blocks {
             if let Some(records) = &block.data {
                 for record in records {
@@ -434,9 +419,7 @@ async fn merge_files_with_reclamation(
     // TODO: need to store the actual number of records on the footer of sstable.
     let mut bloom_filter = BloomFilterWrapper::with_rate(1000000, config.bloom_false_positive_rate);
     for winner in merged_by_key.into_values() {
-        if cancel.is_cancelled() {
-            return Err(DBError::StorageError("compaction cancelled".to_string()));
-        }
+        check_cancelled(cancel)?;
         if winner.record_type == RecordType::Delete
             && protected_ranges.is_some_and(|ranges| {
                 !ranges
@@ -522,12 +505,18 @@ mod tests {
     use super::*;
     use crate::storage::{bloom::BloomFilterWrapper, record::RecordType};
 
-    /// Helper: Create a MemtableRecord with key, value, record_type, and lsn
     fn make_record(key: &[u8], value: &[u8], record_type: RecordType, lsn: u64) -> MemtableRecord {
         MemtableRecord::new(value.to_vec(), record_type, lsn).with_key(key.to_vec())
     }
 
-    /// Helper: Create a Block with given records
+    fn put(key: &[u8], value: &[u8], lsn: u64) -> MemtableRecord {
+        make_record(key, value, RecordType::Put, lsn)
+    }
+
+    fn del(key: &[u8], lsn: u64) -> MemtableRecord {
+        make_record(key, b"", RecordType::Delete, lsn)
+    }
+
     fn make_block(records: Vec<MemtableRecord>, offset: u64) -> Block {
         let first_key = records.first().map(|r| r.key.clone()).unwrap_or_default();
         let last_key = records.last().map(|r| r.key.clone()).unwrap_or_default();
@@ -546,103 +535,85 @@ mod tests {
         }
     }
 
-    /// Helper: Create an SSTableCodec with given blocks
     fn make_sstable(blocks: Vec<Block>) -> SSTableCodec {
         SSTableCodec::new(blocks, vec![], BloomFilterWrapper::with_rate(1000, 0.01))
     }
 
-    // ===== Happy Path Tests =====
-
-    #[tokio::test]
-    async fn merge_single_sstable_single_block() {
-        // Test: Single SSTable with one block containing multiple records → verifies sorted output
-        let records = vec![
-            make_record(b"key1", b"val1", RecordType::Put, 100),
-            make_record(b"key2", b"val2", RecordType::Put, 200),
-            make_record(b"key3", b"val3", RecordType::Put, 300),
-        ];
-        let block = make_block(records, 0);
-        let sstables = vec![make_sstable(vec![block])];
-
+    async fn run_merge(tables: Vec<Vec<MemtableRecord>>) -> (SSTableCodec, Vec<MemtableRecord>) {
+        let sstables = tables
+            .into_iter()
+            .map(|records| make_sstable(vec![make_block(records, 0)]))
+            .collect();
         let cancel = tokio_util::sync::CancellationToken::new();
         let result = merge_files(sstables, &Arc::new(StorageConfig::default()), &cancel)
             .await
             .unwrap();
-
-        // Verify sorted output
-        assert_eq!(result.blocks.len(), 1);
-        let block_data = result.blocks[0].data.as_ref().unwrap();
-        assert_eq!(block_data.len(), 3);
-        assert_eq!(block_data[0].key, b"key1");
-        assert_eq!(block_data[1].key, b"key2");
-        assert_eq!(block_data[2].key, b"key3");
+        let records = result
+            .blocks
+            .iter()
+            .flat_map(|b| b.data.iter().flatten().cloned())
+            .collect();
+        (result, records)
     }
 
     #[tokio::test]
-    async fn merge_multiple_sstables_non_overlapping() {
-        // Test: 2 SSTables with non-overlapping key ranges → verifies sorted merge
-        // SSTable 1: key1, key2
-        let sst1_records = vec![
-            make_record(b"key1", b"val1", RecordType::Put, 100),
-            make_record(b"key2", b"val2", RecordType::Put, 200),
-        ];
-        // SSTable 2: key3, key4
-        let sst2_records = vec![
-            make_record(b"key3", b"val3", RecordType::Put, 300),
-            make_record(b"key4", b"val4", RecordType::Put, 400),
-        ];
+    async fn merge_ordering_and_bloom_cases() {
+        let (single, records) = run_merge(vec![vec![
+            put(b"key1", b"val1", 100),
+            put(b"key2", b"val2", 200),
+            put(b"key3", b"val3", 300),
+        ]])
+        .await;
+        assert_eq!(single.blocks.len(), 1);
+        assert_eq!(
+            records.iter().map(|r| r.key.as_slice()).collect::<Vec<_>>(),
+            vec![b"key1", b"key2", b"key3"]
+        );
 
-        let sstables = vec![
-            make_sstable(vec![make_block(sst1_records, 0)]),
-            make_sstable(vec![make_block(sst2_records, 0)]),
-        ];
+        let (merged, records) = run_merge(vec![
+            vec![put(b"key1", b"val1", 100), put(b"key2", b"val2", 200)],
+            vec![put(b"key3", b"val3", 300), put(b"key4", b"val4", 400)],
+        ])
+        .await;
+        assert_eq!(merged.blocks.len(), 1);
+        assert_eq!(
+            records.iter().map(|r| r.key.as_slice()).collect::<Vec<_>>(),
+            vec![b"key1", b"key2", b"key3", b"key4"]
+        );
+        for key in [b"key1", b"key2", b"key3", b"key4"] {
+            assert!(merged.bloom.contains(key));
+        }
 
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let result = merge_files(sstables, &Arc::new(StorageConfig::default()), &cancel)
-            .await
-            .unwrap();
+        let (_, single_records) = run_merge(vec![
+            vec![put(b"aaa", b"val1", 100)],
+            vec![put(b"bbb", b"val2", 200)],
+            vec![put(b"ccc", b"val3", 300)],
+        ])
+        .await;
+        assert_eq!(
+            single_records
+                .iter()
+                .map(|r| r.key.as_slice())
+                .collect::<Vec<_>>(),
+            vec![b"aaa", b"bbb", b"ccc"]
+        );
 
-        // Verify all 4 keys in sorted order
-        assert_eq!(result.blocks.len(), 1);
-        let block_data = result.blocks[0].data.as_ref().unwrap();
-        assert_eq!(block_data.len(), 4);
-        assert_eq!(block_data[0].key, b"key1");
-        assert_eq!(block_data[1].key, b"key2");
-        assert_eq!(block_data[2].key, b"key3");
-        assert_eq!(block_data[3].key, b"key4");
+        let (_, reversed) = run_merge(vec![
+            vec![put(b"y_key", b"val2", 200), put(b"z_key", b"val1", 100)],
+            vec![put(b"a_key", b"val3", 300), put(b"b_key", b"val4", 400)],
+        ])
+        .await;
+        assert_eq!(
+            reversed
+                .iter()
+                .map(|r| r.key.as_slice())
+                .collect::<Vec<_>>(),
+            vec![b"a_key", b"b_key", b"y_key", b"z_key"]
+        );
     }
-
-    #[tokio::test]
-    async fn merge_duplicate_keys_timestamps() {
-        // Test: Same key in multiple SSTables with different timestamps → verifies newer timestamp wins
-        // SSTable 1: key=key1, lsn=100
-        let sst1_records = vec![make_record(b"key1", b"old_value", RecordType::Put, 100)];
-        // SSTable 2: key=key1, lsn=200 (newer)
-        let sst2_records = vec![make_record(b"key1", b"new_value", RecordType::Put, 200)];
-
-        let sstables = vec![
-            make_sstable(vec![make_block(sst1_records, 0)]),
-            make_sstable(vec![make_block(sst2_records, 0)]),
-        ];
-
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let result = merge_files(sstables, &Arc::new(StorageConfig::default()), &cancel)
-            .await
-            .unwrap();
-
-        // Verify only one record exists (deduplicated by key)
-        let block_data = result.blocks[0].data.as_ref().unwrap();
-        assert_eq!(block_data.len(), 1);
-        // Newer LSN should win (200 > 100)
-        assert_eq!(block_data[0].lsn, 200);
-        assert_eq!(block_data[0].value, b"new_value");
-    }
-
-    // ===== Edge Case / Side Effect Tests =====
 
     #[tokio::test]
     async fn merge_empty_blocks() {
-        // Test: SSTable with data: None → should skip gracefully
         let empty_block = Block {
             offset: 0,
             first_key: vec![],
@@ -651,344 +622,120 @@ mod tests {
             data_size: 0,
             data: None,
         };
-        let records = vec![make_record(b"key1", b"val1", RecordType::Put, 100)];
-        let normal_block = make_block(records, 0);
-
         let sstables = vec![
             make_sstable(vec![empty_block]),
-            make_sstable(vec![normal_block]),
+            make_sstable(vec![make_block(vec![put(b"key1", b"val1", 100)], 0)]),
         ];
-
         let cancel = tokio_util::sync::CancellationToken::new();
         let result = merge_files(sstables, &Arc::new(StorageConfig::default()), &cancel)
             .await
             .unwrap();
-
-        // Should have the normal block's record
         let block_data = result.blocks[0].data.as_ref().unwrap();
         assert_eq!(block_data.len(), 1);
         assert_eq!(block_data[0].key, b"key1");
     }
 
     #[tokio::test]
-    async fn merge_single_record_sstables() {
-        // Test: Each SSTable has exactly 1 record → verifies heap behavior
-        let sst1_records = vec![make_record(b"aaa", b"val1", RecordType::Put, 100)];
-        let sst2_records = vec![make_record(b"bbb", b"val2", RecordType::Put, 200)];
-        let sst3_records = vec![make_record(b"ccc", b"val3", RecordType::Put, 300)];
-
-        let sstables = vec![
-            make_sstable(vec![make_block(sst1_records, 0)]),
-            make_sstable(vec![make_block(sst2_records, 0)]),
-            make_sstable(vec![make_block(sst3_records, 0)]),
-        ];
-
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let result = merge_files(sstables, &Arc::new(StorageConfig::default()), &cancel)
-            .await
-            .unwrap();
-
-        // Verify all 3 records in sorted order
-        let block_data = result.blocks[0].data.as_ref().unwrap();
-        assert_eq!(block_data.len(), 3);
-        assert_eq!(block_data[0].key, b"aaa");
-        assert_eq!(block_data[1].key, b"bbb");
-        assert_eq!(block_data[2].key, b"ccc");
-    }
-
-    #[tokio::test]
     #[ignore = "Skipped: memory allocation error - needs investigation"]
     async fn merge_block_full_triggers_new_block() {
-        env_logger::builder().is_test(true).init();
-
-        // Test: Many records to trigger block capacity → verifies multiple blocks created
-        // Create enough small records to fill multiple blocks
-        let small_value = b"x".to_vec();
-        let mut sst_records = Vec::new();
-        for i in 0..500u32 {
-            let key = format!("key{:03}", i);
-            sst_records.push(make_record(
-                key.as_bytes(),
-                &small_value,
-                RecordType::Put,
-                i as u64,
-            ));
-        }
-
-        let sstables = vec![make_sstable(vec![make_block(sst_records, 0)])];
-
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let result = merge_files(sstables, &Arc::new(StorageConfig::default()), &cancel)
-            .await
-            .unwrap();
-
-        // Verify multiple blocks were created due to capacity
+        let _ = env_logger::builder().is_test(true).try_init();
+        let sst_records: Vec<_> = (0..500u32)
+            .map(|i| put(format!("key{i:03}").as_bytes(), b"x", i as u64))
+            .collect();
+        let (result, records) = run_merge(vec![sst_records]).await;
         assert!(
             result.blocks.len() > 1,
             "Expected multiple blocks, got {}",
             result.blocks.len()
         );
-
-        // Verify all records are present
-        let total_records: usize = result
-            .blocks
-            .iter()
-            .map(|b| b.data.as_ref().map(|d| d.len()).unwrap_or(0))
-            .sum();
-
-        assert_eq!(total_records, 500);
+        assert_eq!(records.len(), 500);
     }
 
     #[tokio::test]
-    async fn merge_bloom_filter_contains_all_keys() {
-        // Test: After merge, verify bloom filter has all merged keys
-        let sst1_records = vec![
-            make_record(b"key1", b"val1", RecordType::Put, 100),
-            make_record(b"key2", b"val2", RecordType::Put, 200),
+    async fn merge_duplicate_key_precedence_and_tombstones() {
+        let cases = [
+            (
+                vec![vec![put(b"key1", b"old_value", 100)], vec![put(b"key1", b"new_value", 200)]],
+                RecordType::Put,
+                b"new_value".as_slice(),
+                200,
+            ),
+            (
+                vec![vec![put(b"key1", b"alive", 200)], vec![del(b"key1", 200)]],
+                RecordType::Delete,
+                b"".as_slice(),
+                200,
+            ),
+            (
+                vec![vec![put(b"key1", b"older", 100)], vec![del(b"key1", 300)]],
+                RecordType::Delete,
+                b"".as_slice(),
+                300,
+            ),
+            (
+                vec![vec![del(b"key1", 100)], vec![put(b"key1", b"restored", 300)]],
+                RecordType::Put,
+                b"restored".as_slice(),
+                300,
+            ),
+            (
+                vec![
+                    vec![put(b"key1", b"v1", 100)],
+                    vec![put(b"key1", b"v2", 200)],
+                    vec![put(b"key1", b"v3", 300)],
+                ],
+                RecordType::Put,
+                b"v3".as_slice(),
+                300,
+            ),
         ];
-        let sst2_records = vec![
-            make_record(b"key3", b"val3", RecordType::Put, 300),
-            make_record(b"key4", b"val4", RecordType::Put, 400),
-        ];
+        for (tables, expected_type, expected_value, expected_lsn) in cases {
+            let (result, records) = run_merge(tables).await;
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].key, b"key1");
+            assert_eq!(records[0].record_type, expected_type);
+            assert_eq!(records[0].value.as_slice(), expected_value);
+            assert_eq!(records[0].lsn, expected_lsn);
+            assert!(result.bloom.contains(b"key1"));
+        }
 
-        let sstables = vec![
-            make_sstable(vec![make_block(sst1_records, 0)]),
-            make_sstable(vec![make_block(sst2_records, 0)]),
-        ];
+        let (_, with_tombstone) = run_merge(vec![vec![
+            put(b"key1", b"val1", 100),
+            del(b"key2", 200),
+            put(b"key3", b"val3", 300),
+        ]])
+        .await;
+        assert_eq!(with_tombstone.len(), 3);
+        assert_eq!(with_tombstone[0].key, b"key1");
+        assert_eq!(with_tombstone[1].key, b"key2");
+        assert_eq!(with_tombstone[1].record_type, RecordType::Delete);
+        assert_eq!(with_tombstone[2].key, b"key3");
 
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let result = merge_files(sstables, &Arc::new(StorageConfig::default()), &cancel)
-            .await
-            .unwrap();
-
-        // Verify bloom filter contains all merged keys
-        assert!(result.bloom.contains(b"key1"));
-        assert!(result.bloom.contains(b"key2"));
-        assert!(result.bloom.contains(b"key3"));
-        assert!(result.bloom.contains(b"key4"));
-    }
-
-    // ===== Additional Happy Path Tests for compaction =====
-
-    #[tokio::test]
-    async fn compaction_with_delete_tombstones() {
-        let records = vec![
-            make_record(b"key1", b"val1", RecordType::Put, 100),
-            make_record(b"key2", b"", RecordType::Delete, 200),
-            make_record(b"key3", b"val3", RecordType::Put, 300),
-        ];
-        let block = make_block(records, 0);
-        let sstables = vec![make_sstable(vec![block])];
-
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let result = merge_files(sstables, &Arc::new(StorageConfig::default()), &cancel)
-            .await
-            .unwrap();
-
-        let block_data = result.blocks[0].data.as_ref().unwrap();
-        assert_eq!(block_data.len(), 3);
-        assert_eq!(block_data[0].key, b"key1");
-        assert_eq!(block_data[1].key, b"key2");
-        assert_eq!(block_data[1].record_type, RecordType::Delete);
-        assert_eq!(block_data[2].key, b"key3");
-    }
-
-    #[tokio::test]
-    async fn merge_duplicate_keys_equal_lsn_delete_wins() {
-        let sst1_records = vec![make_record(b"key1", b"alive", RecordType::Put, 200)];
-        let sst2_records = vec![make_record(b"key1", b"", RecordType::Delete, 200)];
-
-        let sstables = vec![
-            make_sstable(vec![make_block(sst1_records, 0)]),
-            make_sstable(vec![make_block(sst2_records, 0)]),
-        ];
-
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let result = merge_files(sstables, &Arc::new(StorageConfig::default()), &cancel)
-            .await
-            .unwrap();
-
-        let total_records: usize = result
-            .blocks
-            .iter()
-            .map(|b| b.data.as_ref().map(|d| d.len()).unwrap_or(0))
-            .sum();
-
-        assert_eq!(total_records, 1);
-        assert_eq!(
-            result.blocks[0].data.as_ref().unwrap()[0].record_type,
-            RecordType::Delete
-        );
-        assert!(result.bloom.contains(b"key1"));
-    }
-
-    #[tokio::test]
-    async fn merge_duplicate_keys_newest_delete_retained() {
-        let sst1_records = vec![make_record(b"key1", b"older", RecordType::Put, 100)];
-        let sst2_records = vec![make_record(b"key1", b"", RecordType::Delete, 300)];
-
-        let sstables = vec![
-            make_sstable(vec![make_block(sst1_records, 0)]),
-            make_sstable(vec![make_block(sst2_records, 0)]),
-        ];
-
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let result = merge_files(sstables, &Arc::new(StorageConfig::default()), &cancel)
-            .await
-            .unwrap();
-
-        let total_records: usize = result
-            .blocks
-            .iter()
-            .map(|b| b.data.as_ref().map(|d| d.len()).unwrap_or(0))
-            .sum();
-
-        assert_eq!(total_records, 1);
-        assert_eq!(
-            result.blocks[0].data.as_ref().unwrap()[0].record_type,
-            RecordType::Delete
-        );
-        assert!(result.bloom.contains(b"key1"));
-    }
-
-    #[tokio::test]
-    async fn merge_duplicate_keys_older_delete_newer_put_survives() {
-        // Test: Older delete and newer put for same key -> newer Put survives.
-        let sst1_records = vec![make_record(b"key1", b"", RecordType::Delete, 100)];
-        let sst2_records = vec![make_record(b"key1", b"restored", RecordType::Put, 300)];
-
-        let sstables = vec![
-            make_sstable(vec![make_block(sst1_records, 0)]),
-            make_sstable(vec![make_block(sst2_records, 0)]),
-        ];
-
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let result = merge_files(sstables, &Arc::new(StorageConfig::default()), &cancel)
-            .await
-            .unwrap();
-
-        let total_records: usize = result
-            .blocks
-            .iter()
-            .map(|b| b.data.as_ref().map(|d| d.len()).unwrap_or(0))
-            .sum();
-
-        assert_eq!(total_records, 1);
-        let block_data = result.blocks[0].data.as_ref().unwrap();
-        assert_eq!(block_data[0].key, b"key1");
-        assert_eq!(block_data[0].value, b"restored");
-        assert_eq!(block_data[0].record_type, RecordType::Put);
-    }
-
-    #[tokio::test]
-    async fn merge_duplicate_key_appears_once_after_compaction() {
-        // Test: Multiple versions of same key collapse into one output entry.
-        let sst1_records = vec![make_record(b"key1", b"v1", RecordType::Put, 100)];
-        let sst2_records = vec![make_record(b"key1", b"v2", RecordType::Put, 200)];
-        let sst3_records = vec![make_record(b"key1", b"v3", RecordType::Put, 300)];
-
-        let sstables = vec![
-            make_sstable(vec![make_block(sst1_records, 0)]),
-            make_sstable(vec![make_block(sst2_records, 0)]),
-            make_sstable(vec![make_block(sst3_records, 0)]),
-        ];
-
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let result = merge_files(sstables, &Arc::new(StorageConfig::default()), &cancel)
-            .await
-            .unwrap();
-
-        let total_records: usize = result
-            .blocks
-            .iter()
-            .map(|b| b.data.as_ref().map(|d| d.len()).unwrap_or(0))
-            .sum();
-
-        assert_eq!(total_records, 1);
-        let block_data = result.blocks[0].data.as_ref().unwrap();
-        assert_eq!(block_data[0].key, b"key1");
-        assert_eq!(block_data[0].value, b"v3");
-        assert_eq!(block_data[0].lsn, 300);
-    }
-
-    #[tokio::test]
-    async fn merge_duplicate_keys_non_contiguous_input_order() {
-        // Test: duplicate keys can appear in non-contiguous read order and still deduplicate correctly.
-        // This intentionally uses unsorted record order inside an SSTable to validate map-based correctness.
-        let sst1_records = vec![
-            make_record(b"key2", b"v2", RecordType::Put, 100),
-            make_record(b"key1", b"old", RecordType::Put, 100),
-        ];
-        let sst2_records = vec![
-            make_record(b"key3", b"v3", RecordType::Put, 100),
-            make_record(b"key1", b"", RecordType::Delete, 200),
-        ];
-
-        let sstables = vec![
-            make_sstable(vec![make_block(sst1_records, 0)]),
-            make_sstable(vec![make_block(sst2_records, 0)]),
-        ];
-
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let result = merge_files(sstables, &Arc::new(StorageConfig::default()), &cancel)
-            .await
-            .unwrap();
-
-        let block_data = result.blocks[0].data.as_ref().unwrap();
-        assert_eq!(block_data.len(), 3);
-        assert_eq!(block_data[0].key, b"key1");
-        assert_eq!(block_data[0].record_type, RecordType::Delete);
-        assert_eq!(block_data[1].key, b"key2");
-        assert_eq!(block_data[2].key, b"key3");
-        assert!(result.bloom.contains(b"key1"));
-        assert!(result.bloom.contains(b"key2"));
-        assert!(result.bloom.contains(b"key3"));
-    }
-
-    #[tokio::test]
-    async fn compaction_merge_reverse_order() {
-        // Test: SSTables in reverse key order → still merges correctly
-        let sst1_records = vec![
-            make_record(b"y_key", b"val2", RecordType::Put, 200),
-            make_record(b"z_key", b"val1", RecordType::Put, 100),
-        ];
-        let sst2_records = vec![
-            make_record(b"a_key", b"val3", RecordType::Put, 300),
-            make_record(b"b_key", b"val4", RecordType::Put, 400),
-        ];
-
-        // Note: The merge will sort by key during merge
-        let sstables = vec![
-            make_sstable(vec![make_block(sst1_records, 0)]),
-            make_sstable(vec![make_block(sst2_records, 0)]),
-        ];
-
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let result = merge_files(sstables, &Arc::new(StorageConfig::default()), &cancel)
-            .await
-            .unwrap();
-
-        // Verify all 4 keys sorted correctly
-        let block_data = result.blocks[0].data.as_ref().unwrap();
-        assert_eq!(block_data.len(), 4);
-        assert_eq!(block_data[0].key, b"a_key");
-        assert_eq!(block_data[1].key, b"b_key");
-        assert_eq!(block_data[2].key, b"y_key");
-        assert_eq!(block_data[3].key, b"z_key");
+        let (non_contig, records) = run_merge(vec![
+            vec![put(b"key2", b"v2", 100), put(b"key1", b"old", 100)],
+            vec![put(b"key3", b"v3", 100), del(b"key1", 200)],
+        ])
+        .await;
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].key, b"key1");
+        assert_eq!(records[0].record_type, RecordType::Delete);
+        assert_eq!(records[1].key, b"key2");
+        assert_eq!(records[2].key, b"key3");
+        for key in [b"key1", b"key2", b"key3"] {
+            assert!(non_contig.bloom.contains(key));
+        }
     }
 
     #[test]
-    fn ranges_overlap_when_boundaries_touch() {
-        let left = (b"a".to_vec(), b"m".to_vec());
-        let right = (b"m".to_vec(), b"z".to_vec());
-        assert!(ranges_overlap(&left, &right));
-    }
-
-    #[test]
-    fn ranges_do_not_overlap_when_disjoint() {
-        let left = (b"a".to_vec(), b"f".to_vec());
-        let right = (b"g".to_vec(), b"z".to_vec());
-        assert!(!ranges_overlap(&left, &right));
+    fn ranges_overlap_checks_touching_and_disjoint_boundaries() {
+        assert!(ranges_overlap(
+            &(b"a".to_vec(), b"m".to_vec()),
+            &(b"m".to_vec(), b"z".to_vec())
+        ));
+        assert!(!ranges_overlap(
+            &(b"a".to_vec(), b"f".to_vec()),
+            &(b"g".to_vec(), b"z".to_vec())
+        ));
     }
 
     #[tokio::test]
@@ -1015,7 +762,6 @@ mod tests {
                 largest_key: b"z".to_vec(),
             },
         ];
-
         let cancel = tokio_util::sync::CancellationToken::new();
         let range = compute_level_range(&metas, &cancel).await.unwrap().unwrap();
         assert_eq!(range.0, b"a");

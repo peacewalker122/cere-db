@@ -2,8 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 
 use crate::{error::DBError, storage::bloom::BloomFilterWrapper};
-
-use super::footer::SSTableFooter;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Index Entry: maps a key to its offset in the data block
 #[derive(Debug, Clone)]
@@ -73,28 +72,10 @@ impl SparseIndexEntry {
     }
 
     pub fn decode<R: Read>(mut reader: R) -> Result<Self, DBError> {
-        let mut len_buf = [0u8; 8];
-
-        // Decode first_key
-        reader.read_exact(&mut len_buf)?;
-        let first_key_len = u64::from_be_bytes(len_buf) as usize;
-        let mut first_key = vec![0u8; first_key_len];
-        reader.read_exact(&mut first_key)?;
-
-        // Decode block_offset
-        reader.read_exact(&mut len_buf)?;
-        let block_offset = u64::from_be_bytes(len_buf);
-
-        // Decode last_key
-        reader.read_exact(&mut len_buf)?;
-        let last_key_len = u64::from_be_bytes(len_buf) as usize;
-        let mut last_key = vec![0u8; last_key_len];
-        reader.read_exact(&mut last_key)?;
-
-        // Decode record_count
-        let mut count_buf = [0u8; 4];
-        reader.read_exact(&mut count_buf)?;
-        let record_count = u32::from_be_bytes(count_buf);
+        let first_key = read_len_prefixed(&mut reader)?;
+        let block_offset = read_u64_be(&mut reader)?;
+        let last_key = read_len_prefixed(&mut reader)?;
+        let record_count = read_u32_be(&mut reader)?;
 
         Ok(SparseIndexEntry {
             first_key,
@@ -104,31 +85,11 @@ impl SparseIndexEntry {
         })
     }
 
-    pub async fn async_decode<R: tokio::io::AsyncRead + Unpin>(
-        mut reader: R,
-    ) -> Result<Self, DBError> {
-        let mut len_buf = [0u8; 8];
-
-        // Decode first_key
-        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut len_buf).await?;
-        let first_key_len = u64::from_be_bytes(len_buf) as usize;
-        let mut first_key = vec![0u8; first_key_len];
-        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut first_key).await?;
-
-        // Decode block_offset
-        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut len_buf).await?;
-        let block_offset = u64::from_be_bytes(len_buf);
-
-        // Decode last_key
-        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut len_buf).await?;
-        let last_key_len = u64::from_be_bytes(len_buf) as usize;
-        let mut last_key = vec![0u8; last_key_len];
-        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut last_key).await?;
-
-        // Decode record_count
-        let mut count_buf = [0u8; 4];
-        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut count_buf).await?;
-        let record_count = u32::from_be_bytes(count_buf);
+    pub async fn async_decode<R: AsyncRead + Unpin>(mut reader: R) -> Result<Self, DBError> {
+        let first_key = async_read_len_prefixed(&mut reader).await?;
+        let block_offset = async_read_u64_be(&mut reader).await?;
+        let last_key = async_read_len_prefixed(&mut reader).await?;
+        let record_count = async_read_u32_be(&mut reader).await?;
 
         Ok(SparseIndexEntry {
             first_key,
@@ -137,6 +98,44 @@ impl SparseIndexEntry {
             record_count,
         })
     }
+}
+
+fn read_u64_be<R: Read>(reader: &mut R) -> Result<u64, DBError> {
+    let mut buf = [0u8; 8];
+    reader.read_exact(&mut buf)?;
+    Ok(u64::from_be_bytes(buf))
+}
+
+fn read_u32_be<R: Read>(reader: &mut R) -> Result<u32, DBError> {
+    let mut buf = [0u8; 4];
+    reader.read_exact(&mut buf)?;
+    Ok(u32::from_be_bytes(buf))
+}
+
+fn read_len_prefixed<R: Read>(reader: &mut R) -> Result<Vec<u8>, DBError> {
+    let len = read_u64_be(reader)? as usize;
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+async fn async_read_u64_be<R: AsyncRead + Unpin>(reader: &mut R) -> Result<u64, DBError> {
+    let mut buf = [0u8; 8];
+    reader.read_exact(&mut buf).await?;
+    Ok(u64::from_be_bytes(buf))
+}
+
+async fn async_read_u32_be<R: AsyncRead + Unpin>(reader: &mut R) -> Result<u32, DBError> {
+    let mut buf = [0u8; 4];
+    reader.read_exact(&mut buf).await?;
+    Ok(u32::from_be_bytes(buf))
+}
+
+async fn async_read_len_prefixed<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, DBError> {
+    let len = async_read_u64_be(reader).await? as usize;
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await?;
+    Ok(buf)
 }
 
 /// Helper to verify index checksum
@@ -164,36 +163,18 @@ where
     use crate::storage::block::Block;
     use crate::storage::record::RecordType;
 
-    // Find the block that might contain the key using binary search
-    // We need to find the block where: first_key <= key <= last_key
-    let mut target_block: Option<&SparseIndexEntry> = None;
-
-    // Binary search for the correct block
-    let mut left = 0;
-    let mut right = sparse_index.len();
-
-    while left < right {
-        let mid = left + (right - left) / 2;
-        let entry = &sparse_index[mid];
-
+    let Ok(idx) = sparse_index.binary_search_by(|entry| {
         if key < entry.first_key.as_slice() {
-            // Key is before this block
-            right = mid;
+            std::cmp::Ordering::Greater
         } else if key > entry.last_key.as_slice() {
-            // Key is after this block
-            left = mid + 1;
+            std::cmp::Ordering::Less
         } else {
-            // Key is within this block's range (first_key <= key <= last_key)
-            target_block = Some(entry);
-            break;
+            std::cmp::Ordering::Equal
         }
-    }
-
-    // If no block contains this key range, key doesn't exist
-    let block = match target_block {
-        Some(b) => b,
-        None => return Ok(None),
+    }) else {
+        return Ok(None);
     };
+    let block = &sparse_index[idx];
 
     log::trace!(
         "Scanning block at offset {} for key {:?}",
