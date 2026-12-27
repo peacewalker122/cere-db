@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use ceredb::{
     AsyncCheckpointConfig, BackgroundMaintenanceConfig, BinaryAppendBatch, BinaryBatchConfig,
-    BinaryIndexFetch, BinaryRow, CfLsmConfig, CommitDelayConfig, DurabilityMode, GroupCommitConfig,
-    MultiRaftCluster, MultiRaftConfig, QueryResult, RaftSqlConfig, RaftSqlDatabase, RaftWalConfig,
-    SecondaryIndexConfig, SingleWalApplyConfig, SqlConfig, SqlDatabase, SqlValue,
-    WalPreallocateConfig,
+    BinaryIndexFetch, BinaryRow, BinaryRpcConfig, BlockCacheConfig, CfLsmConfig,
+    CommitDelayConfig, DurabilityMode, GroupCommitConfig, MultiRaftCluster, MultiRaftConfig,
+    QueryResult, RaftSqlConfig, RaftSqlDatabase, RaftWalConfig, SecondaryIndexConfig,
+    SingleWalApplyConfig, SqlConfig, SqlDatabase, SqlValue, WalPreallocateConfig,
 };
 use chrono::Utc;
 use serde_json::json;
@@ -45,6 +45,8 @@ struct CliOptions {
     clients: usize,
     shards: usize,
     async_checkpoint: bool,
+    binary_rpc: bool,
+    block_cache_mb: usize,
     skip_poll: bool,
     skip_write: bool,
 }
@@ -63,6 +65,8 @@ impl Default for CliOptions {
             clients: 8,
             shards: 4,
             async_checkpoint: false,
+            binary_rpc: false,
+            block_cache_mb: 64,
             skip_poll: false,
             skip_write: false,
         }
@@ -91,6 +95,8 @@ fn parse_args() -> Result<CliOptions, Box<dyn Error>> {
             "--clients" => opts.clients = parse_usize(&mut args, "--clients")?,
             "--shards" => opts.shards = parse_usize(&mut args, "--shards")?,
             "--async-checkpoint" => opts.async_checkpoint = true,
+            "--binary-rpc" => opts.binary_rpc = true,
+            "--block-cache-mb" => opts.block_cache_mb = parse_usize(&mut args, "--block-cache-mb")?,
             "--skip-poll" => opts.skip_poll = true,
             "--skip-write" => opts.skip_write = true,
             "--smoke" => {
@@ -106,7 +112,7 @@ fn parse_args() -> Result<CliOptions, Box<dyn Error>> {
             }
             "--help" | "-h" => {
                 println!(
-                    "usage: kafka_outbox_bench [--work-dir PATH] [--poll-rows N] [--polls N] [--poll-limit N] [--write-tx N] [--write-small-tx N] [--bulk-batch-size N] [--bulk-batches N] [--clients N] [--shards N] [--async-checkpoint] [--skip-poll] [--skip-write] [--smoke]"
+                    "usage: kafka_outbox_bench [--work-dir PATH] [--poll-rows N] [--polls N] [--poll-limit N] [--write-tx N] [--write-small-tx N] [--bulk-batch-size N] [--bulk-batches N] [--clients N] [--shards N] [--async-checkpoint] [--binary-rpc] [--block-cache-mb N] [--skip-poll] [--skip-write] [--smoke]"
                 );
                 std::process::exit(0);
             }
@@ -198,7 +204,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx]
 }
 
-fn tuned_lsm() -> CfLsmConfig {
+fn tuned_lsm(block_cache_mb: Option<usize>) -> CfLsmConfig {
     CfLsmConfig {
         memtable_size_threshold: 16 * 1024 * 1024,
         max_level0_files: 4,
@@ -210,6 +216,9 @@ fn tuned_lsm() -> CfLsmConfig {
         bloom_false_positive_rate: 0.01,
         background_maintenance: BackgroundMaintenanceConfig::enabled(),
         wal_preallocate: WalPreallocateConfig::enabled(),
+        block_cache: block_cache_mb
+            .map(|mb| BlockCacheConfig::enabled(mb * 1024 * 1024))
+            .unwrap_or_default(),
         ..CfLsmConfig::default()
     }
 }
@@ -219,9 +228,11 @@ fn tuned_raft_cfg(
     durability: DurabilityMode,
     delay_us: u64,
     async_checkpoint: bool,
+    binary_rpc: bool,
+    block_cache_mb: Option<usize>,
 ) -> RaftSqlConfig {
     let mut cfg = RaftSqlConfig::enabled(node_id, SocketAddr::from(([127, 0, 0, 1], 0)), Vec::new());
-    cfg.lsm = tuned_lsm();
+    cfg.lsm = tuned_lsm(block_cache_mb);
     cfg.wal = RaftWalConfig::enabled()
         .with_preallocate(true)
         .with_durability(durability);
@@ -234,6 +245,11 @@ fn tuned_raft_cfg(
     };
     cfg.secondary_indexes = SecondaryIndexConfig::enabled();
     cfg.binary_batch = BinaryBatchConfig::enabled();
+    cfg.binary_rpc = if binary_rpc {
+        BinaryRpcConfig::enabled()
+    } else {
+        BinaryRpcConfig::default()
+    };
     cfg.snapshot_logs_since_last = 100_000;
     cfg.election_timeout_min_ms = 120;
     cfg.election_timeout_max_ms = 240;
@@ -249,6 +265,9 @@ struct PollStats {
     avg_ms: f64,
     p99_ms: f64,
     events_per_sec: f64,
+    cache_hits: u64,
+    cache_misses: u64,
+    cache_bytes_used: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -272,21 +291,24 @@ fn bench_poll_comparison(opts: &CliOptions) -> Result<Vec<PollStats>, Box<dyn Er
     let full_scan_dir = create_temp_dir(opts.work_dir.as_deref())?;
     let full_db = SqlDatabase::open(
         full_scan_dir.path(),
-        SqlConfig::column_family_lsm_with(tuned_lsm())
+        SqlConfig::column_family_lsm_with(tuned_lsm(None))
             .with_group_commit(GroupCommitConfig::enabled())
             .with_binary_batch(BinaryBatchConfig::enabled()),
     )?;
     full_db.execute(CREATE_OUTBOX_SQL)?;
     full_db.execute(CREATE_PART_SQL)?;
     load_poll_rows(&full_db, opts.poll_rows, load_chunk, target_shard, created_micros)?;
-    let full_stats = run_sql_poll_loop(&full_db, "sql_full_scan", target_shard, opts.polls, opts.poll_limit)?;
+    let full_stats =
+        run_sql_poll_loop(&full_db, "sql_full_scan", target_shard, opts.polls, opts.poll_limit)?;
     results.push(full_stats);
     drop(full_db);
 
     let idx_dir = create_temp_dir(opts.work_dir.as_deref())?;
+    let mut flushed_lsm = tuned_lsm(None);
+    flushed_lsm.memtable_size_threshold = 1024 * 1024;
     let idx_db = SqlDatabase::open(
         idx_dir.path(),
-        SqlConfig::column_family_lsm_with(tuned_lsm())
+        SqlConfig::column_family_lsm_with(flushed_lsm)
             .with_group_commit(GroupCommitConfig::enabled())
             .with_secondary_indexes(SecondaryIndexConfig::enabled())
             .with_binary_batch(BinaryBatchConfig::enabled()),
@@ -296,27 +318,89 @@ fn bench_poll_comparison(opts: &CliOptions) -> Result<Vec<PollStats>, Box<dyn Er
     idx_db.execute(CREATE_INDEX_SQL)?;
     load_poll_rows(&idx_db, opts.poll_rows, load_chunk, target_shard, created_micros)?;
 
-    let sql_idx_stats = run_sql_poll_loop(&idx_db, "sql_index_scan", target_shard, opts.polls, opts.poll_limit)?;
+    let sql_idx_stats =
+        run_sql_poll_loop(&idx_db, "sql_index_scan", target_shard, opts.polls, opts.poll_limit)?;
     results.push(sql_idx_stats);
 
+    let bin_idx_stats = run_binary_poll_loop(
+        &idx_db,
+        "binary_index_fetch",
+        target_shard,
+        opts.polls,
+        opts.poll_limit,
+    )?;
+    results.push(bin_idx_stats);
+    drop(idx_db);
+
+    let mut cached_lsm = tuned_lsm(Some(opts.block_cache_mb));
+    cached_lsm.memtable_size_threshold = 1024 * 1024;
+    let cached_db = SqlDatabase::open(
+        idx_dir.path(),
+        SqlConfig::column_family_lsm_with(cached_lsm)
+            .with_group_commit(GroupCommitConfig::enabled())
+            .with_secondary_indexes(SecondaryIndexConfig::enabled())
+            .with_binary_batch(BinaryBatchConfig::enabled()),
+    )?;
+
+    let _ = run_sql_poll_loop(
+        &cached_db,
+        "sql_index_scan_cached",
+        target_shard,
+        opts.polls,
+        opts.poll_limit,
+    )?;
+    let sql_cached_stats = run_sql_poll_loop(
+        &cached_db,
+        "sql_index_scan_cached",
+        target_shard,
+        opts.polls,
+        opts.poll_limit,
+    )?;
+    results.push(sql_cached_stats);
+
+    let _ = run_binary_poll_loop(
+        &cached_db,
+        "binary_index_fetch_cached",
+        target_shard,
+        opts.polls,
+        opts.poll_limit,
+    )?;
+    let bin_cached_stats = run_binary_poll_loop(
+        &cached_db,
+        "binary_index_fetch_cached",
+        target_shard,
+        opts.polls,
+        opts.poll_limit,
+    )?;
+    results.push(bin_cached_stats);
+    Ok(results)
+}
+
+fn run_binary_poll_loop(
+    db: &SqlDatabase,
+    mode: &'static str,
+    target_shard: i32,
+    polls: usize,
+    limit: usize,
+) -> Result<PollStats, Box<dyn Error>> {
     let mut cur_txid = 0i64;
     let mut cur_id = 0i64;
-    let mut lats = Vec::with_capacity(opts.polls);
+    let mut lats = Vec::with_capacity(polls);
     let mut total_events = 0usize;
     let wall_start = Instant::now();
-    for _ in 0..opts.polls {
+    for _ in 0..polls {
         let after_cursor = if cur_id == 0 {
             Vec::new()
         } else {
             vec![SqlValue::BigInt(cur_txid), SqlValue::BigInt(cur_id)]
         };
         let t0 = Instant::now();
-        let rows = idx_db.fetch_binary_indexed(BinaryIndexFetch {
+        let rows = db.fetch_binary_indexed(BinaryIndexFetch {
             table: "outbox".to_string(),
             index_name: "idx_outbox_poll".to_string(),
             prefix_values: vec![SqlValue::Int(target_shard)],
             after_cursor,
-            limit: opts.poll_limit,
+            limit,
         })?;
         lats.push(t0.elapsed().as_secs_f64() * 1000.0);
         if rows.is_empty() {
@@ -333,8 +417,9 @@ fn bench_poll_comparison(opts: &CliOptions) -> Result<Vec<PollStats>, Box<dyn Er
     }
     let wall_secs = wall_start.elapsed().as_secs_f64();
     lats.sort_by(|a, b| a.total_cmp(b));
-    results.push(PollStats {
-        mode: "binary_index_fetch",
+    let cache = db.block_cache_metrics()?;
+    Ok(PollStats {
+        mode,
         polls: lats.len(),
         total_events,
         avg_ms: lats.iter().sum::<f64>() / lats.len().max(1) as f64,
@@ -344,8 +429,10 @@ fn bench_poll_comparison(opts: &CliOptions) -> Result<Vec<PollStats>, Box<dyn Er
         } else {
             0.0
         },
-    });
-    Ok(results)
+        cache_hits: cache.hits,
+        cache_misses: cache.misses,
+        cache_bytes_used: cache.bytes_used,
+    })
 }
 
 fn load_poll_rows(
@@ -411,6 +498,7 @@ fn run_sql_poll_loop(
     }
     let wall_secs = wall_start.elapsed().as_secs_f64();
     lats.sort_by(|a, b| a.total_cmp(b));
+    let cache = db.block_cache_metrics()?;
     Ok(PollStats {
         mode,
         polls: lats.len(),
@@ -422,14 +510,20 @@ fn run_sql_poll_loop(
         } else {
             0.0
         },
+        cache_hits: cache.hits,
+        cache_misses: cache.misses,
+        cache_bytes_used: cache.bytes_used,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn bench_single_raft(
     opts: &CliOptions,
     durability: DurabilityMode,
     large_payload: bool,
     async_checkpoint: bool,
+    binary_rpc: bool,
+    block_cache_mb: Option<usize>,
     batch_rows: usize,
     total_batches: usize,
     label: String,
@@ -439,7 +533,14 @@ async fn bench_single_raft(
     let mut members = std::collections::BTreeMap::new();
     for node_id in 1u64..=3 {
         let dir = create_temp_dir(opts.work_dir.as_deref())?;
-        let mut cfg = tuned_raft_cfg(node_id, durability, 500, async_checkpoint);
+        let mut cfg = tuned_raft_cfg(
+            node_id,
+            durability,
+            500,
+            async_checkpoint,
+            binary_rpc,
+            block_cache_mb,
+        );
         cfg.election_timeout_min_ms = if node_id == 1 { 120 } else { 240 };
         cfg.election_timeout_max_ms = if node_id == 1 { 200 } else { 360 };
         let db = Arc::new(RaftSqlDatabase::open(dir.path(), cfg).await?);
@@ -537,11 +638,14 @@ async fn bench_single_raft(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn bench_multi_raft(
     opts: &CliOptions,
     durability: DurabilityMode,
     large_payload: bool,
     async_checkpoint: bool,
+    binary_rpc: bool,
+    block_cache_mb: Option<usize>,
     batch_rows: usize,
     total_batches: usize,
     label: String,
@@ -550,7 +654,14 @@ async fn bench_multi_raft(
     let cfg = MultiRaftConfig::enabled(
         opts.shards,
         3,
-        tuned_raft_cfg(1, durability, 500, async_checkpoint),
+        tuned_raft_cfg(
+            1,
+            durability,
+            500,
+            async_checkpoint,
+            binary_rpc,
+            block_cache_mb,
+        ),
     );
     let cluster = Arc::new(MultiRaftCluster::start(dir.path(), cfg).await?);
     cluster.execute_ddl_all_shards(CREATE_OUTBOX_SQL).await?;
@@ -648,8 +759,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         poll_results = bench_poll_comparison(&opts)?;
         for s in &poll_results {
             println!(
-                "{:<20} polls={:>3} events={:>5} avg={:>8.3}ms p99={:>8.3}ms eps={:>10.0}",
-                s.mode, s.polls, s.total_events, s.avg_ms, s.p99_ms, s.events_per_sec
+                "{:<26} polls={:>3} events={:>5} avg={:>8.3}ms p99={:>8.3}ms eps={:>10.0} cache_hits={:>5} cache_misses={:>5} cache_bytes={:>9}",
+                s.mode,
+                s.polls,
+                s.total_events,
+                s.avg_ms,
+                s.p99_ms,
+                s.events_per_sec,
+                s.cache_hits,
+                s.cache_misses,
+                s.cache_bytes_used
             );
         }
     }
@@ -667,6 +786,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     DurabilityMode::Fsync,
                     false,
                     opts.async_checkpoint,
+                    opts.binary_rpc,
+                    None,
                     1,
                     opts.write_small_tx,
                     "1-raft single-wal fsync small 1r".to_string(),
@@ -679,6 +800,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     DurabilityMode::QuorumMemory,
                     false,
                     opts.async_checkpoint,
+                    opts.binary_rpc,
+                    None,
                     1,
                     opts.write_small_tx,
                     "1-raft single-wal qmem small 1r".to_string(),
@@ -691,6 +814,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     DurabilityMode::Fsync,
                     true,
                     opts.async_checkpoint,
+                    opts.binary_rpc,
+                    None,
                     1,
                     opts.write_tx,
                     "1-raft single-wal fsync 12.8k 1r".to_string(),
@@ -703,6 +828,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     DurabilityMode::Fsync,
                     false,
                     opts.async_checkpoint,
+                    opts.binary_rpc,
+                    None,
                     1,
                     opts.write_small_tx,
                     format!("{}-raft single-wal fsync small 1r", opts.shards),
@@ -715,6 +842,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     DurabilityMode::QuorumMemory,
                     false,
                     opts.async_checkpoint,
+                    opts.binary_rpc,
+                    None,
                     1,
                     opts.write_small_tx,
                     format!("{}-raft single-wal qmem small 1r", opts.shards),
@@ -727,6 +856,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     DurabilityMode::QuorumMemory,
                     false,
                     false,
+                    opts.binary_rpc,
+                    None,
                     opts.bulk_batch_size,
                     opts.bulk_batches,
                     format!(
@@ -742,6 +873,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     DurabilityMode::QuorumMemory,
                     true,
                     false,
+                    opts.binary_rpc,
+                    None,
                     opts.bulk_batch_size,
                     opts.bulk_batches / 4,
                     format!(
@@ -757,6 +890,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     DurabilityMode::QuorumMemory,
                     false,
                     true,
+                    opts.binary_rpc,
+                    None,
                     opts.bulk_batch_size,
                     opts.bulk_batches,
                     format!(
@@ -772,10 +907,74 @@ fn main() -> Result<(), Box<dyn Error>> {
                     DurabilityMode::QuorumMemory,
                     true,
                     true,
+                    opts.binary_rpc,
+                    None,
                     opts.bulk_batch_size,
                     opts.bulk_batches / 4,
                     format!(
                         "{}-raft qmem 12.8k {}r async-ckpt",
+                        opts.shards, opts.bulk_batch_size
+                    ),
+                )
+                .await?,
+            );
+            write_results.push(
+                bench_single_raft(
+                    &opts,
+                    DurabilityMode::QuorumMemory,
+                    false,
+                    true,
+                    true,
+                    Some(opts.block_cache_mb),
+                    1,
+                    opts.write_small_tx,
+                    "1-raft qmem small 1r bin+cache".to_string(),
+                )
+                .await?,
+            );
+            write_results.push(
+                bench_multi_raft(
+                    &opts,
+                    DurabilityMode::QuorumMemory,
+                    false,
+                    true,
+                    true,
+                    Some(opts.block_cache_mb),
+                    1,
+                    opts.write_small_tx,
+                    format!("{}-raft qmem small 1r bin+cache", opts.shards),
+                )
+                .await?,
+            );
+            write_results.push(
+                bench_multi_raft(
+                    &opts,
+                    DurabilityMode::QuorumMemory,
+                    false,
+                    true,
+                    true,
+                    Some(opts.block_cache_mb),
+                    opts.bulk_batch_size,
+                    opts.bulk_batches,
+                    format!(
+                        "{}-raft qmem small {}r bin+cache",
+                        opts.shards, opts.bulk_batch_size
+                    ),
+                )
+                .await?,
+            );
+            write_results.push(
+                bench_multi_raft(
+                    &opts,
+                    DurabilityMode::QuorumMemory,
+                    true,
+                    true,
+                    true,
+                    Some(opts.block_cache_mb),
+                    opts.bulk_batch_size,
+                    opts.bulk_batches / 4,
+                    format!(
+                        "{}-raft qmem 12.8k {}r bin+cache",
                         opts.shards, opts.bulk_batch_size
                     ),
                 )
@@ -811,6 +1010,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "avg_ms": s.avg_ms,
                 "p99_ms": s.p99_ms,
                 "events_per_sec": s.events_per_sec,
+                "cache_hits": s.cache_hits,
+                "cache_misses": s.cache_misses,
+                "cache_bytes_used": s.cache_bytes_used,
             })).collect::<Vec<_>>(),
             "write_results": write_results.iter().map(|s| json!({
                 "label": s.label,
