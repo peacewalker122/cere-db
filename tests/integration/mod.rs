@@ -1,4 +1,5 @@
 mod bm25;
+mod cache_and_rpc_properties;
 mod cli;
 mod compaction_disk;
 mod document_batches;
