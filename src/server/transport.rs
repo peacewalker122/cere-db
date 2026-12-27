@@ -123,24 +123,20 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
             }
             break;
         }
-        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
-            if buf.len().saturating_add(pos) > max_bytes {
-                return Err(DBError::StorageError(format!(
-                    "request line exceeds max_line_bytes ({max_bytes})"
-                )));
-            }
-            buf.extend_from_slice(&chunk[..pos]);
-            reader.consume(pos + 1);
-            break;
-        }
-        let len = chunk.len();
-        if buf.len().saturating_add(len) > max_bytes {
+        let (take, found_newline) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos, true),
+            None => (chunk.len(), false),
+        };
+        if buf.len().saturating_add(take) > max_bytes {
             return Err(DBError::StorageError(format!(
                 "request line exceeds max_line_bytes ({max_bytes})"
             )));
         }
-        buf.extend_from_slice(chunk);
-        reader.consume(len);
+        buf.extend_from_slice(&chunk[..take]);
+        reader.consume(take + usize::from(found_newline));
+        if found_newline {
+            break;
+        }
     }
     if buf.last() == Some(&b'\r') {
         buf.pop();
@@ -176,21 +172,26 @@ impl TcpTransport {
     }
 }
 
+fn split_tcp_stream(stream: TcpStream) -> (BufReader<OwnedReadHalf>, OwnedWriteHalf) {
+    let _ = stream.set_nodelay(true);
+    let (read_half, write_half) = stream.into_split();
+    (BufReader::new(read_half), write_half)
+}
+
 impl ClientTransport for TcpTransport {
     fn accept<'a>(
         &'a mut self,
     ) -> Pin<Box<dyn Future<Output = Result<Option<ClientChannel>, DBError>> + Send + 'a>> {
         Box::pin(async move {
             let (stream, _) = self.listener.accept().await?;
-            let _ = stream.set_nodelay(true);
+            let (reader, writer) = split_tcp_stream(stream);
             let client_id = self.next_client_id;
             self.next_client_id = self.next_client_id.saturating_add(1);
-            let (read_half, write_half) = stream.into_split();
             Ok(Some(ClientChannel {
                 client_id,
                 inner: ClientChannelInner::Tcp {
-                    reader: BufReader::new(read_half),
-                    writer: write_half,
+                    reader,
+                    writer,
                     max_line_bytes: self.max_line_bytes,
                 },
             }))
@@ -206,12 +207,10 @@ pub struct TcpClient {
 
 impl TcpClient {
     pub async fn connect(addr: SocketAddr, max_response_bytes: usize) -> Result<Self, DBError> {
-        let stream = TcpStream::connect(addr).await?;
-        let _ = stream.set_nodelay(true);
-        let (read_half, write_half) = stream.into_split();
+        let (reader, writer) = split_tcp_stream(TcpStream::connect(addr).await?);
         Ok(Self {
-            reader: BufReader::new(read_half),
-            writer: write_half,
+            reader,
+            writer,
             max_response_bytes,
         })
     }

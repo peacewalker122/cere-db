@@ -50,10 +50,7 @@ impl DeterministicSpawner {
     }
 
     pub fn pending_count(&self) -> usize {
-        self.tasks
-            .lock()
-            .map(|queue| queue.len())
-            .unwrap_or(0)
+        self.tasks.lock().map_or(0, |queue| queue.len())
     }
 
     pub fn spawned_count(&self) -> usize {
@@ -65,17 +62,10 @@ impl DeterministicSpawner {
     }
 
     pub fn step_one(&self, index: usize) -> StepOutcome {
-        let task = {
-            let Ok(mut queue) = self.tasks.lock() else {
-                return StepOutcome::Empty;
-            };
-            if queue.is_empty() {
-                return StepOutcome::Empty;
-            }
-            let target = index % queue.len();
-            queue.remove(target)
-        };
-        let Some(mut task) = task else {
+        let Some(mut task) = self.tasks.lock().ok().and_then(|mut queue| {
+            let len = queue.len();
+            (len > 0).then(|| queue.remove(index % len)).flatten()
+        }) else {
             return StepOutcome::Empty;
         };
         let waker = Waker::noop();
