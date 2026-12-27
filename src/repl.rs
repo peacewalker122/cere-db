@@ -1,9 +1,10 @@
 use crate::{
     api::api::KVEngine,
     command::{
-        FtsCommandEngine, ParseError, Response, execute_command, execute_command_async,
+        FtsCommandEngine, Response, execute_command, execute_command_async, format_parse_error,
         parse_command,
     },
+    error::DBError,
     sql::{
         QueryResult, RaftSqlDatabase, ScanAccess, SqlDatabase, SqlValue,
         parser::{SqlStatement, parse_sql_batch},
@@ -11,13 +12,97 @@ use crate::{
 };
 use std::io::{self, BufRead, Write};
 
-fn format_response(response: &Response) -> &'static str {
-    match response {
-        Response::Ok => "OK",
-        Response::Nil => "(nil)",
-        Response::Bye => "bye",
-        Response::Value(_) => "",
-        Response::Document(_) | Response::SearchResults(_) | Response::RankedSearchResults(_) => "",
+pub(crate) enum SqlTxStep {
+    Ok(&'static str),
+    Err(&'static str),
+    ExecuteSingle,
+    ExecuteCommit(Vec<String>),
+}
+
+pub(crate) fn trim_sql_line(line: &str) -> &str {
+    line.trim().trim_end_matches(';').trim()
+}
+
+pub(crate) fn is_exit_command(trimmed: &str) -> bool {
+    trimmed.eq_ignore_ascii_case("exit") || trimmed.eq_ignore_ascii_case("quit")
+}
+
+pub(crate) fn step_sql_tx(tx_buffer: &mut Option<Vec<String>>, trimmed: &str) -> SqlTxStep {
+    let control = match parse_sql_batch(trimmed) {
+        Ok(stmts) if stmts.len() == 1 => match stmts[0] {
+            SqlStatement::Begin => Some(SqlStatement::Begin),
+            SqlStatement::Commit => Some(SqlStatement::Commit),
+            SqlStatement::Rollback => Some(SqlStatement::Rollback),
+            _ => None,
+        },
+        _ => None,
+    };
+
+    match control {
+        Some(SqlStatement::Begin) => {
+            if tx_buffer.is_some() {
+                SqlTxStep::Err("transaction already in progress")
+            } else {
+                *tx_buffer = Some(Vec::new());
+                SqlTxStep::Ok("OK (BEGIN)")
+            }
+        }
+        Some(SqlStatement::Rollback) => {
+            if tx_buffer.take().is_some() {
+                SqlTxStep::Ok("OK (ROLLBACK)")
+            } else {
+                SqlTxStep::Err("no transaction in progress")
+            }
+        }
+        Some(SqlStatement::Commit) => match tx_buffer.take() {
+            None => SqlTxStep::Err("no transaction in progress"),
+            Some(stmts) if stmts.is_empty() => SqlTxStep::Ok("OK (COMMIT)"),
+            Some(stmts) => SqlTxStep::ExecuteCommit(stmts),
+        },
+        _ => {
+            if let Some(buffer) = tx_buffer.as_mut() {
+                buffer.push(trimmed.to_string());
+                SqlTxStep::Ok("QUEUED")
+            } else {
+                SqlTxStep::ExecuteSingle
+            }
+        }
+    }
+}
+
+fn read_prompt_line(
+    stdin: &mut io::StdinLock<'_>,
+    stdout: &mut io::Stdout,
+    prompt: &str,
+    line: &mut String,
+) -> io::Result<bool> {
+    write!(stdout, "{prompt}")?;
+    stdout.flush()?;
+    line.clear();
+    Ok(stdin.read_line(line)? > 0)
+}
+
+fn write_command_outcome(
+    stdout: &mut io::Stdout,
+    outcome: Result<Response, DBError>,
+) -> io::Result<bool> {
+    match outcome {
+        Ok(response) => {
+            writeln!(stdout, "{}", format_command_response(&response))?;
+            Ok(response == Response::Bye)
+        }
+        Err(err) => {
+            writeln!(stdout, "ERR {err}")?;
+            Ok(false)
+        }
+    }
+}
+
+fn format_hits<T>(hits: &[T], fmt: impl Fn(&T) -> String) -> String {
+    if hits.is_empty() {
+        "(no results)".to_string()
+    } else {
+        hits.iter().map(fmt).collect::<Vec<_>>().join("\n")
     }
 }
 
@@ -26,46 +111,24 @@ pub fn run_repl<E: KVEngine>(engine: &mut E) -> io::Result<()> {
     let mut stdin_lock = stdin.lock();
     let mut stdout = io::stdout();
     let mut line = String::new();
-
     writeln!(
         stdout,
         "wasm-kv CLI REPL (SET/GET/DELETE/BATCH). Type EXIT to quit."
     )?;
-
-    loop {
-        write!(stdout, "> ")?;
-        stdout.flush()?;
-
-        line.clear();
-        let bytes_read = stdin_lock.read_line(&mut line)?;
-        if bytes_read == 0 {
-            break;
-        }
-
+    while read_prompt_line(&mut stdin_lock, &mut stdout, "> ", &mut line)? {
         match parse_command(&line) {
-            Ok(command) => match execute_command(engine, command) {
-                Ok(Response::Value(value)) => writeln!(stdout, "{value}")?,
-                Ok(response) => {
-                    writeln!(stdout, "{}", format_response(&response))?;
-                    if response == Response::Bye {
-                        break;
-                    }
+            Ok(command) => {
+                if write_command_outcome(&mut stdout, execute_command(engine, command))? {
+                    break;
                 }
-                Err(err) => writeln!(stdout, "ERR {err}")?,
-            },
-            Err(ParseError::Empty) => continue,
-            Err(ParseError::UnknownCommand(command)) => {
-                writeln!(stdout, "ERR unknown command: {command}")?
             }
-            Err(ParseError::InvalidArity { expected, .. }) => {
-                writeln!(stdout, "ERR usage: {expected}")?
-            }
-            Err(ParseError::UnterminatedQuotedValue) => {
-                writeln!(stdout, "ERR unterminated quoted value")?
+            Err(err) => {
+                if let Some(message) = format_parse_error(&err) {
+                    writeln!(stdout, "ERR {message}")?;
+                }
             }
         }
     }
-
     Ok(())
 }
 
@@ -74,45 +137,25 @@ pub async fn run_repl_async<E: FtsCommandEngine>(engine: &mut E) -> io::Result<(
     let mut stdin_lock = stdin.lock();
     let mut stdout = io::stdout();
     let mut line = String::new();
-
     writeln!(
         stdout,
         "wasm-kv CLI REPL (SET/GET/DELETE/BATCH/DOC/FTS). Type EXIT to quit."
     )?;
-
-    loop {
-        write!(stdout, "> ")?;
-        stdout.flush()?;
-
-        line.clear();
-        let bytes_read = stdin_lock.read_line(&mut line)?;
-        if bytes_read == 0 {
-            break;
-        }
-
+    while read_prompt_line(&mut stdin_lock, &mut stdout, "> ", &mut line)? {
         match parse_command(&line) {
-            Ok(command) => match execute_command_async(engine, command).await {
-                Ok(response) => {
-                    writeln!(stdout, "{}", format_command_response(&response))?;
-                    if response == Response::Bye {
-                        break;
-                    }
+            Ok(command) => {
+                if write_command_outcome(&mut stdout, execute_command_async(engine, command).await)?
+                {
+                    break;
                 }
-                Err(err) => writeln!(stdout, "ERR {err}")?,
-            },
-            Err(ParseError::Empty) => continue,
-            Err(ParseError::UnknownCommand(command)) => {
-                writeln!(stdout, "ERR unknown command: {command}")?
             }
-            Err(ParseError::InvalidArity { expected, .. }) => {
-                writeln!(stdout, "ERR usage: {expected}")?
-            }
-            Err(ParseError::UnterminatedQuotedValue) => {
-                writeln!(stdout, "ERR unterminated quoted value")?
+            Err(err) => {
+                if let Some(message) = format_parse_error(&err) {
+                    writeln!(stdout, "ERR {message}")?;
+                }
             }
         }
     }
-
     Ok(())
 }
 
@@ -138,45 +181,28 @@ fn format_sql_value(value: &SqlValue) -> String {
 
 pub(crate) fn format_command_response(response: &Response) -> String {
     match response {
+        Response::Ok => "OK".to_string(),
+        Response::Nil | Response::Document(None) => "(nil)".to_string(),
+        Response::Bye => "bye".to_string(),
         Response::Value(value) => value.clone(),
         Response::Document(Some(document)) => {
             String::from_utf8_lossy(document).escape_default().to_string()
         }
-        Response::Document(None) => "(nil)".to_string(),
-        Response::SearchResults(hits) => {
-            if hits.is_empty() {
-                "(no results)".to_string()
-            } else {
-                hits.iter()
-                    .map(|hit| {
-                        format!(
-                            "{}\t{}",
-                            hit.id.as_str().escape_default(),
-                            String::from_utf8_lossy(&hit.document).escape_default()
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }
-        }
-        Response::RankedSearchResults(hits) => {
-            if hits.is_empty() {
-                "(no results)".to_string()
-            } else {
-                hits.iter()
-                    .map(|hit| {
-                        format!(
-                            "{:.6}\t{}\t{}",
-                            hit.score,
-                            hit.id.as_str().escape_default(),
-                            String::from_utf8_lossy(&hit.document).escape_default()
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }
-        }
-        other => format_response(other).to_string(),
+        Response::SearchResults(hits) => format_hits(hits, |hit| {
+            format!(
+                "{}\t{}",
+                hit.id.as_str().escape_default(),
+                String::from_utf8_lossy(&hit.document).escape_default()
+            )
+        }),
+        Response::RankedSearchResults(hits) => format_hits(hits, |hit| {
+            format!(
+                "{:.6}\t{}\t{}",
+                hit.score,
+                hit.id.as_str().escape_default(),
+                String::from_utf8_lossy(&hit.document).escape_default()
+            )
+        }),
     }
 }
 
@@ -234,34 +260,21 @@ pub fn run_sql_repl(db: &SqlDatabase) -> io::Result<()> {
     let mut stdin_lock = stdin.lock();
     let mut stdout = io::stdout();
     let mut line = String::new();
-
     writeln!(stdout, "ceredb SQL REPL. Type EXIT to quit.")?;
-
-    loop {
-        write!(stdout, "sql> ")?;
-        stdout.flush()?;
-
-        line.clear();
-        let bytes_read = stdin_lock.read_line(&mut line)?;
-        if bytes_read == 0 {
-            break;
-        }
-
-        let trimmed = line.trim().trim_end_matches(';').trim();
+    while read_prompt_line(&mut stdin_lock, &mut stdout, "sql> ", &mut line)? {
+        let trimmed = trim_sql_line(&line);
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.eq_ignore_ascii_case("exit") || trimmed.eq_ignore_ascii_case("quit") {
+        if is_exit_command(trimmed) {
             writeln!(stdout, "bye")?;
             break;
         }
-
         match db.execute(trimmed) {
             Ok(result) => writeln!(stdout, "{}", format_sql_result(result))?,
             Err(err) => writeln!(stdout, "ERR {err}")?,
         }
     }
-
     Ok(())
 }
 
@@ -271,89 +284,42 @@ pub async fn run_raft_sql_repl(db: &RaftSqlDatabase) -> io::Result<()> {
     let mut stdout = io::stdout();
     let mut line = String::new();
     let mut tx_buffer: Option<Vec<String>> = None;
-
     writeln!(
         stdout,
         "ceredb Raft SQL REPL (BEGIN/COMMIT/ROLLBACK). Type EXIT to quit."
     )?;
-
     loop {
-        if tx_buffer.is_some() {
-            write!(stdout, "raft-sql*> ")?;
+        let prompt = if tx_buffer.is_some() {
+            "raft-sql*> "
         } else {
-            write!(stdout, "raft-sql> ")?;
-        }
-        stdout.flush()?;
-
-        line.clear();
-        let bytes_read = stdin_lock.read_line(&mut line)?;
-        if bytes_read == 0 {
+            "raft-sql> "
+        };
+        if !read_prompt_line(&mut stdin_lock, &mut stdout, prompt, &mut line)? {
             break;
         }
-
-        let trimmed = line.trim().trim_end_matches(';').trim();
+        let trimmed = trim_sql_line(&line);
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.eq_ignore_ascii_case("exit") || trimmed.eq_ignore_ascii_case("quit") {
+        if is_exit_command(trimmed) {
             writeln!(stdout, "bye")?;
             break;
         }
-
-        let control = match parse_sql_batch(trimmed) {
-            Ok(stmts) if stmts.len() == 1 => match stmts[0] {
-                SqlStatement::Begin => Some(SqlStatement::Begin),
-                SqlStatement::Commit => Some(SqlStatement::Commit),
-                SqlStatement::Rollback => Some(SqlStatement::Rollback),
-                _ => None,
-            },
-            _ => None,
-        };
-
-        match control {
-            Some(SqlStatement::Begin) => {
-                if tx_buffer.is_some() {
-                    writeln!(stdout, "ERR transaction already in progress")?;
-                } else {
-                    tx_buffer = Some(Vec::new());
-                    writeln!(stdout, "OK (BEGIN)")?;
-                }
-            }
-            Some(SqlStatement::Rollback) => {
-                if tx_buffer.take().is_some() {
-                    writeln!(stdout, "OK (ROLLBACK)")?;
-                } else {
-                    writeln!(stdout, "ERR no transaction in progress")?;
-                }
-            }
-            Some(SqlStatement::Commit) => {
-                let Some(stmts) = tx_buffer.take() else {
-                    writeln!(stdout, "ERR no transaction in progress")?;
-                    continue;
-                };
-                if stmts.is_empty() {
-                    writeln!(stdout, "OK (COMMIT)")?;
-                    continue;
-                }
+        match step_sql_tx(&mut tx_buffer, trimmed) {
+            SqlTxStep::Ok(message) => writeln!(stdout, "{message}")?,
+            SqlTxStep::Err(message) => writeln!(stdout, "ERR {message}")?,
+            SqlTxStep::ExecuteCommit(stmts) => {
                 let refs: Vec<&str> = stmts.iter().map(String::as_str).collect();
                 match db.execute_transaction_async(&refs).await {
                     Ok(results) => writeln!(stdout, "{}", format_sql_results(results))?,
                     Err(err) => writeln!(stdout, "ERR {err}")?,
                 }
             }
-            _ => {
-                if let Some(buffer) = tx_buffer.as_mut() {
-                    buffer.push(trimmed.to_string());
-                    writeln!(stdout, "QUEUED")?;
-                } else {
-                    match db.execute_async(trimmed).await {
-                        Ok(result) => writeln!(stdout, "{}", format_sql_result(result))?,
-                        Err(err) => writeln!(stdout, "ERR {err}")?,
-                    }
-                }
-            }
+            SqlTxStep::ExecuteSingle => match db.execute_async(trimmed).await {
+                Ok(result) => writeln!(stdout, "{}", format_sql_result(result))?,
+                Err(err) => writeln!(stdout, "ERR {err}")?,
+            },
         }
     }
-
     Ok(())
 }

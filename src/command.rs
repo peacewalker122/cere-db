@@ -103,165 +103,133 @@ pub enum ParseError {
     },
 }
 
+fn invalid_arity(command: impl Into<String>, expected: &'static str) -> ParseError {
+    ParseError::InvalidArity {
+        command: command.into(),
+        expected,
+    }
+}
+
+fn fts_query(mode: &str, text: String) -> Option<FtsQuery> {
+    match mode.to_uppercase().as_str() {
+        "AND" => Some(FtsQuery::And(vec![text])),
+        "OR" => Some(FtsQuery::Or(vec![text])),
+        _ => None,
+    }
+}
+
+fn get_response(value: Option<std::borrow::Cow<'_, Vec<u8>>>) -> Response {
+    match value {
+        Some(value) => Response::Value(String::from_utf8_lossy(&value).to_string()),
+        None => Response::Nil,
+    }
+}
+
+pub(crate) fn format_parse_error(err: &ParseError) -> Option<String> {
+    match err {
+        ParseError::Empty => None,
+        ParseError::UnknownCommand(cmd) => Some(format!("unknown command: {cmd}")),
+        ParseError::InvalidArity { expected, .. } => Some(format!("usage: {expected}")),
+        ParseError::UnterminatedQuotedValue => Some("unterminated quoted value".to_string()),
+    }
+}
+
 pub fn parse_command(input: &str) -> Result<Command, ParseError> {
     let tokens = tokenize(input)?;
-    if tokens.is_empty() {
+    let Some(first) = tokens.first() else {
         return Err(ParseError::Empty);
-    }
+    };
 
-    let keyword = tokens[0].to_uppercase();
+    let keyword = first.to_uppercase();
+    let args = &tokens[1..];
     match keyword.as_str() {
-        "SET" => {
-            if tokens.len() != 3 {
-                return Err(ParseError::InvalidArity {
-                    command: "SET".to_string(),
-                    expected: "SET <key> <value>",
-                });
-            }
-            Ok(Command::Set {
-                key: tokens[1].clone(),
-                value: tokens[2].clone(),
-            })
-        }
-        "GET" => {
-            if tokens.len() != 2 {
-                return Err(ParseError::InvalidArity {
-                    command: "GET".to_string(),
-                    expected: "GET <key>",
-                });
-            }
-            Ok(Command::Get {
-                key: tokens[1].clone(),
-            })
-        }
-        "DELETE" | "DEL" => {
-            if tokens.len() != 2 {
-                return Err(ParseError::InvalidArity {
-                    command: keyword,
-                    expected: "DELETE <key> (or DEL <key>)",
-                });
-            }
-            Ok(Command::Delete {
-                key: tokens[1].clone(),
-            })
-        }
+        "SET" => match args {
+            [key, value] => Ok(Command::Set {
+                key: key.clone(),
+                value: value.clone(),
+            }),
+            _ => Err(invalid_arity("SET", "SET <key> <value>")),
+        },
+        "GET" => match args {
+            [key] => Ok(Command::Get { key: key.clone() }),
+            _ => Err(invalid_arity("GET", "GET <key>")),
+        },
+        "DELETE" | "DEL" => match args {
+            [key] => Ok(Command::Delete { key: key.clone() }),
+            _ => Err(invalid_arity(keyword, "DELETE <key> (or DEL <key>)")),
+        },
         "BATCH" => {
-            if tokens.len() < 3 {
-                return Err(ParseError::InvalidArity {
-                    command: "BATCH".to_string(),
-                    expected: "BATCH SET <key> <value> [DELETE <key> ...]",
-                });
-            }
+            const EXPECTED: &str = "BATCH SET <key> <value> [DELETE <key> ...]";
             let mut operations = Vec::new();
-            let mut index = 1;
-            while index < tokens.len() {
-                match tokens[index].to_uppercase().as_str() {
-                    "SET" if index + 2 < tokens.len() => {
+            let mut rest = args;
+            while !rest.is_empty() {
+                let op = rest[0].to_uppercase();
+                match (op.as_str(), rest) {
+                    ("SET", [_, key, value, tail @ ..]) => {
                         operations.push(BatchOperation::Put {
-                            key: tokens[index + 1].as_bytes().to_vec(),
-                            value: tokens[index + 2].as_bytes().to_vec(),
+                            key: key.as_bytes().to_vec(),
+                            value: value.as_bytes().to_vec(),
                         });
-                        index += 3;
+                        rest = tail;
                     }
-                    "DELETE" if index + 1 < tokens.len() => {
+                    ("DELETE", [_, key, tail @ ..]) => {
                         operations.push(BatchOperation::Delete {
-                            key: tokens[index + 1].as_bytes().to_vec(),
+                            key: key.as_bytes().to_vec(),
                         });
-                        index += 2;
+                        rest = tail;
                     }
-                    "SET" | "DELETE" => {
-                        return Err(ParseError::InvalidArity {
-                            command: "BATCH".to_string(),
-                            expected: "BATCH SET <key> <value> [DELETE <key> ...]",
-                        });
-                    }
-                    _ => {
-                        return Err(ParseError::InvalidArity {
-                            command: "BATCH".to_string(),
-                            expected: "BATCH SET <key> <value> [DELETE <key> ...]",
-                        });
-                    }
+                    _ => return Err(invalid_arity("BATCH", EXPECTED)),
                 }
             }
             if operations.is_empty() {
-                return Err(ParseError::InvalidArity {
-                    command: "BATCH".to_string(),
-                    expected: "BATCH SET <key> <value> [DELETE <key> ...]",
-                });
+                return Err(invalid_arity("BATCH", EXPECTED));
             }
             Ok(Command::Batch { operations })
         }
-        "DOC" => match tokens.get(1).map(|token| token.to_uppercase()).as_deref() {
-            Some("PUT") if tokens.len() == 4 => Ok(Command::DocumentPut {
-                id: tokens[2].clone(),
-                text: tokens[3].clone(),
+        "DOC" => match args {
+            [sub, id, text] if sub.eq_ignore_ascii_case("PUT") => Ok(Command::DocumentPut {
+                id: id.clone(),
+                text: text.clone(),
             }),
-            Some("GET") if tokens.len() == 3 => Ok(Command::DocumentGet {
-                id: tokens[2].clone(),
-            }),
-            Some("DELETE") if tokens.len() == 3 => Ok(Command::DocumentDelete {
-                id: tokens[2].clone(),
-            }),
-            Some("PUT") => Err(ParseError::InvalidArity {
-                command: "DOC PUT".into(),
-                expected: "DOC PUT <id> <text>",
-            }),
-            Some("GET") => Err(ParseError::InvalidArity {
-                command: "DOC GET".into(),
-                expected: "DOC GET <id>",
-            }),
-            Some("DELETE") => Err(ParseError::InvalidArity {
-                command: "DOC DELETE".into(),
-                expected: "DOC DELETE <id>",
-            }),
-            _ => Err(ParseError::InvalidArity {
-                command: "DOC".into(),
-                expected: "DOC PUT <id> <text>, DOC GET <id>, or DOC DELETE <id>",
-            }),
+            [sub, id] if sub.eq_ignore_ascii_case("GET") => {
+                Ok(Command::DocumentGet { id: id.clone() })
+            }
+            [sub, id] if sub.eq_ignore_ascii_case("DELETE") => {
+                Ok(Command::DocumentDelete { id: id.clone() })
+            }
+            [sub, ..] if sub.eq_ignore_ascii_case("PUT") => {
+                Err(invalid_arity("DOC PUT", "DOC PUT <id> <text>"))
+            }
+            [sub, ..] if sub.eq_ignore_ascii_case("GET") => {
+                Err(invalid_arity("DOC GET", "DOC GET <id>"))
+            }
+            [sub, ..] if sub.eq_ignore_ascii_case("DELETE") => {
+                Err(invalid_arity("DOC DELETE", "DOC DELETE <id>"))
+            }
+            _ => Err(invalid_arity(
+                "DOC",
+                "DOC PUT <id> <text>, DOC GET <id>, or DOC DELETE <id>",
+            )),
         },
-        "FTS" => {
-            let query_kind = tokens.get(1).map(|token| token.to_uppercase());
-            if query_kind.as_deref() == Some("RANK") {
-                if tokens.len() != 4 {
-                    return Err(ParseError::InvalidArity {
-                        command: "FTS RANK".into(),
-                        expected: "FTS RANK AND <query> or FTS RANK OR <query>",
-                    });
-                }
-                let query = match tokens[2].to_uppercase().as_str() {
-                    "AND" => FtsQuery::And(vec![tokens[3].clone()]),
-                    "OR" => FtsQuery::Or(vec![tokens[3].clone()]),
-                    _ => {
-                        return Err(ParseError::InvalidArity {
-                            command: "FTS RANK".into(),
-                            expected: "FTS RANK AND <query> or FTS RANK OR <query>",
-                        });
-                    }
-                };
-                return Ok(Command::RankedSearch { query });
+        "FTS" => match args {
+            [sub, mode, query] if sub.eq_ignore_ascii_case("RANK") => {
+                fts_query(mode, query.clone())
+                    .map(|query| Command::RankedSearch { query })
+                    .ok_or_else(|| {
+                        invalid_arity("FTS RANK", "FTS RANK AND <query> or FTS RANK OR <query>")
+                    })
             }
-            if tokens.len() < 3 {
-                return Err(ParseError::InvalidArity {
-                    command: "FTS".into(),
-                    expected: "FTS AND <query> or FTS OR <query>",
-                });
-            }
-            let text = tokens[2..].join(" ");
-            match query_kind.as_deref() {
-                Some("AND") => Ok(Command::Search {
-                    query: FtsQuery::And(vec![text]),
-                }),
-                Some("OR") => Ok(Command::Search {
-                    query: FtsQuery::Or(vec![text]),
-                }),
-                _ => Err(ParseError::InvalidArity {
-                    command: "FTS".into(),
-                    expected: "FTS AND <query> or FTS OR <query>",
-                }),
-            }
-        }
+            [sub, ..] if sub.eq_ignore_ascii_case("RANK") => Err(invalid_arity(
+                "FTS RANK",
+                "FTS RANK AND <query> or FTS RANK OR <query>",
+            )),
+            [mode, rest @ ..] if !rest.is_empty() => fts_query(mode, rest.join(" "))
+                .map(|query| Command::Search { query })
+                .ok_or_else(|| invalid_arity("FTS", "FTS AND <query> or FTS OR <query>")),
+            _ => Err(invalid_arity("FTS", "FTS AND <query> or FTS OR <query>")),
+        },
         "EXIT" | "QUIT" => Ok(Command::Exit),
-        _ => Err(ParseError::UnknownCommand(tokens[0].clone())),
+        _ => Err(ParseError::UnknownCommand(first.clone())),
     }
 }
 
@@ -271,10 +239,7 @@ pub fn execute_command<E: KVEngine>(engine: &mut E, command: Command) -> Result<
             engine.put(key.into_bytes(), value.into_bytes())?;
             Ok(Response::Ok)
         }
-        Command::Get { key } => match engine.get(key.as_bytes())? {
-            Some(value) => Ok(Response::Value(String::from_utf8_lossy(&value).to_string())),
-            None => Ok(Response::Nil),
-        },
+        Command::Get { key } => Ok(get_response(engine.get(key.as_bytes())?)),
         Command::Delete { key } => {
             engine.delete(key.into_bytes())?;
             Ok(Response::Ok)
@@ -301,10 +266,7 @@ pub async fn execute_command_async<E: FtsCommandEngine>(
             engine.put(key.into_bytes(), value.into_bytes()).await?;
             Ok(Response::Ok)
         }
-        Command::Get { key } => match engine.get(key.as_bytes()).await? {
-            Some(value) => Ok(Response::Value(String::from_utf8_lossy(&value).to_string())),
-            None => Ok(Response::Nil),
-        },
+        Command::Get { key } => Ok(get_response(engine.get(key.as_bytes()).await?)),
         Command::Delete { key } => {
             engine.delete(key.into_bytes()).await?;
             Ok(Response::Ok)
@@ -341,7 +303,6 @@ fn tokenize(input: &str) -> Result<Vec<String>, ParseError> {
     let mut current = String::new();
     let mut quote_char: Option<char> = None;
     let mut escape = false;
-    let mut started_quote = false;
 
     for ch in input.trim().chars() {
         if let Some(active_quote) = quote_char {
@@ -350,14 +311,11 @@ fn tokenize(input: &str) -> Result<Vec<String>, ParseError> {
                 escape = false;
                 continue;
             }
-
             match ch {
                 '\\' => escape = true,
                 c if c == active_quote => {
                     quote_char = None;
-                    tokens.push(current.clone());
-                    current.clear();
-                    started_quote = false;
+                    tokens.push(std::mem::take(&mut current));
                 }
                 _ => current.push(ch),
             }
@@ -367,30 +325,25 @@ fn tokenize(input: &str) -> Result<Vec<String>, ParseError> {
         match ch {
             '"' | '\'' => {
                 if !current.is_empty() {
-                    tokens.push(current.clone());
-                    current.clear();
+                    tokens.push(std::mem::take(&mut current));
                 }
                 quote_char = Some(ch);
-                started_quote = true;
             }
             c if c.is_whitespace() => {
                 if !current.is_empty() {
-                    tokens.push(current.clone());
-                    current.clear();
+                    tokens.push(std::mem::take(&mut current));
                 }
             }
             _ => current.push(ch),
         }
     }
 
-    if quote_char.is_some() || escape || started_quote {
+    if quote_char.is_some() || escape {
         return Err(ParseError::UnterminatedQuotedValue);
     }
-
     if !current.is_empty() {
         tokens.push(current);
     }
-
     Ok(tokens)
 }
 
@@ -438,51 +391,26 @@ mod tests {
 
     impl AsyncKVEngine for MockKV {
         async fn get(&self, key: &[u8]) -> Result<Option<Cow<'_, Vec<u8>>>, DBError> {
-            Ok(self.data.get(key).map(Cow::Borrowed))
+            KVEngine::get(self, key)
         }
 
         async fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), DBError> {
-            self.puts += 1;
-            self.data.insert(key, value);
-            Ok(())
+            KVEngine::put(self, key, value)
         }
 
         async fn delete(&mut self, key: Vec<u8>) -> Result<(), DBError> {
-            self.deletes += 1;
-            self.data.remove(&key);
-            Ok(())
+            KVEngine::delete(self, key)
         }
 
         async fn write_batch(&mut self, operations: Vec<BatchOperation>) -> Result<(), DBError> {
-            if self.fail_batch {
-                return Err(DBError::StorageError("batch failed".into()));
-            }
-            self.batches.push(operations);
-            Ok(())
+            KVEngine::write_batch(self, operations)
         }
 
         async fn scan(
             &self,
-            range: impl RangeBounds<Vec<u8>> + Send,
+            _range: impl RangeBounds<Vec<u8>> + Send,
         ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, DBError> {
-            use std::ops::Bound;
-            let mut results = Vec::new();
-            for (key, value) in &self.data {
-                let in_range = match range.start_bound() {
-                    Bound::Included(start) => key.as_slice() >= start.as_slice(),
-                    Bound::Excluded(start) => key.as_slice() > start.as_slice(),
-                    Bound::Unbounded => true,
-                } && match range.end_bound() {
-                    Bound::Included(end) => key.as_slice() <= end.as_slice(),
-                    Bound::Excluded(end) => key.as_slice() < end.as_slice(),
-                    Bound::Unbounded => true,
-                };
-                if in_range {
-                    results.push((key.clone(), value.clone()));
-                }
-            }
-            results.sort_by(|a, b| a.0.cmp(&b.0));
-            Ok(results)
+            Ok(Vec::new())
         }
     }
 
@@ -517,16 +445,16 @@ mod tests {
     }
 
     impl AsyncKVEngine for DefaultBatchKV {
-        async fn get(&self, _key: &[u8]) -> Result<Option<Cow<'_, Vec<u8>>>, DBError> {
-            Ok(None)
+        async fn get(&self, key: &[u8]) -> Result<Option<Cow<'_, Vec<u8>>>, DBError> {
+            KVEngine::get(self, key)
         }
 
-        async fn put(&mut self, _key: Vec<u8>, _value: Vec<u8>) -> Result<(), DBError> {
-            Ok(())
+        async fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), DBError> {
+            KVEngine::put(self, key, value)
         }
 
-        async fn delete(&mut self, _key: Vec<u8>) -> Result<(), DBError> {
-            Ok(())
+        async fn delete(&mut self, key: Vec<u8>) -> Result<(), DBError> {
+            KVEngine::delete(self, key)
         }
 
         async fn scan(
@@ -539,215 +467,184 @@ mod tests {
 
     impl FtsCommandEngine for DefaultBatchKV {}
 
-    #[test]
-    fn parse_set_command() {
-        let parsed = parse_command("SET key value");
-        assert_eq!(
-            parsed,
-            Ok(Command::Set {
-                key: "key".to_string(),
-                value: "value".to_string()
-            })
-        );
+    fn sample_batch_operations() -> Vec<BatchOperation> {
+        vec![
+            BatchOperation::Put {
+                key: b"a".to_vec(),
+                value: b"1".to_vec(),
+            },
+            BatchOperation::Delete { key: b"b".to_vec() },
+            BatchOperation::Put {
+                key: b"a".to_vec(),
+                value: b"2".to_vec(),
+            },
+        ]
     }
 
-    #[test]
-    fn parse_set_with_quoted_value() {
-        let parsed = parse_command("SET key \"value with spaces\"");
-        assert_eq!(
-            parsed,
-            Ok(Command::Set {
-                key: "key".to_string(),
-                value: "value with spaces".to_string()
-            })
-        );
+    fn set_cmd(key: &str, value: &str) -> Command {
+        Command::Set {
+            key: key.to_string(),
+            value: value.to_string(),
+        }
     }
 
-    #[test]
-    fn parse_set_with_single_quoted_value() {
-        let parsed = parse_command("SET key 'value with spaces'");
-        assert_eq!(
-            parsed,
-            Ok(Command::Set {
-                key: "key".to_string(),
-                value: "value with spaces".to_string()
-            })
-        );
+    fn get_cmd(key: &str) -> Command {
+        Command::Get {
+            key: key.to_string(),
+        }
     }
 
-    #[test]
-    fn parse_set_with_empty_quoted_value() {
-        let parsed = parse_command("SET key \"\"");
-        assert_eq!(
-            parsed,
-            Ok(Command::Set {
-                key: "key".to_string(),
-                value: "".to_string()
-            })
-        );
+    fn delete_cmd(key: &str) -> Command {
+        Command::Delete {
+            key: key.to_string(),
+        }
     }
 
-    #[test]
-    fn parse_set_with_escaped_quote_in_value() {
-        let parsed = parse_command("SET key \"value \\\"quoted\\\"\"");
-        assert_eq!(
-            parsed,
-            Ok(Command::Set {
-                key: "key".to_string(),
-                value: "value \"quoted\"".to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn parse_unterminated_quote() {
-        let parsed = parse_command("SET key \"unterminated");
-        assert_eq!(parsed, Err(ParseError::UnterminatedQuotedValue));
-    }
-
-    #[test]
-    fn parse_get_command() {
-        let parsed = parse_command("GET key");
-        assert_eq!(
-            parsed,
-            Ok(Command::Get {
-                key: "key".to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn parse_delete_command() {
-        let parsed = parse_command("DELETE key");
-        assert_eq!(
-            parsed,
-            Ok(Command::Delete {
-                key: "key".to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn parse_batch_preserves_order_and_quotes() {
-        assert_eq!(
-            parse_command("BATCH SET \"key one\" \"value one\" DELETE old SET x y"),
-            Ok(Command::Batch {
-                operations: vec![
-                    BatchOperation::Put {
-                        key: b"key one".to_vec(),
-                        value: b"value one".to_vec()
-                    },
-                    BatchOperation::Delete {
-                        key: b"old".to_vec()
-                    },
-                    BatchOperation::Put {
-                        key: b"x".to_vec(),
-                        value: b"y".to_vec()
-                    },
-                ],
-            })
-        );
-    }
-
-    #[test]
-    fn parse_batch_rejects_malformed_tail() {
+    fn assert_unsupported_batch(result: Result<Response, DBError>) {
         assert!(matches!(
-            parse_command("BATCH SET valid value DELETE"),
-            Err(ParseError::InvalidArity { command, .. }) if command == "BATCH"
+            result,
+            Err(DBError::StorageError(message)) if message == "atomic batches are unsupported by this engine"
         ));
     }
 
-    #[test]
-    fn malformed_batch_tail_is_rejected_before_dispatch() {
-        let kv = MockKV::default();
-        let parsed = parse_command("BATCH SET valid value DELETE");
-        assert!(parsed.is_err());
-        assert!(kv.batches.is_empty());
-        assert!(kv.data.is_empty());
+    fn assert_batch_dispatch_state(kv: &MockKV, expected: Vec<BatchOperation>) {
+        assert_eq!(kv.batches, vec![expected]);
         assert_eq!((kv.puts, kv.deletes), (0, 0));
     }
 
     #[test]
-    fn parse_batch_accepts_single_delete() {
-        assert_eq!(
-            parse_command("BATCH DELETE old"),
-            Ok(Command::Batch {
-                operations: vec![BatchOperation::Delete {
-                    key: b"old".to_vec(),
-                }],
-            })
-        );
+    fn parse_kv_and_batch_commands() {
+        let cases = [
+            ("SET key value", set_cmd("key", "value")),
+            (
+                "SET key \"value with spaces\"",
+                set_cmd("key", "value with spaces"),
+            ),
+            (
+                "SET key 'value with spaces'",
+                set_cmd("key", "value with spaces"),
+            ),
+            ("SET key \"\"", set_cmd("key", "")),
+            (
+                "SET key \"value \\\"quoted\\\"\"",
+                set_cmd("key", "value \"quoted\""),
+            ),
+            ("GET key", get_cmd("key")),
+            ("DELETE key", delete_cmd("key")),
+            ("del key", delete_cmd("key")),
+            ("set key value", set_cmd("key", "value")),
+            ("get key", get_cmd("key")),
+            ("delete key", delete_cmd("key")),
+            (
+                "BATCH SET \"key one\" \"value one\" DELETE old SET x y",
+                Command::Batch {
+                    operations: vec![
+                        BatchOperation::Put {
+                            key: b"key one".to_vec(),
+                            value: b"value one".to_vec(),
+                        },
+                        BatchOperation::Delete {
+                            key: b"old".to_vec(),
+                        },
+                        BatchOperation::Put {
+                            key: b"x".to_vec(),
+                            value: b"y".to_vec(),
+                        },
+                    ],
+                },
+            ),
+            (
+                "BATCH DELETE old",
+                Command::Batch {
+                    operations: vec![BatchOperation::Delete {
+                        key: b"old".to_vec(),
+                    }],
+                },
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(parse_command(input), Ok(expected), "input: {input}");
+        }
     }
 
     #[test]
-    fn parse_del_shorthand_command() {
-        let parsed = parse_command("del key");
-        assert_eq!(
-            parsed,
-            Ok(Command::Delete {
-                key: "key".to_string()
-            })
-        );
+    fn parse_doc_and_fts_commands() {
+        let cases = [
+            (
+                "DOC PUT doc-1 \"a text document\"",
+                Command::DocumentPut {
+                    id: "doc-1".into(),
+                    text: "a text document".into(),
+                },
+            ),
+            (
+                "DOC GET doc-1",
+                Command::DocumentGet { id: "doc-1".into() },
+            ),
+            (
+                "DOC DELETE doc-1",
+                Command::DocumentDelete { id: "doc-1".into() },
+            ),
+            (
+                "FTS AND \"a text\"",
+                Command::Search {
+                    query: FtsQuery::And(vec!["a text".into()]),
+                },
+            ),
+            (
+                "FTS OR word another",
+                Command::Search {
+                    query: FtsQuery::Or(vec!["word another".into()]),
+                },
+            ),
+            (
+                "FTS RANK AND \"café 東京\"",
+                Command::RankedSearch {
+                    query: FtsQuery::And(vec!["café 東京".into()]),
+                },
+            ),
+            (
+                "FTS RANK OR \"café 東京\"",
+                Command::RankedSearch {
+                    query: FtsQuery::Or(vec!["café 東京".into()]),
+                },
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(parse_command(input), Ok(expected), "input: {input}");
+        }
     }
 
     #[test]
-    fn parse_document_and_search_commands_with_quoted_text() {
+    fn parse_errors_and_malformed_inputs() {
         assert_eq!(
-            parse_command("DOC PUT doc-1 \"a text document\""),
-            Ok(Command::DocumentPut {
-                id: "doc-1".into(),
-                text: "a text document".into()
-            })
+            parse_command("SET key \"unterminated"),
+            Err(ParseError::UnterminatedQuotedValue)
         );
         assert_eq!(
-            parse_command("DOC GET doc-1"),
-            Ok(Command::DocumentGet { id: "doc-1".into() })
+            parse_command("SET only_key"),
+            Err(invalid_arity("SET", "SET <key> <value>"))
         );
-        assert_eq!(
-            parse_command("DOC DELETE doc-1"),
-            Ok(Command::DocumentDelete { id: "doc-1".into() })
-        );
-        assert_eq!(
-            parse_command("FTS AND \"a text\""),
-            Ok(Command::Search {
-                query: FtsQuery::And(vec!["a text".into()])
-            })
-        );
-        assert_eq!(
-            parse_command("FTS OR word another"),
-            Ok(Command::Search {
-                query: FtsQuery::Or(vec!["word another".into()])
-            })
-        );
+        let kv = MockKV::default();
         assert!(matches!(
-            parse_command("DOC PUT only-id"),
-            Err(ParseError::InvalidArity { .. })
+            parse_command("BATCH SET valid value DELETE"),
+            Err(ParseError::InvalidArity { command, .. }) if command == "BATCH"
         ));
-        assert!(matches!(
-            parse_command("FTS XOR term"),
-            Err(ParseError::InvalidArity { .. })
-        ));
-    }
+        assert!(kv.batches.is_empty());
+        assert!(kv.data.is_empty());
+        assert_eq!((kv.puts, kv.deletes), (0, 0));
 
-    #[test]
-    fn parse_ranked_search_with_quoted_unicode_and_boolean_modes() {
-        assert_eq!(
-            parse_command("FTS RANK AND \"café 東京\""),
-            Ok(Command::RankedSearch {
-                query: FtsQuery::And(vec!["café 東京".into()])
-            })
-        );
-        assert_eq!(
-            parse_command("FTS RANK OR \"café 東京\""),
-            Ok(Command::RankedSearch {
-                query: FtsQuery::Or(vec!["café 東京".into()])
-            })
-        );
-        for malformed in ["FTS RANK", "FTS RANK XOR x", "FTS RANK AND"] {
-            assert!(matches!(
-                parse_command(malformed),
-                Err(ParseError::InvalidArity { .. })
-            ));
+        for malformed in [
+            "DOC PUT only-id",
+            "FTS XOR term",
+            "FTS RANK",
+            "FTS RANK XOR x",
+            "FTS RANK AND",
+        ] {
+            assert!(
+                matches!(parse_command(malformed), Err(ParseError::InvalidArity { .. })),
+                "input: {malformed}"
+            );
         }
     }
 
@@ -790,135 +687,50 @@ mod tests {
     }
 
     #[test]
-    fn parse_lowercase_commands() {
-        assert_eq!(
-            parse_command("set key value"),
-            Ok(Command::Set {
-                key: "key".to_string(),
-                value: "value".to_string()
-            })
-        );
-
-        assert_eq!(
-            parse_command("get key"),
-            Ok(Command::Get {
-                key: "key".to_string()
-            })
-        );
-
-        assert_eq!(
-            parse_command("delete key"),
-            Ok(Command::Delete {
-                key: "key".to_string()
-            })
-        );
-    }
-
-    #[test]
-    fn parse_invalid_arity() {
-        let parsed = parse_command("SET only_key");
-        assert_eq!(
-            parsed,
-            Err(ParseError::InvalidArity {
-                command: "SET".to_string(),
-                expected: "SET <key> <value>"
-            })
-        );
-    }
-
-    #[test]
     fn execute_set_get_delete_flow() {
         let mut kv = MockKV::default();
-
-        let set_result = execute_command(
-            &mut kv,
-            Command::Set {
-                key: "k".to_string(),
-                value: "v with spaces".to_string(),
-            },
-        );
-        assert!(matches!(set_result, Ok(Response::Ok)));
-
-        let get_result = execute_command(
-            &mut kv,
-            Command::Get {
-                key: "k".to_string(),
-            },
-        );
-        assert!(matches!(get_result, Ok(Response::Value(ref v)) if v == "v with spaces"));
-
-        let delete_result = execute_command(
-            &mut kv,
-            Command::Delete {
-                key: "k".to_string(),
-            },
-        );
-        assert!(matches!(delete_result, Ok(Response::Ok)));
-
-        let missing = execute_command(
-            &mut kv,
-            Command::Get {
-                key: "k".to_string(),
-            },
-        );
-        assert!(matches!(missing, Ok(Response::Nil)));
+        assert!(matches!(
+            execute_command(&mut kv, set_cmd("k", "v with spaces")),
+            Ok(Response::Ok)
+        ));
+        assert!(matches!(
+            execute_command(&mut kv, get_cmd("k")),
+            Ok(Response::Value(ref v)) if v == "v with spaces"
+        ));
+        assert!(matches!(
+            execute_command(&mut kv, delete_cmd("k")),
+            Ok(Response::Ok)
+        ));
+        assert!(matches!(
+            execute_command(&mut kv, get_cmd("k")),
+            Ok(Response::Nil)
+        ));
     }
 
     #[tokio::test]
     async fn execute_set_get_delete_flow_async() {
         let mut kv = MockKV::default();
-
-        let set_result = execute_command_async(
-            &mut kv,
-            Command::Set {
-                key: "k".to_string(),
-                value: "v with spaces".to_string(),
-            },
-        )
-        .await;
-        assert!(matches!(set_result, Ok(Response::Ok)));
-
-        let get_result = execute_command_async(
-            &mut kv,
-            Command::Get {
-                key: "k".to_string(),
-            },
-        )
-        .await;
-        assert!(matches!(get_result, Ok(Response::Value(ref v)) if v == "v with spaces"));
-
-        let delete_result = execute_command_async(
-            &mut kv,
-            Command::Delete {
-                key: "k".to_string(),
-            },
-        )
-        .await;
-        assert!(matches!(delete_result, Ok(Response::Ok)));
-
-        let missing = execute_command_async(
-            &mut kv,
-            Command::Get {
-                key: "k".to_string(),
-            },
-        )
-        .await;
-        assert!(matches!(missing, Ok(Response::Nil)));
+        assert!(matches!(
+            execute_command_async(&mut kv, set_cmd("k", "v with spaces")).await,
+            Ok(Response::Ok)
+        ));
+        assert!(matches!(
+            execute_command_async(&mut kv, get_cmd("k")).await,
+            Ok(Response::Value(ref v)) if v == "v with spaces"
+        ));
+        assert!(matches!(
+            execute_command_async(&mut kv, delete_cmd("k")).await,
+            Ok(Response::Ok)
+        ));
+        assert!(matches!(
+            execute_command_async(&mut kv, get_cmd("k")).await,
+            Ok(Response::Nil)
+        ));
     }
 
     #[test]
     fn execute_batch_dispatches_once_in_order_and_propagates_error() {
-        let operations = vec![
-            BatchOperation::Put {
-                key: b"a".to_vec(),
-                value: b"1".to_vec(),
-            },
-            BatchOperation::Delete { key: b"b".to_vec() },
-            BatchOperation::Put {
-                key: b"a".to_vec(),
-                value: b"2".to_vec(),
-            },
-        ];
+        let operations = sample_batch_operations();
         let mut kv = MockKV::default();
         assert!(matches!(
             execute_command(
@@ -929,8 +741,7 @@ mod tests {
             ),
             Ok(Response::Ok)
         ));
-        assert_eq!(kv.batches, vec![operations]);
-        assert_eq!((kv.puts, kv.deletes), (0, 0));
+        assert_batch_dispatch_state(&kv, operations);
 
         kv.fail_batch = true;
         assert!(matches!(
@@ -942,45 +753,31 @@ mod tests {
     #[test]
     fn batch_default_is_explicitly_unsupported() {
         let mut engine = DefaultBatchKV;
-        assert!(matches!(
-            execute_command(
-                &mut engine,
-                Command::Batch {
-                    operations: vec![BatchOperation::Delete { key: b"key".to_vec() }]
-                }
-            ),
-            Err(DBError::StorageError(message)) if message == "atomic batches are unsupported by this engine"
+        assert_unsupported_batch(execute_command(
+            &mut engine,
+            Command::Batch {
+                operations: vec![BatchOperation::Delete { key: b"key".to_vec() }],
+            },
         ));
     }
 
     #[tokio::test]
     async fn async_batch_default_is_explicitly_unsupported() {
         let mut engine = DefaultBatchKV;
-        assert!(matches!(
+        assert_unsupported_batch(
             execute_command_async(
                 &mut engine,
                 Command::Batch {
-                    operations: vec![BatchOperation::Delete { key: b"key".to_vec() }]
-                }
+                    operations: vec![BatchOperation::Delete { key: b"key".to_vec() }],
+                },
             )
             .await,
-            Err(DBError::StorageError(message)) if message == "atomic batches are unsupported by this engine"
-        ));
+        );
     }
 
     #[tokio::test]
     async fn execute_batch_dispatches_once_in_order_and_propagates_error_async() {
-        let operations = vec![
-            BatchOperation::Put {
-                key: b"a".to_vec(),
-                value: b"1".to_vec(),
-            },
-            BatchOperation::Delete { key: b"b".to_vec() },
-            BatchOperation::Put {
-                key: b"a".to_vec(),
-                value: b"2".to_vec(),
-            },
-        ];
+        let operations = sample_batch_operations();
         let mut kv = MockKV::default();
         assert!(matches!(
             execute_command_async(
@@ -992,8 +789,7 @@ mod tests {
             .await,
             Ok(Response::Ok)
         ));
-        assert_eq!(kv.batches, vec![operations]);
-        assert_eq!((kv.puts, kv.deletes), (0, 0));
+        assert_batch_dispatch_state(&kv, operations);
 
         kv.fail_batch = true;
         assert!(matches!(

@@ -1,14 +1,19 @@
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use tokio::sync::Mutex;
 
-use crate::command::{ParseError, Response, execute_command_async, parse_command};
+use crate::command::{Response, execute_command_async, format_parse_error, parse_command};
+use crate::error::DBError;
 use crate::fts::FtsIndex;
-use crate::repl::{format_command_response, format_sql_result, format_sql_results};
+use crate::repl::{
+    SqlTxStep, format_command_response, format_sql_result, format_sql_results, is_exit_command,
+    step_sql_tx, trim_sql_line,
+};
 use crate::server::spawner::BoxFuture;
 use crate::server::transport::ClientId;
-use crate::sql::{RaftSqlDatabase, SqlDatabase, parser::{SqlStatement, parse_sql_batch}};
+use crate::sql::{QueryResult, RaftSqlDatabase, SqlDatabase};
 use crate::storage::experimental::ExperimentalEngine;
 use crate::storage::kv2::{KV2, RaftKV2};
 
@@ -40,21 +45,82 @@ enum SessionAction {
     ExecuteCommit(Vec<String>),
 }
 
-fn clear_session(sessions: &SessionBuffers, client_id: ClientId) {
-    if let Ok(mut guard) = sessions.lock() {
-        guard.remove(&client_id);
+trait SqlSessionBackend: Send + Sync + 'static {
+    fn execute_commit(
+        self: Arc<Self>,
+        stmts: Vec<String>,
+    ) -> BoxFuture<Result<Vec<QueryResult>, DBError>>;
+    fn execute_single(self: Arc<Self>, sql: String) -> BoxFuture<Result<QueryResult, DBError>>;
+}
+
+impl SqlSessionBackend for SqlDatabase {
+    fn execute_commit(
+        self: Arc<Self>,
+        stmts: Vec<String>,
+    ) -> BoxFuture<Result<Vec<QueryResult>, DBError>> {
+        Box::pin(async move {
+            let refs: Vec<&str> = stmts.iter().map(String::as_str).collect();
+            self.execute_transaction(&refs)
+        })
+    }
+
+    fn execute_single(self: Arc<Self>, sql: String) -> BoxFuture<Result<QueryResult, DBError>> {
+        Box::pin(async move { self.execute_async(&sql).await })
     }
 }
 
-fn classify_tx_control(trimmed: &str) -> Option<SqlStatement> {
-    match parse_sql_batch(trimmed) {
-        Ok(stmts) if stmts.len() == 1 => match stmts[0] {
-            SqlStatement::Begin => Some(SqlStatement::Begin),
-            SqlStatement::Commit => Some(SqlStatement::Commit),
-            SqlStatement::Rollback => Some(SqlStatement::Rollback),
-            _ => None,
-        },
-        _ => None,
+impl SqlSessionBackend for RaftSqlDatabase {
+    fn execute_commit(
+        self: Arc<Self>,
+        stmts: Vec<String>,
+    ) -> BoxFuture<Result<Vec<QueryResult>, DBError>> {
+        Box::pin(async move {
+            let refs: Vec<&str> = stmts.iter().map(String::as_str).collect();
+            self.execute_transaction_async(&refs).await
+        })
+    }
+
+    fn execute_single(self: Arc<Self>, sql: String) -> BoxFuture<Result<QueryResult, DBError>> {
+        Box::pin(async move { self.execute_async(&sql).await })
+    }
+}
+
+fn dispatch_sql_request<B: SqlSessionBackend>(
+    db: &Arc<B>,
+    sessions: &SessionBuffers,
+    ctx: ClientContext,
+    request: String,
+) -> BoxFuture<EntrypointReply> {
+    let db = Arc::clone(db);
+    let sessions = Arc::clone(sessions);
+    Box::pin(async move {
+        let trimmed = trim_sql_line(&request);
+        match apply_session_step(&sessions, ctx.client_id, trimmed) {
+            SessionAction::Reply(reply) => reply,
+            SessionAction::ExecuteCommit(stmts) => {
+                format_reply(db.execute_commit(stmts).await, format_sql_results)
+            }
+            SessionAction::ExecuteSingle => format_reply(
+                db.execute_single(trimmed.to_string()).await,
+                format_sql_result,
+            ),
+        }
+    })
+}
+
+fn format_reply<T, E: Display>(
+    result: Result<T, E>,
+    on_ok: impl FnOnce(T) -> String,
+) -> EntrypointReply {
+    match result {
+        Ok(value) => EntrypointReply::Continue(on_ok(value)),
+        Err(err) => EntrypointReply::Err(err.to_string()),
+    }
+}
+
+fn clear_session(sessions: &SessionBuffers, client_id: ClientId) {
+    if let Ok(mut guard) = sessions.lock() {
+        guard.remove(&client_id);
     }
 }
 
@@ -66,7 +132,7 @@ fn apply_session_step(
     if trimmed.is_empty() {
         return SessionAction::Reply(EntrypointReply::Continue(String::new()));
     }
-    if trimmed.eq_ignore_ascii_case("exit") || trimmed.eq_ignore_ascii_case("quit") {
+    if is_exit_command(trimmed) {
         clear_session(sessions, client_id);
         return SessionAction::Reply(EntrypointReply::Close("bye".to_string()));
     }
@@ -77,43 +143,17 @@ fn apply_session_step(
             return SessionAction::Reply(EntrypointReply::Err("session lock poisoned".to_string()));
         }
     };
-
-    match classify_tx_control(trimmed) {
-        Some(SqlStatement::Begin) => {
-            if guard.contains_key(&client_id) {
-                SessionAction::Reply(EntrypointReply::Err(
-                    "transaction already in progress".to_string(),
-                ))
-            } else {
-                guard.insert(client_id, Vec::new());
-                SessionAction::Reply(EntrypointReply::Continue("OK (BEGIN)".to_string()))
-            }
-        }
-        Some(SqlStatement::Rollback) => {
-            if guard.remove(&client_id).is_some() {
-                SessionAction::Reply(EntrypointReply::Continue("OK (ROLLBACK)".to_string()))
-            } else {
-                SessionAction::Reply(EntrypointReply::Err("no transaction in progress".to_string()))
-            }
-        }
-        Some(SqlStatement::Commit) => match guard.remove(&client_id) {
-            None => {
-                SessionAction::Reply(EntrypointReply::Err("no transaction in progress".to_string()))
-            }
-            Some(stmts) if stmts.is_empty() => {
-                SessionAction::Reply(EntrypointReply::Continue("OK (COMMIT)".to_string()))
-            }
-            Some(stmts) => SessionAction::ExecuteCommit(stmts),
-        },
-        _ => {
-            if let Some(buffer) = guard.get_mut(&client_id) {
-                buffer.push(trimmed.to_string());
-                SessionAction::Reply(EntrypointReply::Continue("QUEUED".to_string()))
-            } else {
-                SessionAction::ExecuteSingle
-            }
-        }
+    let mut tx_buffer = guard.remove(&client_id);
+    let action = match step_sql_tx(&mut tx_buffer, trimmed) {
+        SqlTxStep::Ok(message) => SessionAction::Reply(EntrypointReply::Continue(message.to_string())),
+        SqlTxStep::Err(message) => SessionAction::Reply(EntrypointReply::Err(message.to_string())),
+        SqlTxStep::ExecuteCommit(stmts) => SessionAction::ExecuteCommit(stmts),
+        SqlTxStep::ExecuteSingle => SessionAction::ExecuteSingle,
+    };
+    if let Some(buffer) = tx_buffer {
+        guard.insert(client_id, buffer);
     }
+    action
 }
 
 pub struct SqlEntrypoint {
@@ -136,25 +176,7 @@ impl ClientEntrypoint for SqlEntrypoint {
     }
 
     fn handle(&self, ctx: ClientContext, request: String) -> BoxFuture<EntrypointReply> {
-        let db = Arc::clone(&self.db);
-        let sessions = Arc::clone(&self.sessions);
-        Box::pin(async move {
-            let trimmed = request.trim().trim_end_matches(';').trim();
-            match apply_session_step(&sessions, ctx.client_id, trimmed) {
-                SessionAction::Reply(reply) => reply,
-                SessionAction::ExecuteCommit(stmts) => {
-                    let refs: Vec<&str> = stmts.iter().map(String::as_str).collect();
-                    match db.execute_transaction(&refs) {
-                        Ok(results) => EntrypointReply::Continue(format_sql_results(results)),
-                        Err(err) => EntrypointReply::Err(err.to_string()),
-                    }
-                }
-                SessionAction::ExecuteSingle => match db.execute_async(trimmed).await {
-                    Ok(result) => EntrypointReply::Continue(format_sql_result(result)),
-                    Err(err) => EntrypointReply::Err(err.to_string()),
-                },
-            }
-        })
+        dispatch_sql_request(&self.db, &self.sessions, ctx, request)
     }
 
     fn on_disconnect(&self, ctx: ClientContext) {
@@ -182,25 +204,7 @@ impl ClientEntrypoint for RaftSqlEntrypoint {
     }
 
     fn handle(&self, ctx: ClientContext, request: String) -> BoxFuture<EntrypointReply> {
-        let db = Arc::clone(&self.db);
-        let sessions = Arc::clone(&self.sessions);
-        Box::pin(async move {
-            let trimmed = request.trim().trim_end_matches(';').trim();
-            match apply_session_step(&sessions, ctx.client_id, trimmed) {
-                SessionAction::Reply(reply) => reply,
-                SessionAction::ExecuteCommit(stmts) => {
-                    let refs: Vec<&str> = stmts.iter().map(String::as_str).collect();
-                    match db.execute_transaction_async(&refs).await {
-                        Ok(results) => EntrypointReply::Continue(format_sql_results(results)),
-                        Err(err) => EntrypointReply::Err(err.to_string()),
-                    }
-                }
-                SessionAction::ExecuteSingle => match db.execute_async(trimmed).await {
-                    Ok(result) => EntrypointReply::Continue(format_sql_result(result)),
-                    Err(err) => EntrypointReply::Err(err.to_string()),
-                },
-            }
-        })
+        dispatch_sql_request(&self.db, &self.sessions, ctx, request)
     }
 
     fn on_disconnect(&self, ctx: ClientContext) {
@@ -241,15 +245,11 @@ impl ClientEntrypoint for KvEntrypoint {
         Box::pin(async move {
             let command = match parse_command(&request) {
                 Ok(cmd) => cmd,
-                Err(ParseError::Empty) => return EntrypointReply::Continue(String::new()),
-                Err(ParseError::UnknownCommand(cmd)) => {
-                    return EntrypointReply::Err(format!("unknown command: {cmd}"));
-                }
-                Err(ParseError::InvalidArity { expected, .. }) => {
-                    return EntrypointReply::Err(format!("usage: {expected}"));
-                }
-                Err(ParseError::UnterminatedQuotedValue) => {
-                    return EntrypointReply::Err("unterminated quoted value".to_string());
+                Err(err) => {
+                    return match format_parse_error(&err) {
+                        None => EntrypointReply::Continue(String::new()),
+                        Some(msg) => EntrypointReply::Err(msg),
+                    };
                 }
             };
             let mut guard = backend.lock().await;
@@ -263,8 +263,7 @@ impl ClientEntrypoint for KvEntrypoint {
             };
             match result {
                 Ok(Response::Bye) => EntrypointReply::Close("bye".to_string()),
-                Ok(response) => EntrypointReply::Continue(format_command_response(&response)),
-                Err(err) => EntrypointReply::Err(err.to_string()),
+                other => format_reply(other, |response| format_command_response(&response)),
             }
         })
     }
@@ -280,6 +279,23 @@ mod tests {
     use crate::sql::{RaftSqlConfig, SqlConfig};
     use tempfile::TempDir;
 
+    fn ok(s: &str) -> EntrypointReply {
+        EntrypointReply::Continue(s.to_string())
+    }
+
+    fn err(s: &str) -> EntrypointReply {
+        EntrypointReply::Err(s.to_string())
+    }
+
+    async fn assert_steps<E: ClientEntrypoint>(
+        ep: &E,
+        steps: &[(ClientContext, &str, EntrypointReply)],
+    ) {
+        for (ctx, req, expected) in steps {
+            assert_eq!(ep.handle(*ctx, (*req).to_string()).await, *expected, "req: {req}");
+        }
+    }
+
     #[tokio::test]
     async fn sql_entrypoint_session_begin_commit_rollback_and_disconnect() {
         let dir = TempDir::new().unwrap();
@@ -288,99 +304,42 @@ mod tests {
         let c1 = ClientContext { client_id: 1 };
         let c2 = ClientContext { client_id: 2 };
 
-        assert_eq!(
-            ep.handle(c1, "CREATE TABLE t (id INT PRIMARY KEY, v INT)".to_string())
-                .await,
-            EntrypointReply::Continue("OK".to_string())
-        );
-
-        assert!(matches!(
-            ep.handle(c1, "COMMIT".to_string()).await,
-            EntrypointReply::Err(_)
-        ));
-        assert!(matches!(
-            ep.handle(c1, "ROLLBACK".to_string()).await,
-            EntrypointReply::Err(_)
-        ));
-
-        assert_eq!(
-            ep.handle(c1, "BEGIN".to_string()).await,
-            EntrypointReply::Continue("OK (BEGIN)".to_string())
-        );
-        assert!(matches!(
-            ep.handle(c1, "BEGIN".to_string()).await,
-            EntrypointReply::Err(_)
-        ));
-        assert_eq!(
-            ep.handle(c1, "INSERT INTO t VALUES (1, 10)".to_string())
-                .await,
-            EntrypointReply::Continue("QUEUED".to_string())
-        );
-        assert_eq!(
-            ep.handle(c1, "INSERT INTO t VALUES (2, 20)".to_string())
-                .await,
-            EntrypointReply::Continue("QUEUED".to_string())
-        );
-
-        assert_eq!(
-            ep.handle(c2, "SELECT id, v FROM t".to_string()).await,
-            EntrypointReply::Continue("id\tv".to_string())
-        );
-
-        assert_eq!(
-            ep.handle(c1, "COMMIT".to_string()).await,
-            EntrypointReply::Continue("OK (1 rows)\n---\nOK (1 rows)".to_string())
-        );
-
-        assert_eq!(
-            ep.handle(c2, "SELECT id, v FROM t ORDER BY id ASC".to_string())
-                .await,
-            EntrypointReply::Continue("id\tv\n1\t10\n2\t20".to_string())
-        );
-
-        assert_eq!(
-            ep.handle(c1, "BEGIN".to_string()).await,
-            EntrypointReply::Continue("OK (BEGIN)".to_string())
-        );
-        assert_eq!(
-            ep.handle(c1, "INSERT INTO t VALUES (3, 30)".to_string())
-                .await,
-            EntrypointReply::Continue("QUEUED".to_string())
-        );
-        assert_eq!(
-            ep.handle(c1, "ROLLBACK".to_string()).await,
-            EntrypointReply::Continue("OK (ROLLBACK)".to_string())
-        );
-
-        assert_eq!(
-            ep.handle(c1, "BEGIN".to_string()).await,
-            EntrypointReply::Continue("OK (BEGIN)".to_string())
-        );
-        assert_eq!(
-            ep.handle(c1, "INSERT INTO t VALUES (4, 40)".to_string())
-                .await,
-            EntrypointReply::Continue("QUEUED".to_string())
-        );
+        assert_steps(
+            &ep,
+            &[(c1, "CREATE TABLE t (id INT PRIMARY KEY, v INT)", ok("OK"))],
+        )
+        .await;
+        assert!(matches!(ep.handle(c1, "COMMIT".to_string()).await, EntrypointReply::Err(_)));
+        assert!(matches!(ep.handle(c1, "ROLLBACK".to_string()).await, EntrypointReply::Err(_)));
+        assert_steps(&ep, &[(c1, "BEGIN", ok("OK (BEGIN)"))]).await;
+        assert!(matches!(ep.handle(c1, "BEGIN".to_string()).await, EntrypointReply::Err(_)));
+        assert_steps(
+            &ep,
+            &[
+                (c1, "INSERT INTO t VALUES (1, 10)", ok("QUEUED")),
+                (c1, "INSERT INTO t VALUES (2, 20)", ok("QUEUED")),
+                (c2, "SELECT id, v FROM t", ok("id\tv")),
+                (c1, "COMMIT", ok("OK (1 rows)\n---\nOK (1 rows)")),
+                (c2, "SELECT id, v FROM t ORDER BY id ASC", ok("id\tv\n1\t10\n2\t20")),
+                (c1, "BEGIN", ok("OK (BEGIN)")),
+                (c1, "INSERT INTO t VALUES (3, 30)", ok("QUEUED")),
+                (c1, "ROLLBACK", ok("OK (ROLLBACK)")),
+                (c1, "BEGIN", ok("OK (BEGIN)")),
+                (c1, "INSERT INTO t VALUES (4, 40)", ok("QUEUED")),
+            ],
+        )
+        .await;
         ep.on_disconnect(c1);
-
-        assert_eq!(
-            ep.handle(c1, "COMMIT".to_string()).await,
-            EntrypointReply::Err("no transaction in progress".to_string())
-        );
-        assert_eq!(
-            ep.handle(c2, "SELECT id, v FROM t ORDER BY id ASC".to_string())
-                .await,
-            EntrypointReply::Continue("id\tv\n1\t10\n2\t20".to_string())
-        );
-
-        assert_eq!(
-            ep.handle(c1, "BEGIN".to_string()).await,
-            EntrypointReply::Continue("OK (BEGIN)".to_string())
-        );
-        assert_eq!(
-            ep.handle(c1, "COMMIT".to_string()).await,
-            EntrypointReply::Continue("OK (COMMIT)".to_string())
-        );
+        assert_steps(
+            &ep,
+            &[
+                (c1, "COMMIT", err("no transaction in progress")),
+                (c2, "SELECT id, v FROM t ORDER BY id ASC", ok("id\tv\n1\t10\n2\t20")),
+                (c1, "BEGIN", ok("OK (BEGIN)")),
+                (c1, "COMMIT", ok("OK (COMMIT)")),
+            ],
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -389,8 +348,7 @@ mod tests {
         let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let cfg = RaftSqlConfig::enabled(1, bind, Vec::new());
         let db = Arc::new(RaftSqlDatabase::open(dir.path(), cfg).await.unwrap());
-        let mut members = BTreeMap::new();
-        members.insert(1, db.http_addr().to_string());
+        let members = BTreeMap::from([(1, db.http_addr().to_string())]);
         db.initialize_cluster(members).await.unwrap();
         db.wait_for_leader(Duration::from_secs(5)).await.unwrap();
 
@@ -399,55 +357,29 @@ mod tests {
         let c1 = ClientContext { client_id: 10 };
         let c2 = ClientContext { client_id: 20 };
 
-        assert_eq!(
-            ep.handle(c1, "CREATE TABLE rt (id INT PRIMARY KEY, v INT)".to_string())
-                .await,
-            EntrypointReply::Continue("OK".to_string())
-        );
-        assert_eq!(
-            ep.handle(c1, "BEGIN".to_string()).await,
-            EntrypointReply::Continue("OK (BEGIN)".to_string())
-        );
-        assert_eq!(
-            ep.handle(c1, "INSERT INTO rt VALUES (1, 100)".to_string())
-                .await,
-            EntrypointReply::Continue("QUEUED".to_string())
-        );
-        assert_eq!(
-            ep.handle(c1, "INSERT INTO rt VALUES (2, 200)".to_string())
-                .await,
-            EntrypointReply::Continue("QUEUED".to_string())
-        );
-        assert_eq!(
-            ep.handle(c1, "COMMIT".to_string()).await,
-            EntrypointReply::Continue("OK (1 rows)\n---\nOK (1 rows)".to_string())
-        );
-
-        assert_eq!(
-            ep.handle(c2, "SELECT id, v FROM rt ORDER BY id ASC".to_string())
-                .await,
-            EntrypointReply::Continue("id\tv\n1\t100\n2\t200".to_string())
-        );
-
-        assert_eq!(
-            ep.handle(c1, "BEGIN".to_string()).await,
-            EntrypointReply::Continue("OK (BEGIN)".to_string())
-        );
-        assert_eq!(
-            ep.handle(c1, "INSERT INTO rt VALUES (3, 300)".to_string())
-                .await,
-            EntrypointReply::Continue("QUEUED".to_string())
-        );
+        assert_steps(
+            &ep,
+            &[
+                (c1, "CREATE TABLE rt (id INT PRIMARY KEY, v INT)", ok("OK")),
+                (c1, "BEGIN", ok("OK (BEGIN)")),
+                (c1, "INSERT INTO rt VALUES (1, 100)", ok("QUEUED")),
+                (c1, "INSERT INTO rt VALUES (2, 200)", ok("QUEUED")),
+                (c1, "COMMIT", ok("OK (1 rows)\n---\nOK (1 rows)")),
+                (c2, "SELECT id, v FROM rt ORDER BY id ASC", ok("id\tv\n1\t100\n2\t200")),
+                (c1, "BEGIN", ok("OK (BEGIN)")),
+                (c1, "INSERT INTO rt VALUES (3, 300)", ok("QUEUED")),
+            ],
+        )
+        .await;
         ep.on_disconnect(c1);
-        assert_eq!(
-            ep.handle(c1, "COMMIT".to_string()).await,
-            EntrypointReply::Err("no transaction in progress".to_string())
-        );
-        assert_eq!(
-            ep.handle(c2, "SELECT id, v FROM rt ORDER BY id ASC".to_string())
-                .await,
-            EntrypointReply::Continue("id\tv\n1\t100\n2\t200".to_string())
-        );
+        assert_steps(
+            &ep,
+            &[
+                (c1, "COMMIT", err("no transaction in progress")),
+                (c2, "SELECT id, v FROM rt ORDER BY id ASC", ok("id\tv\n1\t100\n2\t200")),
+            ],
+        )
+        .await;
 
         db.shutdown().await.unwrap();
     }

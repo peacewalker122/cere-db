@@ -15,7 +15,7 @@ pub fn with_temp_dir<T>(test_name: &str, f: impl FnOnce(PathBuf) -> T) -> T {
         .tempdir()
         .expect("Failed to create temp directory");
 
-    let path = temp_dir.into_path();
+    let path = temp_dir.keep();
     let result = f(path.clone());
 
     // Cleanup is automatic via TempDir drop, but we ensure it's removed
@@ -34,31 +34,12 @@ pub fn with_temp_dir<T>(_test_name: &str, _f: impl FnOnce(PathBuf) -> T) -> T {
 ///
 /// Returns 0 if the level directory doesn't exist.
 pub fn count_sstable_files(base_dir: &Path, level: u32) -> usize {
-    let level_dir = base_dir.join(format!("sstable/level-{}", level));
-    std::fs::read_dir(&level_dir)
-        .ok()
-        .map(|entries| {
-            entries
-                .filter_map(|e| e.ok())
-                .filter(|e| e.path().extension().is_some_and(|ext| ext == "dat"))
-                .count()
-        })
-        .unwrap_or(0)
+    sstable_files_in_level(base_dir, level).len()
 }
 
 /// Count total SSTable files across all level directories.
 pub fn total_sstable_files(base_dir: &Path) -> usize {
-    let sstable_dir = base_dir.join("sstable");
-    std::fs::read_dir(&sstable_dir)
-        .ok()
-        .map(|entries| {
-            entries
-                .filter_map(|e| e.ok())
-                .filter(|e| e.path().is_dir())
-                .map(|e| count_sstable_files(base_dir, level_from_dir(&e.path())))
-                .sum()
-        })
-        .unwrap_or(0)
+    list_sstable_files(base_dir).len()
 }
 
 /// List all SSTable file paths across all level directories.
@@ -70,21 +51,22 @@ pub fn list_sstable_files(base_dir: &Path) -> Vec<PathBuf> {
             entries
                 .filter_map(|e| e.ok())
                 .filter(|e| e.path().is_dir())
-                .flat_map(|e| {
-                    let level = level_from_dir(&e.path());
-                    let level_dir = base_dir.join(format!("sstable/level-{}", level));
-                    std::fs::read_dir(&level_dir)
-                        .ok()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|entry| entry.ok())
-                        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "dat"))
-                        .map(|entry| entry.path())
-                        .collect::<Vec<_>>()
-                })
+                .flat_map(|e| sstable_files_in_level(base_dir, level_from_dir(&e.path())))
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn sstable_files_in_level(base_dir: &Path, level: u32) -> Vec<PathBuf> {
+    let level_dir = base_dir.join(format!("sstable/level-{level}"));
+    std::fs::read_dir(&level_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "dat"))
+        .collect()
 }
 
 /// Extract level number from a directory name like "level-0", "level-1", etc.

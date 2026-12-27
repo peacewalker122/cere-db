@@ -131,6 +131,10 @@ pub struct Config {
     pub server_max_clients: usize,
 }
 
+fn toggle<T: Default>(enabled: bool, make: fn() -> T) -> T {
+    if enabled { make() } else { T::default() }
+}
+
 impl Config {
     pub fn get_log_level(&self) -> LevelFilter {
         if self.verbose {
@@ -194,6 +198,33 @@ impl Config {
         Ok(BlockCacheConfig::enabled(bytes))
     }
 
+    fn build_lsm_config(&self) -> Result<CfLsmConfig, String> {
+        Ok(CfLsmConfig {
+            background_maintenance: toggle(
+                self.sql_bg_maintenance,
+                BackgroundMaintenanceConfig::enabled,
+            ),
+            wal_preallocate: toggle(self.sql_wal_prealloc, WalPreallocateConfig::enabled),
+            block_cache: self.build_block_cache_config()?,
+            ..CfLsmConfig::default()
+        })
+    }
+
+    fn build_group_commit_config(&self) -> Result<GroupCommitConfig, String> {
+        if self.sql_group_commit_delay_us > 0 && !self.sql_group_commit {
+            return Err("--sql-group-commit-delay-us requires --sql-group-commit".to_string());
+        }
+        if !self.sql_group_commit {
+            return Ok(GroupCommitConfig::default());
+        }
+        let base = GroupCommitConfig::enabled();
+        Ok(if self.sql_group_commit_delay_us > 0 {
+            base.with_commit_delay(CommitDelayConfig::enabled(self.sql_group_commit_delay_us))
+        } else {
+            base
+        })
+    }
+
     pub fn to_sql_config(&self) -> Result<SqlConfig, String> {
         let backend = match self.sql_backend.to_lowercase().as_str() {
             "cf-lsm" => SqlStorageBackend::ColumnFamilyLsm,
@@ -204,52 +235,17 @@ impl Config {
                 ));
             }
         };
-        if self.sql_group_commit_delay_us > 0 && !self.sql_group_commit {
-            return Err("--sql-group-commit-delay-us requires --sql-group-commit".to_string());
-        }
-        let lsm = CfLsmConfig {
-            background_maintenance: if self.sql_bg_maintenance {
-                BackgroundMaintenanceConfig::enabled()
-            } else {
-                BackgroundMaintenanceConfig::default()
-            },
-            wal_preallocate: if self.sql_wal_prealloc {
-                WalPreallocateConfig::enabled()
-            } else {
-                WalPreallocateConfig::default()
-            },
-            block_cache: self.build_block_cache_config()?,
-            ..CfLsmConfig::default()
-        };
+        let lsm = self.build_lsm_config()?;
         lsm.validate().map_err(|err| err.to_string())?;
-        let group_commit = if self.sql_group_commit {
-            let base = GroupCommitConfig::enabled();
-            if self.sql_group_commit_delay_us > 0 {
-                base.with_commit_delay(CommitDelayConfig::enabled(self.sql_group_commit_delay_us))
-            } else {
-                base
-            }
-        } else {
-            GroupCommitConfig::default()
-        };
+        let group_commit = self.build_group_commit_config()?;
         group_commit.validate().map_err(|err| err.to_string())?;
-        let secondary_indexes = if self.sql_secondary_indexes {
-            SecondaryIndexConfig::enabled()
-        } else {
-            SecondaryIndexConfig::default()
-        };
-        let binary_batch = if self.sql_binary_batch {
-            BinaryBatchConfig::enabled()
-        } else {
-            BinaryBatchConfig::default()
-        };
         Ok(SqlConfig {
             enabled: self.sql_mode,
             backend,
             lsm,
             group_commit,
-            secondary_indexes,
-            binary_batch,
+            secondary_indexes: toggle(self.sql_secondary_indexes, SecondaryIndexConfig::enabled),
+            binary_batch: toggle(self.sql_binary_batch, BinaryBatchConfig::enabled),
         })
     }
 
@@ -311,42 +307,16 @@ impl Config {
         if !(self.sql_mode && self.raft_mode) {
             return Ok(RaftSqlConfig::default());
         }
-        if self.sql_group_commit_delay_us > 0 && !self.sql_group_commit {
-            return Err("--sql-group-commit-delay-us requires --sql-group-commit".to_string());
-        }
+        let group_commit = self.build_group_commit_config()?;
         let http_bind: SocketAddr = self
             .raft_http_bind
             .parse()
             .map_err(|e| format!("invalid --raft-http-bind '{}': {e}", self.raft_http_bind))?;
         let peers = self.parse_raft_peers()?;
-        let lsm = CfLsmConfig {
-            background_maintenance: if self.sql_bg_maintenance {
-                BackgroundMaintenanceConfig::enabled()
-            } else {
-                BackgroundMaintenanceConfig::default()
-            },
-            wal_preallocate: if self.sql_wal_prealloc {
-                WalPreallocateConfig::enabled()
-            } else {
-                WalPreallocateConfig::default()
-            },
-            block_cache: self.build_block_cache_config()?,
-            ..CfLsmConfig::default()
-        };
-        let durability = self.parse_raft_durability()?;
+        let lsm = self.build_lsm_config()?;
         let wal = RaftWalConfig::enabled()
             .with_preallocate(self.sql_wal_prealloc)
-            .with_durability(durability);
-        let group_commit = if self.sql_group_commit {
-            let base = GroupCommitConfig::enabled();
-            if self.sql_group_commit_delay_us > 0 {
-                base.with_commit_delay(CommitDelayConfig::enabled(self.sql_group_commit_delay_us))
-            } else {
-                base
-            }
-        } else {
-            GroupCommitConfig::default()
-        };
+            .with_durability(self.parse_raft_durability()?);
         if self.raft_async_checkpoint && !self.raft_single_wal {
             return Err("--raft-async-checkpoint requires --raft-single-wal".to_string());
         }
@@ -359,16 +329,6 @@ impl Config {
             }
         } else {
             SingleWalApplyConfig::default()
-        };
-        let secondary_indexes = if self.sql_secondary_indexes {
-            SecondaryIndexConfig::enabled()
-        } else {
-            SecondaryIndexConfig::default()
-        };
-        let binary_batch = if self.sql_binary_batch {
-            BinaryBatchConfig::enabled()
-        } else {
-            BinaryBatchConfig::default()
         };
         let default_read_consistency = if self.sql_read_local {
             ReadConsistency::LocalStale
@@ -384,13 +344,9 @@ impl Config {
             wal,
             group_commit,
             single_wal_apply,
-            secondary_indexes,
-            binary_batch,
-            binary_rpc: if self.raft_binary_rpc {
-                BinaryRpcConfig::enabled()
-            } else {
-                BinaryRpcConfig::default()
-            },
+            secondary_indexes: toggle(self.sql_secondary_indexes, SecondaryIndexConfig::enabled),
+            binary_batch: toggle(self.sql_binary_batch, BinaryBatchConfig::enabled),
+            binary_rpc: toggle(self.raft_binary_rpc, BinaryRpcConfig::enabled),
             default_read_consistency,
             ..RaftSqlConfig::default()
         };
@@ -443,107 +399,59 @@ mod tests {
     use super::*;
 
     fn test_config() -> Config {
-        Config {
-            log_level: "info".to_string(),
-            verbose: false,
-            data_dir: ".".to_string(),
-            memtable_size_mb: 4,
-            block_size_kb: 4,
-            max_level0_files: 2,
-            wal_segment_size_mb: 1,
-            bloom_fp_rate: 0.01,
-            raft_mode: false,
-            raft_node_id: 1,
-            raft_peers: String::new(),
-            raft_http_bind: "127.0.0.1:21001".to_string(),
-            raft_init: false,
-            raft_single_wal: false,
-            raft_async_checkpoint: false,
-            raft_binary_rpc: false,
-            raft_durability: "fsync".to_string(),
-            sql_mode: false,
-            sql_read_local: false,
-            sql_backend: "cf-lsm".to_string(),
-            sql_secondary_indexes: false,
-            sql_binary_batch: false,
-            sql_group_commit: false,
-            sql_group_commit_delay_us: 0,
-            sql_bg_maintenance: false,
-            sql_wal_prealloc: false,
-            sql_block_cache: false,
-            sql_block_cache_mb: 256,
-            sql_block_cache_auto: false,
-            server_mode: false,
-            server_bind: "127.0.0.1:6380".to_string(),
-            server_max_clients: 128,
+        parse_cli(&[])
+    }
+
+    fn parse_cli(args: &[&str]) -> Config {
+        Config::try_parse_from(std::iter::once("ceredb").chain(args.iter().copied())).unwrap()
+    }
+
+    #[test]
+    fn test_log_level_and_storage_config() {
+        for (args, expected) in [
+            (&["--log-level", "debug"][..], LevelFilter::Debug),
+            (&["--log-level", "info", "--verbose"][..], LevelFilter::Debug),
+        ] {
+            assert_eq!(parse_cli(args).get_log_level(), expected);
         }
-    }
 
-    #[test]
-    fn test_log_level_parsing() {
-        let config = Config {
-            log_level: "debug".to_string(),
-            ..test_config()
-        };
-        assert_eq!(config.get_log_level(), LevelFilter::Debug);
-    }
+        for (cfg, memtable_mb, block_kb, max_l0, wal_mb, fp) in [
+            (test_config(), 4, 4, 2, 1, 0.01),
+            (
+                Config {
+                    memtable_size_mb: 8,
+                    block_size_kb: 8,
+                    max_level0_files: 4,
+                    wal_segment_size_mb: 2,
+                    bloom_fp_rate: 0.001,
+                    ..test_config()
+                },
+                8,
+                8,
+                4,
+                2,
+                0.001,
+            ),
+        ] {
+            let storage = cfg.to_storage_config().unwrap();
+            assert_eq!(storage.memtable_size_threshold, memtable_mb * 1024 * 1024);
+            assert_eq!(storage.sstable_block_size, block_kb * 1024);
+            assert_eq!(storage.max_level0_files, max_l0);
+            assert_eq!(storage.wal_segment_size, wal_mb * 1024 * 1024);
+            assert!((storage.bloom_false_positive_rate - fp).abs() < 1e-6);
+        }
 
-    #[test]
-    fn test_verbose_flag() {
-        let config = Config {
-            log_level: "info".to_string(),
-            verbose: true,
-            ..test_config()
-        };
-        assert_eq!(config.get_log_level(), LevelFilter::Debug);
-    }
-
-    #[test]
-    fn test_to_storage_config_defaults() {
-        let config = test_config();
-        let storage_config = config.to_storage_config().unwrap();
-        assert_eq!(storage_config.memtable_size_threshold, 4 * 1024 * 1024);
-        assert_eq!(storage_config.sstable_block_size, 4096);
-        assert_eq!(storage_config.max_level0_files, 2);
-        assert_eq!(storage_config.wal_segment_size, 1024 * 1024);
-        assert!((storage_config.bloom_false_positive_rate - 0.01).abs() < 1e-6);
-    }
-
-    #[test]
-    fn test_to_storage_config_custom() {
-        let config = Config {
-            memtable_size_mb: 8,
-            block_size_kb: 8,
-            max_level0_files: 4,
-            wal_segment_size_mb: 2,
-            bloom_fp_rate: 0.001,
-            ..test_config()
-        };
-        let storage_config = config.to_storage_config().unwrap();
-        assert_eq!(storage_config.memtable_size_threshold, 8 * 1024 * 1024);
-        assert_eq!(storage_config.sstable_block_size, 8 * 1024);
-        assert_eq!(storage_config.max_level0_files, 4);
-        assert_eq!(storage_config.wal_segment_size, 2 * 1024 * 1024);
-        assert!((storage_config.bloom_false_positive_rate - 0.001).abs() < 1e-6);
-    }
-
-    #[test]
-    fn test_to_storage_config_invalid_bloom_fp() {
-        let config = Config {
+        let invalid_fp = Config {
             bloom_fp_rate: 1.0,
             ..test_config()
         };
-        assert!(config.to_storage_config().is_err());
+        assert!(invalid_fp.to_storage_config().is_err());
     }
 
     #[test]
-    fn test_raft_config_returns_none_when_not_raft_mode() {
-        let config = test_config();
-        assert!(config.to_raft_node_config().is_none());
-    }
+    fn test_raft_node_config() {
+        assert!(test_config().to_raft_node_config().is_none());
 
-    #[test]
-    fn test_raft_config_parses_peers() {
         let config = Config {
             raft_mode: true,
             raft_node_id: 2,
@@ -564,43 +472,51 @@ mod tests {
     }
 
     #[test]
-    fn test_sql_config_defaults_disabled() {
-        let config = test_config();
-        assert!(!config.sql_mode);
-        let sql_config = config.to_sql_config().unwrap();
-        assert!(!sql_config.enabled);
-        assert_eq!(sql_config.backend, SqlStorageBackend::ColumnFamilyLsm);
-    }
+    fn test_sql_and_server_config_flags() {
+        let defaults = test_config();
+        assert!(!defaults.sql_mode);
+        assert!(!defaults.sql_secondary_indexes);
+        assert!(!defaults.sql_binary_batch);
+        assert!(!defaults.raft_single_wal);
+        assert!(!defaults.raft_async_checkpoint);
+        assert!(!defaults.raft_binary_rpc);
+        assert!(!defaults.sql_block_cache);
+        assert_eq!(defaults.sql_block_cache_mb, 256);
+        assert!(!defaults.sql_block_cache_auto);
+        assert_eq!(defaults.raft_durability, "fsync");
 
-    #[test]
-    fn test_sql_backend_parsing() {
-        let btree = Config {
+        let sql_defaults = defaults.to_sql_config().unwrap();
+        assert!(!sql_defaults.enabled);
+        assert_eq!(sql_defaults.backend, SqlStorageBackend::ColumnFamilyLsm);
+        assert!(!sql_defaults.group_commit.enabled);
+        assert!(!sql_defaults.lsm.background_maintenance.enabled);
+        assert!(!sql_defaults.lsm.wal_preallocate.enabled);
+        assert!(!sql_defaults.lsm.block_cache.enabled);
+        assert!(!sql_defaults.lsm.block_cache.auto_size);
+        assert!(!sql_defaults.group_commit.commit_delay.enabled);
+        assert_eq!(sql_defaults.group_commit.commit_delay.delay_us, 0);
+        assert!(!sql_defaults.secondary_indexes.enabled);
+        assert!(!sql_defaults.binary_batch.enabled);
+        assert!(!defaults.to_server_config().unwrap().enabled);
+
+        let btree_cfg = Config {
             sql_mode: true,
             sql_backend: "btree".to_string(),
             ..test_config()
-        };
-        let btree_cfg = btree.to_sql_config().unwrap();
+        }
+        .to_sql_config()
+        .unwrap();
         assert!(btree_cfg.enabled);
         assert_eq!(btree_cfg.backend, SqlStorageBackend::PagedBTree);
-
-        let invalid = Config {
-            sql_backend: "unknown".to_string(),
-            ..test_config()
-        };
-        assert!(invalid.to_sql_config().is_err());
-    }
-
-    #[test]
-    fn test_server_and_group_commit_defaults_fail_closed() {
-        let config = test_config();
-        let sql_cfg = config.to_sql_config().unwrap();
-        assert!(!sql_cfg.group_commit.enabled);
-        let server_cfg = config.to_server_config().unwrap();
-        assert!(!server_cfg.enabled);
 
         let enabled = Config {
             sql_mode: true,
             sql_group_commit: true,
+            sql_group_commit_delay_us: 500,
+            sql_bg_maintenance: true,
+            sql_wal_prealloc: true,
+            sql_secondary_indexes: true,
+            sql_binary_batch: true,
             server_mode: true,
             server_bind: "127.0.0.1:0".to_string(),
             server_max_clients: 16,
@@ -608,64 +524,82 @@ mod tests {
         };
         let enabled_sql = enabled.to_sql_config().unwrap();
         assert!(enabled_sql.group_commit.enabled);
+        assert!(enabled_sql.lsm.background_maintenance.enabled);
+        assert!(enabled_sql.lsm.wal_preallocate.enabled);
+        assert!(enabled_sql.group_commit.commit_delay.enabled);
+        assert_eq!(enabled_sql.group_commit.commit_delay.delay_us, 500);
+        assert!(enabled_sql.secondary_indexes.enabled);
+        assert!(enabled_sql.binary_batch.enabled);
         let enabled_server = enabled.to_server_config().unwrap();
         assert!(enabled_server.enabled);
         assert_eq!(enabled_server.listen_addr, "127.0.0.1:0");
         assert_eq!(enabled_server.max_clients, 16);
 
-        let zero_clients = Config {
-            server_mode: true,
-            server_max_clients: 0,
-            ..test_config()
-        };
-        assert!(zero_clients.to_server_config().is_err());
+        let fixed_sql = parse_cli(&[
+            "--sql-mode",
+            "--sql-block-cache",
+            "--sql-block-cache-mb",
+            "128",
+        ])
+        .to_sql_config()
+        .unwrap();
+        assert!(fixed_sql.lsm.block_cache.enabled);
+        assert!(!fixed_sql.lsm.block_cache.auto_size);
+        assert_eq!(fixed_sql.lsm.block_cache.capacity_bytes, 128 * 1024 * 1024);
 
-        let base_sql = test_config().to_sql_config().unwrap();
-        assert!(!base_sql.lsm.background_maintenance.enabled);
-        assert!(!base_sql.lsm.wal_preallocate.enabled);
-        assert!(!base_sql.group_commit.commit_delay.enabled);
-        assert_eq!(base_sql.group_commit.commit_delay.delay_us, 0);
+        let auto_sql = parse_cli(&["--sql-mode", "--sql-block-cache", "--sql-block-cache-auto"])
+            .to_sql_config()
+            .unwrap();
+        assert!(auto_sql.lsm.block_cache.enabled);
+        assert!(auto_sql.lsm.block_cache.auto_size);
 
-        let delay_without_gc = Config {
-            sql_mode: true,
-            sql_group_commit_delay_us: 500,
-            ..test_config()
-        };
-        assert!(delay_without_gc.to_sql_config().is_err());
-
-        let tuned = Config {
-            sql_mode: true,
-            sql_group_commit: true,
-            sql_group_commit_delay_us: 500,
-            sql_bg_maintenance: true,
-            sql_wal_prealloc: true,
-            ..test_config()
-        };
-        let tuned_sql = tuned.to_sql_config().unwrap();
-        assert!(tuned_sql.lsm.background_maintenance.enabled);
-        assert!(tuned_sql.lsm.wal_preallocate.enabled);
-        assert!(tuned_sql.group_commit.commit_delay.enabled);
-        assert_eq!(tuned_sql.group_commit.commit_delay.delay_us, 500);
+        for invalid in [
+            &["--sql-backend", "unknown"][..],
+            &["--sql-mode", "--sql-group-commit-delay-us", "500"][..],
+            &["--sql-mode", "--sql-block-cache-auto"][..],
+            &[
+                "--sql-mode",
+                "--sql-block-cache",
+                "--sql-block-cache-mb",
+                "0",
+            ][..],
+        ] {
+            assert!(parse_cli(invalid).to_sql_config().is_err(), "args: {invalid:?}");
+        }
+        assert!(
+            parse_cli(&["--server-mode", "--server-max-clients", "0"])
+                .to_server_config()
+                .is_err()
+        );
     }
 
     #[test]
-    fn test_raft_sql_config_fail_closed_and_validation() {
-        let disabled = test_config().to_raft_sql_config().unwrap();
-        assert!(!disabled.enabled);
+    fn test_raft_sql_config_flags() {
+        for args in [
+            &[][..],
+            &["--sql-mode"][..],
+            &["--raft-mode"][..],
+        ] {
+            assert!(!parse_cli(args).to_raft_sql_config().unwrap().enabled);
+        }
 
-        let sql_only = Config {
-            sql_mode: true,
-            ..test_config()
-        };
-        assert!(!sql_only.to_raft_sql_config().unwrap().enabled);
+        let raft_defaults = parse_cli(&["--sql-mode", "--raft-mode"])
+            .to_raft_sql_config()
+            .unwrap();
+        assert_eq!(
+            raft_defaults.default_read_consistency,
+            ReadConsistency::Linearizable
+        );
+        assert!(!raft_defaults.secondary_indexes.enabled);
+        assert!(!raft_defaults.binary_batch.enabled);
+        assert!(!raft_defaults.single_wal_apply.enabled);
+        assert!(!raft_defaults.single_wal_apply.async_checkpoint.enabled);
+        assert!(!raft_defaults.lsm.block_cache.enabled);
+        assert!(!raft_defaults.lsm.block_cache.auto_size);
+        assert!(!raft_defaults.binary_rpc.enabled);
+        assert_eq!(raft_defaults.wal.durability, DurabilityMode::Fsync);
 
-        let raft_only = Config {
-            raft_mode: true,
-            ..test_config()
-        };
-        assert!(!raft_only.to_raft_sql_config().unwrap().enabled);
-
-        let valid = Config {
+        let enabled = Config {
             sql_mode: true,
             raft_mode: true,
             raft_node_id: 1,
@@ -676,196 +610,59 @@ mod tests {
             sql_group_commit_delay_us: 250,
             sql_bg_maintenance: true,
             sql_wal_prealloc: true,
-            ..test_config()
-        };
-        let cfg = valid.to_raft_sql_config().unwrap();
-        assert!(cfg.enabled);
-        assert_eq!(cfg.node_id, 1);
-        assert_eq!(cfg.peers.len(), 2);
-        assert_eq!(cfg.default_read_consistency, ReadConsistency::LocalStale);
-        assert!(cfg.lsm.background_maintenance.enabled);
-        assert!(cfg.lsm.wal_preallocate.enabled);
-        assert!(cfg.wal.preallocate_enabled);
-        assert!(cfg.group_commit.enabled);
-        assert_eq!(cfg.group_commit.commit_delay.delay_us, 250);
-
-        let linearizable = Config {
-            sql_mode: true,
-            raft_mode: true,
-            sql_read_local: false,
-            ..test_config()
-        };
-        assert_eq!(
-            linearizable
-                .to_raft_sql_config()
-                .unwrap()
-                .default_read_consistency,
-            ReadConsistency::Linearizable
-        );
-
-        let bad_bind = Config {
-            sql_mode: true,
-            raft_mode: true,
-            raft_http_bind: "not-a-socket-addr".to_string(),
-            ..test_config()
-        };
-        assert!(bad_bind.to_raft_sql_config().is_err());
-
-        let bad_peer = Config {
-            sql_mode: true,
-            raft_mode: true,
-            raft_peers: "badpeer".to_string(),
-            ..test_config()
-        };
-        assert!(bad_peer.to_raft_sql_config().is_err());
-
-        let bad_delay = Config {
-            sql_mode: true,
-            raft_mode: true,
-            sql_group_commit_delay_us: 100,
-            ..test_config()
-        };
-        assert!(bad_delay.to_raft_sql_config().is_err());
-    }
-
-    #[test]
-    fn test_index_binary_single_wal_and_durability_flags() {
-        let defaults = Config::try_parse_from(["ceredb"]).unwrap();
-        assert!(!defaults.sql_secondary_indexes);
-        assert!(!defaults.sql_binary_batch);
-        assert!(!defaults.raft_single_wal);
-        assert!(!defaults.raft_async_checkpoint);
-        assert_eq!(defaults.raft_durability, "fsync");
-
-        let sql_defaults = defaults.to_sql_config().unwrap();
-        assert!(!sql_defaults.secondary_indexes.enabled);
-        assert!(!sql_defaults.binary_batch.enabled);
-
-        let raft_defaults = Config {
-            sql_mode: true,
-            raft_mode: true,
-            ..test_config()
-        }
-        .to_raft_sql_config()
-        .unwrap();
-        assert!(!raft_defaults.secondary_indexes.enabled);
-        assert!(!raft_defaults.binary_batch.enabled);
-        assert!(!raft_defaults.single_wal_apply.enabled);
-        assert!(!raft_defaults.single_wal_apply.async_checkpoint.enabled);
-        assert_eq!(raft_defaults.wal.durability, DurabilityMode::Fsync);
-
-        let enabled = Config {
-            sql_mode: true,
-            raft_mode: true,
             sql_secondary_indexes: true,
             sql_binary_batch: true,
             raft_single_wal: true,
             raft_async_checkpoint: true,
+            raft_binary_rpc: true,
             raft_durability: "QUORUM-MEM".to_string(),
-            ..test_config()
-        };
-        let enabled_sql = enabled.to_sql_config().unwrap();
-        assert!(enabled_sql.secondary_indexes.enabled);
-        assert!(enabled_sql.binary_batch.enabled);
-
-        let enabled_raft = enabled.to_raft_sql_config().unwrap();
-        assert!(enabled_raft.secondary_indexes.enabled);
-        assert!(enabled_raft.binary_batch.enabled);
-        assert!(enabled_raft.single_wal_apply.enabled);
-        assert!(enabled_raft.single_wal_apply.async_checkpoint.enabled);
-        assert_eq!(enabled_raft.wal.durability, DurabilityMode::QuorumMemory);
-
-        let async_without_single_wal = Config {
-            sql_mode: true,
-            raft_mode: true,
-            raft_async_checkpoint: true,
-            ..test_config()
-        };
-        let err = async_without_single_wal.to_raft_sql_config().unwrap_err();
-        assert!(err.contains("--raft-async-checkpoint requires --raft-single-wal"));
-
-        let invalid = Config {
-            sql_mode: true,
-            raft_mode: true,
-            raft_durability: "async".to_string(),
-            ..test_config()
-        };
-        let err = invalid.to_raft_sql_config().unwrap_err();
-        assert!(err.contains("invalid --raft-durability 'async'"));
-    }
-
-    #[test]
-    fn test_block_cache_and_binary_rpc_flags() {
-        let defaults = Config::try_parse_from(["ceredb"]).unwrap();
-        assert!(!defaults.raft_binary_rpc);
-        assert!(!defaults.sql_block_cache);
-        assert_eq!(defaults.sql_block_cache_mb, 256);
-        assert!(!defaults.sql_block_cache_auto);
-
-        let sql_defaults = defaults.to_sql_config().unwrap();
-        assert!(!sql_defaults.lsm.block_cache.enabled);
-        assert!(!sql_defaults.lsm.block_cache.auto_size);
-
-        let raft_defaults = Config {
-            sql_mode: true,
-            raft_mode: true,
             ..test_config()
         }
         .to_raft_sql_config()
         .unwrap();
-        assert!(!raft_defaults.lsm.block_cache.enabled);
-        assert!(!raft_defaults.lsm.block_cache.auto_size);
-        assert!(!raft_defaults.binary_rpc.enabled);
+        assert!(enabled.enabled);
+        assert_eq!(enabled.node_id, 1);
+        assert_eq!(enabled.peers.len(), 2);
+        assert_eq!(enabled.default_read_consistency, ReadConsistency::LocalStale);
+        assert!(enabled.lsm.background_maintenance.enabled);
+        assert!(enabled.lsm.wal_preallocate.enabled);
+        assert!(enabled.wal.preallocate_enabled);
+        assert!(enabled.group_commit.enabled);
+        assert_eq!(enabled.group_commit.commit_delay.delay_us, 250);
+        assert!(enabled.secondary_indexes.enabled);
+        assert!(enabled.binary_batch.enabled);
+        assert!(enabled.single_wal_apply.enabled);
+        assert!(enabled.single_wal_apply.async_checkpoint.enabled);
+        assert!(enabled.binary_rpc.enabled);
+        assert_eq!(enabled.wal.durability, DurabilityMode::QuorumMemory);
 
-        let fixed = Config::try_parse_from([
-            "ceredb",
-            "--sql-mode",
-            "--sql-block-cache",
-            "--sql-block-cache-mb",
-            "128",
-        ])
-        .unwrap();
-        let fixed_sql = fixed.to_sql_config().unwrap();
-        assert!(fixed_sql.lsm.block_cache.enabled);
-        assert!(!fixed_sql.lsm.block_cache.auto_size);
-        assert_eq!(
-            fixed_sql.lsm.block_cache.capacity_bytes,
-            128 * 1024 * 1024
-        );
-
-        let auto = Config::try_parse_from([
-            "ceredb",
-            "--sql-mode",
-            "--sql-block-cache",
-            "--sql-block-cache-auto",
-        ])
-        .unwrap();
-        let auto_sql = auto.to_sql_config().unwrap();
-        assert!(auto_sql.lsm.block_cache.enabled);
-        assert!(auto_sql.lsm.block_cache.auto_size);
-
-        let auto_without_cache =
-            Config::try_parse_from(["ceredb", "--sql-mode", "--sql-block-cache-auto"]).unwrap();
-        assert!(auto_without_cache.to_sql_config().is_err());
-
-        let zero_mb = Config::try_parse_from([
-            "ceredb",
-            "--sql-mode",
-            "--sql-block-cache",
-            "--sql-block-cache-mb",
-            "0",
-        ])
-        .unwrap();
-        assert!(zero_mb.to_sql_config().is_err());
-
-        let bin_rpc = Config::try_parse_from([
-            "ceredb",
-            "--sql-mode",
-            "--raft-mode",
-            "--raft-binary-rpc",
-        ])
-        .unwrap();
-        let bin_rpc_cfg = bin_rpc.to_raft_sql_config().unwrap();
-        assert!(bin_rpc_cfg.binary_rpc.enabled);
+        for (args, expected_substr) in [
+            (
+                &["--sql-mode", "--raft-mode", "--raft-http-bind", "not-a-socket-addr"][..],
+                "invalid --raft-http-bind",
+            ),
+            (
+                &["--sql-mode", "--raft-mode", "--raft-peers", "badpeer"][..],
+                "invalid --raft-peers",
+            ),
+            (
+                &["--sql-mode", "--raft-mode", "--sql-group-commit-delay-us", "100"][..],
+                "--sql-group-commit-delay-us requires --sql-group-commit",
+            ),
+            (
+                &["--sql-mode", "--raft-mode", "--raft-async-checkpoint"][..],
+                "--raft-async-checkpoint requires --raft-single-wal",
+            ),
+            (
+                &["--sql-mode", "--raft-mode", "--raft-durability", "async"][..],
+                "invalid --raft-durability 'async'",
+            ),
+        ] {
+            let err = parse_cli(args).to_raft_sql_config().unwrap_err();
+            assert!(
+                err.contains(expected_substr),
+                "expected '{expected_substr}' in '{err}' for {args:?}"
+            );
+        }
     }
 }

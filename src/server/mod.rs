@@ -93,18 +93,7 @@ impl ServerMetrics {
     fn on_client_open(&self) {
         self.accepted_clients.fetch_add(1, Ordering::SeqCst);
         let active = self.active_clients.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut peak = self.peak_active_clients.load(Ordering::SeqCst);
-        while active > peak {
-            match self.peak_active_clients.compare_exchange_weak(
-                peak,
-                active,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => break,
-                Err(actual) => peak = actual,
-            }
-        }
+        self.peak_active_clients.fetch_max(active, Ordering::SeqCst);
     }
 
     fn on_client_close(&self) {
@@ -176,10 +165,6 @@ where
         let mut accept_error: Option<DBError> = None;
 
         loop {
-            if shutdown.is_cancelled() {
-                session_shutdown.cancel();
-                break;
-            }
             let permit = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => {
@@ -247,40 +232,18 @@ where
                         }
                     };
                     metrics.on_request();
-                    match entrypoint.handle(ctx, line).await {
-                        EntrypointReply::Continue(payload) => {
-                            if channel
-                                .send_response(ClientResponse {
-                                    status: ResponseStatus::Ok,
-                                    payload,
-                                })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        EntrypointReply::Err(payload) => {
-                            if channel
-                                .send_response(ClientResponse {
-                                    status: ResponseStatus::Err,
-                                    payload,
-                                })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        EntrypointReply::Close(payload) => {
-                            let _ = channel
-                                .send_response(ClientResponse {
-                                    status: ResponseStatus::Bye,
-                                    payload,
-                                })
-                                .await;
-                            break;
-                        }
+                    let (status, payload, close) = match entrypoint.handle(ctx, line).await {
+                        EntrypointReply::Continue(payload) => (ResponseStatus::Ok, payload, false),
+                        EntrypointReply::Err(payload) => (ResponseStatus::Err, payload, false),
+                        EntrypointReply::Close(payload) => (ResponseStatus::Bye, payload, true),
+                    };
+                    if channel
+                        .send_response(ClientResponse { status, payload })
+                        .await
+                        .is_err()
+                        || close
+                    {
+                        break;
                     }
                 }
                 entrypoint.on_disconnect(ctx);

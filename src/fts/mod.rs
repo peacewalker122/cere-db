@@ -1,6 +1,7 @@
 use crate::api::api::{AsyncKVEngine, BatchOperation};
 use crate::error::DBError;
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeBounds;
 
 const NAMESPACE: &[u8] = b"\0ceredb:fts:v1:";
@@ -120,82 +121,9 @@ impl<E: AsyncKVEngine> FtsIndex<E> {
     }
 
     pub async fn put_document(&mut self, id: DocumentId, document: Vec<u8>) -> Result<(), DBError> {
-        self.engine.await_pending_writes().await?;
-        let text = std::str::from_utf8(&document).map_err(|error| {
-            DBError::StorageError(format!("document is not valid UTF-8: {error}"))
-        })?;
-        let frequencies = tokenize(text);
-        let old = self.load_document_state(&id).await?;
-        let (mut count, mut total) = self.load_stats().await?;
-        let old_frequency = old
-            .as_ref()
-            .map(|(_, terms, _)| terms.clone())
-            .unwrap_or_default();
-        let old_length = old.as_ref().map_or(0, |(_, _, length)| *length);
-        let new_length = frequencies.values().try_fold(0u64, |sum, tf| {
-            sum.checked_add(*tf)
-                .ok_or_else(|| corrupt("document length overflow"))
-        })?;
-        if old.is_none() {
-            count = count
-                .checked_add(1)
-                .ok_or_else(|| corrupt("document count overflow"))?;
-        }
-        total = total
-            .checked_sub(old_length)
-            .and_then(|value| value.checked_add(new_length))
-            .ok_or_else(|| corrupt("corpus length overflow"))?;
-        let mut operations = Vec::new();
-        for term in old_frequency
-            .keys()
-            .chain(frequencies.keys())
-            .collect::<BTreeSet<_>>()
-        {
-            let previous = old_frequency.get(term).copied().unwrap_or(0);
-            let next = frequencies.get(term).copied().unwrap_or(0);
-            if previous != next {
-                let df = self.load_df(term).await?;
-                let updated = match (previous == 0, next == 0) {
-                    (true, false) => df
-                        .checked_add(1)
-                        .ok_or_else(|| corrupt("document frequency overflow"))?,
-                    (false, true) => df
-                        .checked_sub(1)
-                        .ok_or_else(|| corrupt("document frequency underflow"))?,
-                    _ => df,
-                };
-                if updated == 0 {
-                    operations.push(BatchOperation::Delete { key: df_key(term)? });
-                } else {
-                    operations.push(BatchOperation::Put {
-                        key: df_key(term)?,
-                        value: updated.to_be_bytes().to_vec(),
-                    });
-                }
-                if next == 0 {
-                    operations.push(BatchOperation::Delete {
-                        key: posting_key(term, &id)?,
-                    });
-                } else {
-                    operations.push(BatchOperation::Put {
-                        key: posting_key(term, &id)?,
-                        value: next.to_be_bytes().to_vec(),
-                    });
-                }
-            }
-        }
-        operations.push(BatchOperation::Put {
-            key: document_key(&id)?,
-            value: document,
-        });
-        operations.push(BatchOperation::Put {
-            key: forward_key(&id)?,
-            value: encode_terms(&frequencies)?,
-        });
-        operations.push(BatchOperation::Put {
-            key: STATS_KEY.to_vec(),
-            value: encode_stats(count, total),
-        });
+        let frequencies = parse_document_terms(&document)?;
+        let final_documents = BTreeMap::from([(id, (document, frequencies))]);
+        let operations = self.build_put_operations(final_documents).await?;
         self.engine.write_batch(operations).await
     }
 
@@ -223,104 +151,11 @@ impl<E: AsyncKVEngine> FtsIndex<E> {
 
         let mut final_documents = BTreeMap::new();
         for (id, document) in documents {
-            let frequencies = {
-                let text = std::str::from_utf8(&document).map_err(|error| {
-                    DBError::StorageError(format!("document is not valid UTF-8: {error}"))
-                })?;
-                tokenize(text)
-            };
+            let frequencies = parse_document_terms(&document)?;
             final_documents.insert(id, (document, frequencies));
         }
 
-        self.engine.await_pending_writes().await?;
-        let mut old_states = BTreeMap::new();
-        for id in final_documents.keys() {
-            old_states.insert(id.clone(), self.load_document_state(id).await?);
-        }
-        let (mut count, mut total) = self.load_stats().await?;
-        let mut df_deltas: BTreeMap<String, i64> = BTreeMap::new();
-        let mut operations = Vec::new();
-        for (id, (document, frequencies)) in &final_documents {
-            let old = old_states.get(id).expect("state loaded for every batch ID");
-            let old_terms = old.as_ref().map(|(_, terms, _)| terms);
-            let old_length = old.as_ref().map_or(0, |(_, _, length)| *length);
-            let new_length = frequencies.values().try_fold(0u64, |sum, tf| {
-                sum.checked_add(*tf)
-                    .ok_or_else(|| corrupt("document length overflow"))
-            })?;
-            if old.is_none() {
-                count = count
-                    .checked_add(1)
-                    .ok_or_else(|| corrupt("document count overflow"))?;
-            }
-            total = total
-                .checked_sub(old_length)
-                .and_then(|v| v.checked_add(new_length))
-                .ok_or_else(|| corrupt("corpus length overflow"))?;
-            let terms: BTreeSet<_> = old_terms
-                .into_iter()
-                .flat_map(|terms| terms.keys())
-                .chain(frequencies.keys())
-                .collect();
-            for term in terms {
-                let previous = old_terms
-                    .and_then(|terms| terms.get(term))
-                    .copied()
-                    .unwrap_or(0);
-                let next = frequencies.get(term).copied().unwrap_or(0);
-                if previous != next {
-                    if previous == 0 && next != 0 {
-                        *df_deltas.entry(term.clone()).or_default() += 1;
-                    } else if previous != 0 && next == 0 {
-                        *df_deltas.entry(term.clone()).or_default() -= 1;
-                    }
-                    if next == 0 {
-                        operations.push(BatchOperation::Delete {
-                            key: posting_key(term, id)?,
-                        });
-                    } else {
-                        operations.push(BatchOperation::Put {
-                            key: posting_key(term, id)?,
-                            value: next.to_be_bytes().to_vec(),
-                        });
-                    }
-                }
-            }
-            operations.push(BatchOperation::Put {
-                key: document_key(id)?,
-                value: document.clone(),
-            });
-            operations.push(BatchOperation::Put {
-                key: forward_key(id)?,
-                value: encode_terms(frequencies)?,
-            });
-        }
-        for (term, delta) in df_deltas {
-            let current = self.load_df(&term).await?;
-            let updated = if delta >= 0 {
-                current
-                    .checked_add(delta as u64)
-                    .ok_or_else(|| corrupt("document frequency overflow"))?
-            } else {
-                current
-                    .checked_sub(delta.unsigned_abs())
-                    .ok_or_else(|| corrupt("document frequency underflow"))?
-            };
-            if updated == 0 {
-                operations.push(BatchOperation::Delete {
-                    key: df_key(&term)?,
-                });
-            } else {
-                operations.push(BatchOperation::Put {
-                    key: df_key(&term)?,
-                    value: updated.to_be_bytes().to_vec(),
-                });
-            }
-        }
-        operations.push(BatchOperation::Put {
-            key: STATS_KEY.to_vec(),
-            value: encode_stats(count, total),
-        });
+        let operations = self.build_put_operations(final_documents).await?;
         let mutation_bytes = operations.iter().try_fold(0usize, |sum, operation| {
             let (key, value_len) = match operation {
                 BatchOperation::Put { key, value } => (key, value.len()),
@@ -357,23 +192,14 @@ impl<E: AsyncKVEngine> FtsIndex<E> {
             .checked_sub(length)
             .ok_or_else(|| corrupt("corpus length underflow"))?;
         let mut operations = Vec::new();
+        let mut df_deltas = BTreeMap::new();
         for term in terms.keys() {
-            let df = self.load_df(term).await?;
-            let df = df
-                .checked_sub(1)
-                .ok_or_else(|| corrupt("document frequency underflow"))?;
-            if df == 0 {
-                operations.push(BatchOperation::Delete { key: df_key(term)? });
-            } else {
-                operations.push(BatchOperation::Put {
-                    key: df_key(term)?,
-                    value: df.to_be_bytes().to_vec(),
-                });
-            }
+            df_deltas.insert(term.clone(), -1);
             operations.push(BatchOperation::Delete {
                 key: posting_key(term, id)?,
             });
         }
+        self.apply_df_deltas(df_deltas, &mut operations).await?;
         operations.push(BatchOperation::Delete {
             key: document_key(id)?,
         });
@@ -397,59 +223,29 @@ impl<E: AsyncKVEngine> FtsIndex<E> {
     }
 
     pub async fn search(&self, query: FtsQuery, limit: usize) -> Result<Vec<SearchHit>, DBError> {
-        self.engine.await_pending_writes().await?;
-        if limit > MAX_LIMIT {
-            return Err(DBError::StorageError(
-                "FTS result limit exceeds 1000".into(),
-            ));
-        }
-        let is_and = matches!(&query, FtsQuery::And(_));
-        let input = match query {
-            FtsQuery::And(terms) | FtsQuery::Or(terms) => terms,
-        };
-        let terms = normalize_terms(input);
-        if terms.is_empty() {
-            return Err(DBError::StorageError(
-                "FTS query contains no searchable terms".into(),
-            ));
-        }
-        if terms.len() > MAX_QUERY_TERMS {
-            return Err(DBError::StorageError(
-                "FTS query exceeds 32 distinct terms".into(),
-            ));
-        }
+        let (is_and, terms) = self.prepare_query(query, limit).await?;
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let mut matches: Option<BTreeSet<DocumentId>> = None;
-        let mut posting_sets = Vec::new();
+        let mut posting_sets = Vec::with_capacity(terms.len());
         for term in &terms {
-            let prefix = posting_prefix(term)?;
-            let rows = self.engine.scan(prefix_range(&prefix)).await?;
-            let mut ids = BTreeSet::new();
-            for (key, value) in rows {
-                let (id, tf) = parse_posting(&prefix, &key, &value)?;
-                if tf == 0 {
-                    return Err(corrupt("zero posting frequency"));
-                }
-                self.validate_posting(&id, term).await?;
-                ids.insert(id);
-            }
-            posting_sets.push(ids);
+            posting_sets.push(self.load_term_postings(term).await?.into_keys().collect::<BTreeSet<_>>());
         }
-        if is_and {
+        let matches = if is_and {
             posting_sets.sort_by_key(BTreeSet::len);
+            let mut result: Option<BTreeSet<DocumentId>> = None;
             for ids in posting_sets {
-                matches = Some(match matches {
+                result = Some(match result {
                     None => ids,
                     Some(current) => current.intersection(&ids).cloned().collect(),
                 });
             }
+            result.unwrap_or_default()
         } else {
-            matches = Some(posting_sets.into_iter().flatten().collect());
-        }
+            posting_sets.into_iter().flatten().collect()
+        };
         let mut hits = Vec::new();
-        for id in matches.unwrap_or_default().into_iter().take(limit) {
+        for id in matches.into_iter().take(limit) {
             let document = self
                 .engine
                 .get(&document_key(&id)?)
@@ -469,27 +265,7 @@ impl<E: AsyncKVEngine> FtsIndex<E> {
         limit: usize,
         config: Bm25Config,
     ) -> Result<Vec<RankedSearchHit>, DBError> {
-        self.engine.await_pending_writes().await?;
-        if limit > MAX_LIMIT {
-            return Err(DBError::StorageError(
-                "FTS result limit exceeds 1000".into(),
-            ));
-        }
-        let is_and = matches!(&query, FtsQuery::And(_));
-        let input = match query {
-            FtsQuery::And(terms) | FtsQuery::Or(terms) => terms,
-        };
-        let terms = normalize_terms(input);
-        if terms.is_empty() {
-            return Err(DBError::StorageError(
-                "FTS query contains no searchable terms".into(),
-            ));
-        }
-        if terms.len() > MAX_QUERY_TERMS {
-            return Err(DBError::StorageError(
-                "FTS query exceeds 32 distinct terms".into(),
-            ));
-        }
+        let (is_and, terms) = self.prepare_query(query, limit).await?;
         let (count, total) = self.load_stats().await?;
         if count == 0 || total == 0 {
             if count == 0 && total != 0 {
@@ -512,22 +288,13 @@ impl<E: AsyncKVEngine> FtsIndex<E> {
         if !average.is_finite() || average <= 0.0 {
             return Err(corrupt("invalid average document length"));
         }
-        let mut per_term = Vec::new();
+        let mut per_term = Vec::with_capacity(terms.len());
         for term in &terms {
             let df = self.load_df(term).await?;
             if df > count {
                 return Err(corrupt("document frequency exceeds document count"));
             }
-            let prefix = posting_prefix(term)?;
-            let mut frequencies = BTreeMap::new();
-            for (key, value) in self.engine.scan(prefix_range(&prefix)).await? {
-                let (id, tf) = parse_posting(&prefix, &key, &value)?;
-                if tf == 0 {
-                    return Err(corrupt("zero posting frequency"));
-                }
-                self.validate_posting(&id, term).await?;
-                frequencies.insert(id, tf);
-            }
+            let frequencies = self.load_term_postings(term).await?;
             if frequencies.len() as u64 != df {
                 return Err(corrupt("document frequency disagrees with postings"));
             }
@@ -558,8 +325,7 @@ impl<E: AsyncKVEngine> FtsIndex<E> {
             for (term, idf, postings) in &per_term {
                 if let Some(tf) = postings.get(&id) {
                     let tf = *tf as f64;
-                    let dl_ratio = length as f64 / average;
-                    let length_factor = (1.0 - config.b) + config.b * dl_ratio;
+                    let length_factor = (1.0 - config.b) + config.b * (length as f64 / average);
                     let contribution = if config.k1 <= 1.0 {
                         idf * (tf * (1.0 + config.k1)) / (tf + config.k1 * length_factor)
                     } else {
@@ -592,6 +358,135 @@ impl<E: AsyncKVEngine> FtsIndex<E> {
         });
         ranked.truncate(limit);
         Ok(ranked)
+    }
+
+    async fn build_put_operations(
+        &self,
+        final_documents: BTreeMap<DocumentId, (Vec<u8>, BTreeMap<String, u64>)>,
+    ) -> Result<Vec<BatchOperation>, DBError> {
+        self.engine.await_pending_writes().await?;
+        let mut old_states = BTreeMap::new();
+        for id in final_documents.keys() {
+            old_states.insert(id.clone(), self.load_document_state(id).await?);
+        }
+        let (mut count, mut total) = self.load_stats().await?;
+        let mut df_deltas: BTreeMap<String, i64> = BTreeMap::new();
+        let mut operations = Vec::new();
+        for (id, (document, frequencies)) in final_documents {
+            let old = old_states.get(&id).expect("state loaded for every batch ID");
+            let old_terms = old.as_ref().map(|(_, terms, _)| terms);
+            let old_length = old.as_ref().map_or(0, |(_, _, length)| *length);
+            let new_length = sum_term_frequencies(&frequencies, || {
+                corrupt("document length overflow")
+            })?;
+            if old.is_none() {
+                count = count
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt("document count overflow"))?;
+            }
+            total = total
+                .checked_sub(old_length)
+                .and_then(|value| value.checked_add(new_length))
+                .ok_or_else(|| corrupt("corpus length overflow"))?;
+            let terms: BTreeSet<_> = old_terms
+                .into_iter()
+                .flat_map(BTreeMap::keys)
+                .chain(frequencies.keys())
+                .collect();
+            for term in terms {
+                let previous = old_terms
+                    .and_then(|terms| terms.get(term))
+                    .copied()
+                    .unwrap_or(0);
+                let next = frequencies.get(term).copied().unwrap_or(0);
+                if previous != next {
+                    match (previous == 0, next == 0) {
+                        (true, false) => *df_deltas.entry(term.clone()).or_default() += 1,
+                        (false, true) => *df_deltas.entry(term.clone()).or_default() -= 1,
+                        _ => {}
+                    }
+                    operations.push(put_or_delete_u64(posting_key(term, &id)?, next));
+                }
+            }
+            operations.push(BatchOperation::Put {
+                key: document_key(&id)?,
+                value: document,
+            });
+            operations.push(BatchOperation::Put {
+                key: forward_key(&id)?,
+                value: encode_terms(&frequencies)?,
+            });
+        }
+        self.apply_df_deltas(df_deltas, &mut operations).await?;
+        operations.push(BatchOperation::Put {
+            key: STATS_KEY.to_vec(),
+            value: encode_stats(count, total),
+        });
+        Ok(operations)
+    }
+
+    async fn apply_df_deltas(
+        &self,
+        df_deltas: BTreeMap<String, i64>,
+        operations: &mut Vec<BatchOperation>,
+    ) -> Result<(), DBError> {
+        for (term, delta) in df_deltas {
+            let current = self.load_df(&term).await?;
+            let updated = if delta >= 0 {
+                current
+                    .checked_add(delta as u64)
+                    .ok_or_else(|| corrupt("document frequency overflow"))?
+            } else {
+                current
+                    .checked_sub(delta.unsigned_abs())
+                    .ok_or_else(|| corrupt("document frequency underflow"))?
+            };
+            operations.push(put_or_delete_u64(df_key(&term)?, updated));
+        }
+        Ok(())
+    }
+
+    async fn prepare_query(
+        &self,
+        query: FtsQuery,
+        limit: usize,
+    ) -> Result<(bool, Vec<String>), DBError> {
+        self.engine.await_pending_writes().await?;
+        if limit > MAX_LIMIT {
+            return Err(DBError::StorageError(
+                "FTS result limit exceeds 1000".into(),
+            ));
+        }
+        let is_and = matches!(&query, FtsQuery::And(_));
+        let input = match query {
+            FtsQuery::And(terms) | FtsQuery::Or(terms) => terms,
+        };
+        let terms = normalize_terms(input);
+        if terms.is_empty() {
+            return Err(DBError::StorageError(
+                "FTS query contains no searchable terms".into(),
+            ));
+        }
+        if terms.len() > MAX_QUERY_TERMS {
+            return Err(DBError::StorageError(
+                "FTS query exceeds 32 distinct terms".into(),
+            ));
+        }
+        Ok((is_and, terms))
+    }
+
+    async fn load_term_postings(&self, term: &str) -> Result<BTreeMap<DocumentId, u64>, DBError> {
+        let prefix = posting_prefix(term)?;
+        let mut frequencies = BTreeMap::new();
+        for (key, value) in self.engine.scan(prefix_range(&prefix)).await? {
+            let (id, tf) = parse_posting(&prefix, &key, &value)?;
+            if tf == 0 {
+                return Err(corrupt("zero posting frequency"));
+            }
+            self.validate_posting(&id, term).await?;
+            frequencies.insert(id, tf);
+        }
+        Ok(frequencies)
     }
 
     async fn load_stats(&self) -> Result<(u64, u64), DBError> {
@@ -658,21 +553,15 @@ impl<E: AsyncKVEngine> FtsIndex<E> {
 impl<E: AsyncKVEngine> AsyncKVEngine for FtsIndex<E> {
     async fn get(&self, key: &[u8]) -> Result<Option<Cow<'_, Vec<u8>>>, DBError> {
         self.engine.await_pending_writes().await?;
-        if reserved(key) {
-            return Err(reserved_error());
-        }
+        reject_reserved(key)?;
         self.engine.get(key).await
     }
     async fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), DBError> {
-        if reserved(&key) {
-            return Err(reserved_error());
-        }
+        reject_reserved(&key)?;
         self.engine.put(key, value).await
     }
     async fn delete(&mut self, key: Vec<u8>) -> Result<(), DBError> {
-        if reserved(&key) {
-            return Err(reserved_error());
-        }
+        reject_reserved(&key)?;
         self.engine.delete(key).await
     }
     async fn write_batch(&mut self, operations: Vec<BatchOperation>) -> Result<(), DBError> {
@@ -680,9 +569,7 @@ impl<E: AsyncKVEngine> AsyncKVEngine for FtsIndex<E> {
             let key = match operation {
                 BatchOperation::Put { key, .. } | BatchOperation::Delete { key } => key,
             };
-            if reserved(key) {
-                return Err(reserved_error());
-            }
+            reject_reserved(key)?;
         }
         self.engine.write_batch(operations).await
     }
@@ -705,7 +592,31 @@ impl<E: AsyncKVEngine> AsyncKVEngine for FtsIndex<E> {
     }
 }
 
-use std::collections::{BTreeMap, BTreeSet};
+fn parse_document_terms(document: &[u8]) -> Result<BTreeMap<String, u64>, DBError> {
+    let text = std::str::from_utf8(document)
+        .map_err(|error| DBError::StorageError(format!("document is not valid UTF-8: {error}")))?;
+    Ok(tokenize(text))
+}
+
+fn sum_term_frequencies(
+    terms: &BTreeMap<String, u64>,
+    err: fn() -> DBError,
+) -> Result<u64, DBError> {
+    terms
+        .values()
+        .try_fold(0u64, |sum, tf| sum.checked_add(*tf).ok_or_else(err))
+}
+
+fn put_or_delete_u64(key: Vec<u8>, value: u64) -> BatchOperation {
+    if value == 0 {
+        BatchOperation::Delete { key }
+    } else {
+        BatchOperation::Put {
+            key,
+            value: value.to_be_bytes().to_vec(),
+        }
+    }
+}
 
 fn tokenize(text: &str) -> BTreeMap<String, u64> {
     let mut terms = BTreeMap::new();
@@ -720,7 +631,7 @@ fn tokenize(text: &str) -> BTreeMap<String, u64> {
     if !current.is_empty() {
         *terms.entry(current).or_insert(0) += 1;
     }
-    terms.into_iter().collect()
+    terms
 }
 
 fn normalize_terms(input: Vec<String>) -> Vec<String> {
@@ -740,35 +651,28 @@ fn encode_component(value: &[u8], output: &mut Vec<u8>) -> Result<(), DBError> {
     Ok(())
 }
 
-fn record_key(marker: u8, id: &DocumentId) -> Result<Vec<u8>, DBError> {
+fn marked_key(marker: u8, component: &[u8]) -> Result<Vec<u8>, DBError> {
     let mut key = NAMESPACE.to_vec();
     key.push(marker);
-    encode_component(id.as_str().as_bytes(), &mut key)?;
+    encode_component(component, &mut key)?;
     Ok(key)
 }
 fn document_key(id: &DocumentId) -> Result<Vec<u8>, DBError> {
-    record_key(DOCUMENT_MARKER, id)
+    marked_key(DOCUMENT_MARKER, id.as_str().as_bytes())
 }
 fn forward_key(id: &DocumentId) -> Result<Vec<u8>, DBError> {
-    record_key(FORWARD_MARKER, id)
+    marked_key(FORWARD_MARKER, id.as_str().as_bytes())
 }
 fn posting_prefix(term: &str) -> Result<Vec<u8>, DBError> {
-    let mut key = NAMESPACE.to_vec();
-    key.push(POSTING_MARKER);
-    encode_component(term.as_bytes(), &mut key)?;
-    Ok(key)
+    marked_key(POSTING_MARKER, term.as_bytes())
 }
 fn posting_key(term: &str, id: &DocumentId) -> Result<Vec<u8>, DBError> {
     let mut key = posting_prefix(term)?;
     encode_component(id.as_str().as_bytes(), &mut key)?;
     Ok(key)
 }
-
 fn df_key(term: &str) -> Result<Vec<u8>, DBError> {
-    let mut key = NAMESPACE.to_vec();
-    key.push(DF_MARKER);
-    encode_component(term.as_bytes(), &mut key)?;
-    Ok(key)
+    marked_key(DF_MARKER, term.as_bytes())
 }
 
 fn encode_terms(terms: &BTreeMap<String, u64>) -> Result<Vec<u8>, DBError> {
@@ -778,9 +682,8 @@ fn encode_terms(terms: &BTreeMap<String, u64>) -> Result<Vec<u8>, DBError> {
             .map_err(|_| DBError::StorageError("too many FTS terms".into()))?
             .to_be_bytes(),
     );
-    let length = terms.values().try_fold(0u64, |sum, tf| {
-        sum.checked_add(*tf)
-            .ok_or_else(|| DBError::StorageError("FTS document length overflow".into()))
+    let length = sum_term_frequencies(terms, || {
+        DBError::StorageError("FTS document length overflow".into())
     })?;
     bytes.extend_from_slice(&length.to_be_bytes());
     for (term, tf) in terms {
@@ -840,31 +743,34 @@ fn parse_posting(prefix: &[u8], key: &[u8], value: &[u8]) -> Result<(DocumentId,
     ))
 }
 
-fn read_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, DBError> {
+fn read_bytes<const N: usize>(
+    bytes: &[u8],
+    cursor: &mut usize,
+    truncated: &str,
+) -> Result<[u8; N], DBError> {
     let end = cursor
-        .checked_add(4)
+        .checked_add(N)
         .ok_or_else(|| corrupt("length overflow"))?;
-    let number = u32::from_be_bytes(
-        bytes
-            .get(*cursor..end)
-            .ok_or_else(|| corrupt("truncated length"))?
-            .try_into()?,
-    );
+    let array = bytes
+        .get(*cursor..end)
+        .ok_or_else(|| corrupt(truncated))?
+        .try_into()?;
     *cursor = end;
-    Ok(number)
+    Ok(array)
+}
+fn read_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, DBError> {
+    Ok(u32::from_be_bytes(read_bytes(
+        bytes,
+        cursor,
+        "truncated length",
+    )?))
 }
 fn read_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64, DBError> {
-    let end = cursor
-        .checked_add(8)
-        .ok_or_else(|| corrupt("length overflow"))?;
-    let number = u64::from_be_bytes(
-        bytes
-            .get(*cursor..end)
-            .ok_or_else(|| corrupt("truncated integer"))?
-            .try_into()?,
-    );
-    *cursor = end;
-    Ok(number)
+    Ok(u64::from_be_bytes(read_bytes(
+        bytes,
+        cursor,
+        "truncated integer",
+    )?))
 }
 fn decode_u64(bytes: &[u8]) -> Result<u64, DBError> {
     let mut cursor = 0;
@@ -923,8 +829,13 @@ fn namespace_range() -> (std::ops::Bound<Vec<u8>>, std::ops::Bound<Vec<u8>>) {
 fn reserved(key: &[u8]) -> bool {
     key.starts_with(NAMESPACE)
 }
-fn reserved_error() -> DBError {
-    DBError::StorageError("key belongs to the reserved FTS namespace".into())
+fn reject_reserved(key: &[u8]) -> Result<(), DBError> {
+    if reserved(key) {
+        return Err(DBError::StorageError(
+            "key belongs to the reserved FTS namespace".into(),
+        ));
+    }
+    Ok(())
 }
 fn corrupt(message: &str) -> DBError {
     DBError::Corrupted(message.into())
