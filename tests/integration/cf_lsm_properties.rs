@@ -960,6 +960,7 @@ fn cf_lsm_new_feature_flags_default_fail_closed() {
         background_maintenance: BackgroundMaintenanceConfig {
             enabled: true,
             max_frozen_memtables: 0,
+            ..BackgroundMaintenanceConfig::default()
         },
         ..CfLsmConfig::default()
     };
