@@ -30,8 +30,8 @@ pub use sql::{
     SqlStorageBackend, SqlStorageStats, SqlType, SqlValue,
 };
 pub use storage::cf_lsm::{
-    BackgroundMaintenanceConfig, BackgroundMaintenanceMetrics, CfLsmConfig, CfLsmStats,
-    ExternalWalConfig, WalPreallocateConfig,
+    AsyncCheckpointConfig, BackgroundMaintenanceConfig, BackgroundMaintenanceMetrics, CfLsmConfig,
+    CfLsmStats, ExternalWalConfig, WalPreallocateConfig,
 };
 pub use storage::config::StorageConfig;
 pub use storage::experimental::{CleanStats, ExperimentalEngine};

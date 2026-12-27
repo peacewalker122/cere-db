@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use ceredb::{
-    BackgroundMaintenanceConfig, BinaryAppendBatch, BinaryBatchConfig, BinaryIndexFetch, BinaryRow,
-    CfLsmConfig, CommitDelayConfig, DurabilityMode, GroupCommitConfig, MultiRaftCluster,
-    MultiRaftConfig, QueryResult, RaftSqlConfig, RaftSqlDatabase, RaftWalConfig,
+    AsyncCheckpointConfig, BackgroundMaintenanceConfig, BinaryAppendBatch, BinaryBatchConfig,
+    BinaryIndexFetch, BinaryRow, CfLsmConfig, CommitDelayConfig, DurabilityMode, GroupCommitConfig,
+    MultiRaftCluster, MultiRaftConfig, QueryResult, RaftSqlConfig, RaftSqlDatabase, RaftWalConfig,
     SecondaryIndexConfig, SingleWalApplyConfig, SqlConfig, SqlDatabase, SqlValue,
     WalPreallocateConfig,
 };
@@ -44,6 +44,7 @@ struct CliOptions {
     bulk_batches: usize,
     clients: usize,
     shards: usize,
+    async_checkpoint: bool,
     skip_poll: bool,
     skip_write: bool,
 }
@@ -61,6 +62,7 @@ impl Default for CliOptions {
             bulk_batches: 640,
             clients: 8,
             shards: 4,
+            async_checkpoint: false,
             skip_poll: false,
             skip_write: false,
         }
@@ -88,6 +90,7 @@ fn parse_args() -> Result<CliOptions, Box<dyn Error>> {
             "--bulk-batches" => opts.bulk_batches = parse_usize(&mut args, "--bulk-batches")?,
             "--clients" => opts.clients = parse_usize(&mut args, "--clients")?,
             "--shards" => opts.shards = parse_usize(&mut args, "--shards")?,
+            "--async-checkpoint" => opts.async_checkpoint = true,
             "--skip-poll" => opts.skip_poll = true,
             "--skip-write" => opts.skip_write = true,
             "--smoke" => {
@@ -103,7 +106,7 @@ fn parse_args() -> Result<CliOptions, Box<dyn Error>> {
             }
             "--help" | "-h" => {
                 println!(
-                    "usage: kafka_outbox_bench [--work-dir PATH] [--poll-rows N] [--polls N] [--poll-limit N] [--write-tx N] [--write-small-tx N] [--bulk-batch-size N] [--bulk-batches N] [--clients N] [--shards N] [--skip-poll] [--skip-write] [--smoke]"
+                    "usage: kafka_outbox_bench [--work-dir PATH] [--poll-rows N] [--polls N] [--poll-limit N] [--write-tx N] [--write-small-tx N] [--bulk-batch-size N] [--bulk-batches N] [--clients N] [--shards N] [--async-checkpoint] [--skip-poll] [--skip-write] [--smoke]"
                 );
                 std::process::exit(0);
             }
@@ -211,7 +214,12 @@ fn tuned_lsm() -> CfLsmConfig {
     }
 }
 
-fn tuned_raft_cfg(node_id: u64, durability: DurabilityMode, delay_us: u64) -> RaftSqlConfig {
+fn tuned_raft_cfg(
+    node_id: u64,
+    durability: DurabilityMode,
+    delay_us: u64,
+    async_checkpoint: bool,
+) -> RaftSqlConfig {
     let mut cfg = RaftSqlConfig::enabled(node_id, SocketAddr::from(([127, 0, 0, 1], 0)), Vec::new());
     cfg.lsm = tuned_lsm();
     cfg.wal = RaftWalConfig::enabled()
@@ -219,7 +227,11 @@ fn tuned_raft_cfg(node_id: u64, durability: DurabilityMode, delay_us: u64) -> Ra
         .with_durability(durability);
     cfg.group_commit = GroupCommitConfig::enabled()
         .with_commit_delay(CommitDelayConfig::enabled(delay_us.max(1)));
-    cfg.single_wal_apply = SingleWalApplyConfig::enabled();
+    cfg.single_wal_apply = if async_checkpoint {
+        SingleWalApplyConfig::enabled().with_async_checkpoint(AsyncCheckpointConfig::enabled())
+    } else {
+        SingleWalApplyConfig::enabled()
+    };
     cfg.secondary_indexes = SecondaryIndexConfig::enabled();
     cfg.binary_batch = BinaryBatchConfig::enabled();
     cfg.snapshot_logs_since_last = 100_000;
@@ -417,6 +429,7 @@ async fn bench_single_raft(
     opts: &CliOptions,
     durability: DurabilityMode,
     large_payload: bool,
+    async_checkpoint: bool,
     batch_rows: usize,
     total_batches: usize,
     label: String,
@@ -426,7 +439,7 @@ async fn bench_single_raft(
     let mut members = std::collections::BTreeMap::new();
     for node_id in 1u64..=3 {
         let dir = create_temp_dir(opts.work_dir.as_deref())?;
-        let mut cfg = tuned_raft_cfg(node_id, durability, 500);
+        let mut cfg = tuned_raft_cfg(node_id, durability, 500, async_checkpoint);
         cfg.election_timeout_min_ms = if node_id == 1 { 120 } else { 240 };
         cfg.election_timeout_max_ms = if node_id == 1 { 200 } else { 360 };
         let db = Arc::new(RaftSqlDatabase::open(dir.path(), cfg).await?);
@@ -528,12 +541,17 @@ async fn bench_multi_raft(
     opts: &CliOptions,
     durability: DurabilityMode,
     large_payload: bool,
+    async_checkpoint: bool,
     batch_rows: usize,
     total_batches: usize,
     label: String,
 ) -> Result<WriteStats, Box<dyn Error>> {
     let dir = create_temp_dir(opts.work_dir.as_deref())?;
-    let cfg = MultiRaftConfig::enabled(opts.shards, 3, tuned_raft_cfg(1, durability, 500));
+    let cfg = MultiRaftConfig::enabled(
+        opts.shards,
+        3,
+        tuned_raft_cfg(1, durability, 500, async_checkpoint),
+    );
     let cluster = Arc::new(MultiRaftCluster::start(dir.path(), cfg).await?);
     cluster.execute_ddl_all_shards(CREATE_OUTBOX_SQL).await?;
     cluster.execute_ddl_all_shards(CREATE_PART_SQL).await?;
@@ -648,6 +666,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     &opts,
                     DurabilityMode::Fsync,
                     false,
+                    opts.async_checkpoint,
                     1,
                     opts.write_small_tx,
                     "1-raft single-wal fsync small 1r".to_string(),
@@ -659,6 +678,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     &opts,
                     DurabilityMode::QuorumMemory,
                     false,
+                    opts.async_checkpoint,
                     1,
                     opts.write_small_tx,
                     "1-raft single-wal qmem small 1r".to_string(),
@@ -670,6 +690,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     &opts,
                     DurabilityMode::Fsync,
                     true,
+                    opts.async_checkpoint,
                     1,
                     opts.write_tx,
                     "1-raft single-wal fsync 12.8k 1r".to_string(),
@@ -681,6 +702,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     &opts,
                     DurabilityMode::Fsync,
                     false,
+                    opts.async_checkpoint,
                     1,
                     opts.write_small_tx,
                     format!("{}-raft single-wal fsync small 1r", opts.shards),
@@ -692,6 +714,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     &opts,
                     DurabilityMode::QuorumMemory,
                     false,
+                    opts.async_checkpoint,
                     1,
                     opts.write_small_tx,
                     format!("{}-raft single-wal qmem small 1r", opts.shards),
@@ -702,6 +725,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 bench_multi_raft(
                     &opts,
                     DurabilityMode::QuorumMemory,
+                    false,
                     false,
                     opts.bulk_batch_size,
                     opts.bulk_batches,
@@ -717,10 +741,41 @@ fn main() -> Result<(), Box<dyn Error>> {
                     &opts,
                     DurabilityMode::QuorumMemory,
                     true,
+                    false,
                     opts.bulk_batch_size,
                     opts.bulk_batches / 4,
                     format!(
                         "{}-raft single-wal qmem 12.8k {}r",
+                        opts.shards, opts.bulk_batch_size
+                    ),
+                )
+                .await?,
+            );
+            write_results.push(
+                bench_multi_raft(
+                    &opts,
+                    DurabilityMode::QuorumMemory,
+                    false,
+                    true,
+                    opts.bulk_batch_size,
+                    opts.bulk_batches,
+                    format!(
+                        "{}-raft qmem small {}r async-ckpt",
+                        opts.shards, opts.bulk_batch_size
+                    ),
+                )
+                .await?,
+            );
+            write_results.push(
+                bench_multi_raft(
+                    &opts,
+                    DurabilityMode::QuorumMemory,
+                    true,
+                    true,
+                    opts.bulk_batch_size,
+                    opts.bulk_batches / 4,
+                    format!(
+                        "{}-raft qmem 12.8k {}r async-ckpt",
                         opts.shards, opts.bulk_batch_size
                     ),
                 )

@@ -21,7 +21,7 @@ use crate::sql::raft::types::{
     PersistedRaftMeta, RaftSqlRequest, RaftSqlResponse, SqlRaftTypeConfig,
 };
 use crate::sql::storage_backend::SqlStore;
-use crate::storage::cf_lsm::{CATALOG_CF_ID, CfLsmSnapshot};
+use crate::storage::cf_lsm::{AsyncCheckpointConfig, CATALOG_CF_ID, CfLsmSnapshot};
 use crate::storage::checksum::{calculate_crc32, verify_crc32};
 
 const RAFT_STATE_META_KEY: &[u8] = b"raft:state";
@@ -59,6 +59,7 @@ pub(crate) struct SqlRaftStateMachine {
     inner: Arc<Mutex<SmState>>,
     commit_metrics: Arc<SqlCommitMetrics>,
     single_wal_apply: bool,
+    async_checkpoint: AsyncCheckpointConfig,
     checkpoint_threshold_bytes: usize,
     secondary_indexes_enabled: bool,
 }
@@ -76,6 +77,7 @@ impl SqlRaftStateMachine {
         snapshot_dir: PathBuf,
         commit_metrics: Arc<SqlCommitMetrics>,
         single_wal_apply: bool,
+        async_checkpoint: AsyncCheckpointConfig,
         checkpoint_threshold_bytes: usize,
         secondary_indexes_enabled: bool,
     ) -> Result<Self, DBError> {
@@ -114,6 +116,7 @@ impl SqlRaftStateMachine {
             })),
             commit_metrics,
             single_wal_apply,
+            async_checkpoint,
             checkpoint_threshold_bytes,
             secondary_indexes_enabled,
         })
@@ -221,6 +224,7 @@ impl RaftStateMachine<SqlRaftTypeConfig> for SqlRaftStateMachine {
         let store_arc = Arc::clone(&self.store);
         let commit_metrics = Arc::clone(&self.commit_metrics);
         let single_wal_apply = self.single_wal_apply;
+        let async_checkpoint = self.async_checkpoint;
         let checkpoint_threshold_bytes = self.checkpoint_threshold_bytes;
         let secondary_indexes_enabled = self.secondary_indexes_enabled;
         let (mut last_applied, mut last_membership) = {
@@ -234,59 +238,87 @@ impl RaftStateMachine<SqlRaftTypeConfig> for SqlRaftStateMachine {
                     (Vec<RaftSqlResponse>, Option<LogId<u64>>, StoredMembership<u64, BasicNode>),
                     DBError,
                 > {
-                    let mut store = store_arc.write().map_err(|_| {
-                        DBError::MutexPoisoned("SQL store write lock poisoned".to_string())
-                    })?;
                     let mut responses = Vec::with_capacity(batch.len());
-                    let mut force_checkpoint = false;
+                    let mut need_backpressure = false;
+                    {
+                        let mut store = store_arc.write().map_err(|_| {
+                            DBError::MutexPoisoned("SQL store write lock poisoned".to_string())
+                        })?;
+                        let mut force_checkpoint = false;
 
-                    for entry in batch {
-                        last_applied = Some(entry.log_id);
-                        match entry.payload {
-                            EntryPayload::Blank => {
-                                if !single_wal_apply {
+                        for entry in batch {
+                            last_applied = Some(entry.log_id);
+                            match entry.payload {
+                                EntryPayload::Blank => {
+                                    if !single_wal_apply {
+                                        let meta_bytes =
+                                            encode_raft_meta(last_applied, &last_membership)?;
+                                        store.put_catalog_meta(RAFT_STATE_META_KEY, &meta_bytes)?;
+                                    }
+                                    responses.push(RaftSqlResponse::Noop);
+                                }
+                                EntryPayload::Membership(membership) => {
+                                    last_membership =
+                                        StoredMembership::new(Some(entry.log_id), membership);
+                                    if single_wal_apply {
+                                        force_checkpoint = true;
+                                    } else {
+                                        let meta_bytes =
+                                            encode_raft_meta(last_applied, &last_membership)?;
+                                        store.put_catalog_meta(RAFT_STATE_META_KEY, &meta_bytes)?;
+                                    }
+                                    responses.push(RaftSqlResponse::Noop);
+                                }
+                                EntryPayload::Normal(req) => {
                                     let meta_bytes =
                                         encode_raft_meta(last_applied, &last_membership)?;
-                                    store.put_catalog_meta(RAFT_STATE_META_KEY, &meta_bytes)?;
+                                    let (resp, contains_ddl) = apply_normal_request(
+                                        &mut store,
+                                        req,
+                                        &meta_bytes,
+                                        &commit_metrics,
+                                        single_wal_apply,
+                                        secondary_indexes_enabled,
+                                    )?;
+                                    if contains_ddl {
+                                        force_checkpoint = true;
+                                    }
+                                    responses.push(resp);
                                 }
-                                responses.push(RaftSqlResponse::Noop);
                             }
-                            EntryPayload::Membership(membership) => {
-                                last_membership =
-                                    StoredMembership::new(Some(entry.log_id), membership);
-                                if single_wal_apply {
-                                    force_checkpoint = true;
-                                } else {
+                        }
+
+                        if single_wal_apply {
+                            if force_checkpoint {
+                                let meta_bytes =
+                                    encode_raft_meta(last_applied, &last_membership)?;
+                                store.checkpoint_all(Some((RAFT_STATE_META_KEY, &meta_bytes)))?;
+                            } else if async_checkpoint.enabled {
+                                if store.active_memtable_bytes()? >= checkpoint_threshold_bytes {
                                     let meta_bytes =
                                         encode_raft_meta(last_applied, &last_membership)?;
-                                    store.put_catalog_meta(RAFT_STATE_META_KEY, &meta_bytes)?;
+                                    let pending = store.schedule_async_checkpoint(Some((
+                                        RAFT_STATE_META_KEY,
+                                        &meta_bytes,
+                                    )))?;
+                                    need_backpressure =
+                                        pending >= async_checkpoint.max_pending_checkpoints;
                                 }
-                                responses.push(RaftSqlResponse::Noop);
-                            }
-                            EntryPayload::Normal(req) => {
-                                let meta_bytes = encode_raft_meta(last_applied, &last_membership)?;
-                                let (resp, contains_ddl) = apply_normal_request(
-                                    &mut store,
-                                    req,
-                                    &meta_bytes,
-                                    &commit_metrics,
-                                    single_wal_apply,
-                                    secondary_indexes_enabled,
-                                )?;
-                                if contains_ddl {
-                                    force_checkpoint = true;
-                                }
-                                responses.push(resp);
+                            } else if store.dirty_memtable_bytes()? >= checkpoint_threshold_bytes {
+                                let meta_bytes =
+                                    encode_raft_meta(last_applied, &last_membership)?;
+                                store.checkpoint_all(Some((RAFT_STATE_META_KEY, &meta_bytes)))?;
                             }
                         }
                     }
 
-                    if single_wal_apply
-                        && (force_checkpoint
-                            || store.dirty_memtable_bytes()? >= checkpoint_threshold_bytes)
-                    {
-                        let meta_bytes = encode_raft_meta(last_applied, &last_membership)?;
-                        store.checkpoint_all(Some((RAFT_STATE_META_KEY, &meta_bytes)))?;
+                    if need_backpressure {
+                        let store = store_arc.read().map_err(|_| {
+                            DBError::MutexPoisoned("SQL store read lock poisoned".to_string())
+                        })?;
+                        store.wait_for_pending_checkpoints_below(
+                            async_checkpoint.max_pending_checkpoints,
+                        )?;
                     }
 
                     Ok((responses, last_applied, last_membership))

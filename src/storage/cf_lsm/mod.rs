@@ -68,6 +68,44 @@ impl ExternalWalConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AsyncCheckpointConfig {
+    pub enabled: bool,
+    pub max_pending_checkpoints: usize,
+}
+
+impl Default for AsyncCheckpointConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_pending_checkpoints: 4,
+        }
+    }
+}
+
+impl AsyncCheckpointConfig {
+    pub fn enabled() -> Self {
+        Self {
+            enabled: true,
+            max_pending_checkpoints: 4,
+        }
+    }
+
+    pub fn with_max_pending_checkpoints(mut self, max_pending_checkpoints: usize) -> Self {
+        self.max_pending_checkpoints = max_pending_checkpoints;
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), DBError> {
+        if self.enabled && self.max_pending_checkpoints == 0 {
+            return Err(DBError::StorageError(
+                "async_checkpoint max_pending_checkpoints must be at least 1".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BackgroundMaintenanceMetrics {
     pub worker_active: bool,
@@ -89,6 +127,7 @@ pub struct CfLsmConfig {
     pub background_maintenance: BackgroundMaintenanceConfig,
     pub wal_preallocate: WalPreallocateConfig,
     pub external_wal: ExternalWalConfig,
+    pub async_checkpoint: AsyncCheckpointConfig,
 }
 
 impl Default for CfLsmConfig {
@@ -105,6 +144,7 @@ impl Default for CfLsmConfig {
             background_maintenance: BackgroundMaintenanceConfig::default(),
             wal_preallocate: WalPreallocateConfig::default(),
             external_wal: ExternalWalConfig::default(),
+            async_checkpoint: AsyncCheckpointConfig::default(),
         }
     }
 }
@@ -150,6 +190,12 @@ impl CfLsmConfig {
             ));
         }
         self.background_maintenance.validate()?;
+        self.async_checkpoint.validate()?;
+        if self.async_checkpoint.enabled && !self.external_wal.enabled {
+            return Err(DBError::StorageError(
+                "async_checkpoint requires external_wal".to_string(),
+            ));
+        }
         Ok(())
     }
 }

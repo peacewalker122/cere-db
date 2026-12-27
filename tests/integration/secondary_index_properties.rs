@@ -5,13 +5,16 @@ use std::path::Path;
 use std::time::Duration;
 
 use ceredb::sql::ScanAccess;
-use ceredb::storage::cf_lsm::{CfLsmConfig, ExternalWalConfig};
+use ceredb::storage::cf_lsm::{
+    AsyncCheckpointConfig, CATALOG_CF_ID, CfLsmConfig, CfLsmStore, ExternalWalConfig,
+};
 use ceredb::storage::raft_wal::{DurabilityMode, RaftWalConfig};
 use ceredb::{
     BinaryAppendBatch, BinaryBatchConfig, BinaryIndexFetch, BinaryRow, QueryResult, RaftSqlConfig,
     RaftSqlDatabase, ReadConsistency, SecondaryIndexConfig, SingleWalApplyConfig, SqlConfig,
     SqlDatabase, SqlValue,
 };
+use ceredb::error::DBError;
 use hegel::generators as gs;
 use hegel::{HealthCheck, Settings, TestCase};
 use tempfile::TempDir;
@@ -790,5 +793,380 @@ async fn raft_single_wal_crash_recovery_and_quorum_mem_invariants() {
         for node in reopened {
             node.shutdown().await.expect("final shutdown");
         }
+    }
+}
+
+#[test]
+fn async_checkpoint_flags_default_fail_closed() {
+    assert!(!AsyncCheckpointConfig::default().enabled);
+    assert!(!SingleWalApplyConfig::default().async_checkpoint.enabled);
+    assert!(!CfLsmConfig::default().async_checkpoint.enabled);
+
+    let bad_single_wal = SingleWalApplyConfig::default()
+        .with_async_checkpoint(AsyncCheckpointConfig::enabled());
+    assert!(matches!(
+        bad_single_wal.validate(),
+        Err(DBError::StorageError(_))
+    ));
+
+    let bad_lsm = CfLsmConfig {
+        async_checkpoint: AsyncCheckpointConfig::enabled(),
+        ..CfLsmConfig::default()
+    };
+    assert!(matches!(bad_lsm.validate(), Err(DBError::StorageError(_))));
+
+    let bad_pending = CfLsmConfig {
+        external_wal: ExternalWalConfig::enabled(),
+        async_checkpoint: AsyncCheckpointConfig::enabled().with_max_pending_checkpoints(0),
+        ..CfLsmConfig::default()
+    };
+    assert!(matches!(
+        bad_pending.validate(),
+        Err(DBError::StorageError(_))
+    ));
+}
+
+#[hegel::test(prop_settings(24))]
+fn async_checkpoint_cf_lsm_differential_model(tc: TestCase) {
+    let dir = TempDir::new().expect("tempdir");
+    let cfg = CfLsmConfig {
+        memtable_size_threshold: 64,
+        external_wal: ExternalWalConfig::enabled(),
+        async_checkpoint: AsyncCheckpointConfig::enabled().with_max_pending_checkpoints(2),
+        ..tight_lsm_config()
+    };
+    let mut store = CfLsmStore::open(dir.path(), cfg.clone()).expect("open store");
+    let mut live_model: BTreeMap<u64, BTreeMap<Vec<u8>, Vec<u8>>> = BTreeMap::new();
+    live_model.insert(CATALOG_CF_ID, BTreeMap::new());
+    let mut persisted_model = live_model.clone();
+    let mut last_scheduled_model: Option<BTreeMap<u64, BTreeMap<Vec<u8>, Vec<u8>>>> = None;
+    let mut next_cf = 1u64;
+
+    let steps = tc.draw(gs::integers::<usize>().min_value(8).max_value(28));
+    for step in 0..steps {
+        let op = tc.draw(gs::integers::<u8>().min_value(0).max_value(7));
+        match op {
+            0 | 1 => {
+                let cf_ids: Vec<u64> = live_model.keys().copied().collect();
+                let cf_idx = tc.draw(gs::integers::<usize>().max_value(cf_ids.len() - 1));
+                let cf_id = cf_ids[cf_idx];
+                let key = vec![b'k', tc.draw(gs::integers::<u8>().min_value(0).max_value(12))];
+                let val_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(48));
+                let fill = tc.draw(gs::integers::<u8>());
+                let val = vec![fill; val_len];
+                let mut txn = store.begin_txn();
+                txn.put(cf_id, key.clone(), val.clone());
+                store.commit(txn).expect("put");
+                live_model.entry(cf_id).or_default().insert(key, val);
+            }
+            2 => {
+                let cf_ids: Vec<u64> = live_model.keys().copied().collect();
+                let cf_idx = tc.draw(gs::integers::<usize>().max_value(cf_ids.len() - 1));
+                let cf_id = cf_ids[cf_idx];
+                let key = vec![b'k', tc.draw(gs::integers::<u8>().min_value(0).max_value(12))];
+                let mut txn = store.begin_txn();
+                txn.delete(cf_id, key.clone());
+                store.commit(txn).expect("delete");
+                if let Some(map) = live_model.get_mut(&cf_id) {
+                    map.remove(&key);
+                }
+            }
+            3 => {
+                if live_model.len() < 5 {
+                    let cf_id = next_cf;
+                    next_cf += 1;
+                    let mut txn = store.begin_txn();
+                    txn.create_cf(cf_id);
+                    store.commit(txn).expect("create cf");
+                    live_model.insert(cf_id, BTreeMap::new());
+                }
+            }
+            4 => {
+                let user_cfs: Vec<u64> = live_model
+                    .keys()
+                    .copied()
+                    .filter(|&id| id != CATALOG_CF_ID)
+                    .collect();
+                if !user_cfs.is_empty() {
+                    let cf_idx = tc.draw(gs::integers::<usize>().max_value(user_cfs.len() - 1));
+                    let cf_id = user_cfs[cf_idx];
+                    let mut txn = store.begin_txn();
+                    txn.drop_cf(cf_id);
+                    store.commit(txn).expect("drop cf");
+                    live_model.remove(&cf_id);
+                }
+            }
+            5 => {
+                let meta_val = format!("step-{step}").into_bytes();
+                let pending = store
+                    .schedule_async_checkpoint_all_cfs(Some((b"meta", &meta_val)))
+                    .expect("schedule async checkpoint");
+                live_model
+                    .entry(CATALOG_CF_ID)
+                    .or_default()
+                    .insert(b"meta".to_vec(), meta_val);
+                last_scheduled_model = Some(live_model.clone());
+                if pending >= 2 {
+                    store
+                        .wait_for_pending_checkpoints_below(2)
+                        .expect("wait pending");
+                }
+            }
+            6 => {
+                store.wait_for_background_maintenance().expect("drain");
+                store
+                    .checkpoint_all_cfs(None)
+                    .expect("sync checkpoint");
+                persisted_model = live_model.clone();
+                last_scheduled_model = None;
+            }
+            _ => {
+                store.wait_for_background_maintenance().expect("drain");
+                if let Some(snap) = last_scheduled_model.take() {
+                    persisted_model = snap;
+                }
+                drop(store);
+                store = CfLsmStore::open(dir.path(), cfg.clone()).expect("crash reopen");
+                live_model = persisted_model.clone();
+            }
+        }
+
+        let cf_ids: Vec<u64> = live_model.keys().copied().collect();
+        for cf_id in cf_ids {
+            let expected: Vec<(Vec<u8>, Vec<u8>)> = live_model[&cf_id]
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let actual = store
+                .scan_range_limit(
+                    None,
+                    cf_id,
+                    std::ops::Bound::Unbounded,
+                    std::ops::Bound::Unbounded,
+                    Some(100),
+                )
+                .expect("scan_range_limit");
+            assert_eq!(actual, expected);
+            for (k, v) in &expected {
+                assert_eq!(store.get(None, cf_id, k).expect("get"), Some(v.clone()));
+            }
+        }
+    }
+
+    store
+        .wait_for_background_maintenance()
+        .expect("final drain");
+    let _ = store.verify_all().expect("verify all");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_node_async_checkpoint_concurrent_io_and_crash_reopen() {
+    let mut dirs = Vec::new();
+    let mut nodes = Vec::new();
+    let mut members = BTreeMap::new();
+    let mut addrs = Vec::new();
+
+    for node_id in 1u64..=3 {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = RaftSqlConfig {
+            enabled: true,
+            node_id,
+            http_bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            peers: Vec::new(),
+            lsm: CfLsmConfig {
+                memtable_size_threshold: 1024,
+                ..CfLsmConfig::default()
+            },
+            wal: RaftWalConfig::enabled().with_durability(DurabilityMode::QuorumMemory),
+            single_wal_apply: SingleWalApplyConfig::enabled().with_async_checkpoint(
+                AsyncCheckpointConfig::enabled().with_max_pending_checkpoints(2),
+            ),
+            secondary_indexes: SecondaryIndexConfig::enabled(),
+            binary_batch: BinaryBatchConfig::enabled(),
+            election_timeout_min_ms: 120,
+            election_timeout_max_ms: 240,
+            heartbeat_interval_ms: 40,
+            ..RaftSqlConfig::default()
+        };
+        let node = RaftSqlDatabase::open(dir.path(), cfg)
+            .await
+            .expect("open node");
+        let addr = node.http_addr();
+        members.insert(node_id, addr.to_string());
+        addrs.push(addr);
+        dirs.push(dir);
+        nodes.push(node);
+    }
+
+    nodes[0]
+        .initialize_cluster(members.clone())
+        .await
+        .expect("init cluster");
+    for node in &nodes {
+        node.wait_for_leader(Duration::from_secs(5))
+            .await
+            .expect("wait leader");
+    }
+
+    let leader_id = nodes[0].current_leader().await.expect("leader id");
+    let leader_idx = (leader_id - 1) as usize;
+    let follower_idx = (leader_idx + 1) % nodes.len();
+
+    nodes[leader_idx]
+        .execute_async(
+            "CREATE TABLE outbox (id BIGINT PRIMARY KEY, shard_key INT NOT NULL, txid BIGINT NOT NULL, payload TEXT NOT NULL)",
+        )
+        .await
+        .expect("create outbox");
+    nodes[leader_idx]
+        .execute_async("CREATE INDEX idx_outbox_poll ON outbox (shard_key, txid, id)")
+        .await
+        .expect("create index");
+
+    let ddl_applied = nodes[leader_idx]
+        .metrics()
+        .last_applied
+        .map(|id| id.index)
+        .expect("ddl applied");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if nodes[follower_idx]
+            .metrics()
+            .last_applied
+            .is_some_and(|id| id.index >= ddl_applied)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "follower timed out applying DDL"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let payload = "z".repeat(128);
+    let mut expected_ids = Vec::new();
+    for batch in 0..16i64 {
+        let mut rows = Vec::new();
+        for off in 0..4i64 {
+            let id = batch * 4 + off + 1;
+            expected_ids.push(id);
+            rows.push(BinaryRow {
+                values: vec![
+                    SqlValue::BigInt(id),
+                    SqlValue::Int(0),
+                    SqlValue::BigInt(id),
+                    SqlValue::Text(payload.clone()),
+                ],
+            });
+        }
+        let write_fut = nodes[leader_idx].append_binary_batch_async(BinaryAppendBatch {
+            table: "outbox".to_string(),
+            rows,
+        });
+        let read_fut = nodes[follower_idx].fetch_binary_indexed_async(
+            BinaryIndexFetch {
+                table: "outbox".to_string(),
+                index_name: "idx_outbox_poll".to_string(),
+                prefix_values: vec![SqlValue::Int(0)],
+                after_cursor: Vec::new(),
+                limit: 16,
+            },
+            ReadConsistency::LocalStale,
+        );
+        let (written, read_rows) = tokio::join!(write_fut, read_fut);
+        assert_eq!(written.expect("append"), 4);
+        let _ = read_rows.expect("concurrent local fetch");
+    }
+
+    assert!(
+        nodes[leader_idx]
+            .storage_background_metrics()
+            .expect("bg metrics")
+            .flushes
+            > 0
+    );
+
+    nodes[leader_idx]
+        .execute_async(
+            "CREATE TABLE sentinel (id BIGINT PRIMARY KEY, tag TEXT NOT NULL)",
+        )
+        .await
+        .expect("ddl barrier");
+    nodes[leader_idx]
+        .execute_async("INSERT INTO sentinel (id, tag) VALUES (1, 'ok')")
+        .await
+        .expect("insert sentinel");
+
+    for node in nodes {
+        node.shutdown().await.expect("shutdown");
+    }
+
+    let mut reopened = Vec::new();
+    for (idx, dir) in dirs.iter().enumerate() {
+        let cfg = RaftSqlConfig {
+            enabled: true,
+            node_id: (idx + 1) as u64,
+            http_bind: addrs[idx],
+            peers: members.iter().map(|(id, a)| (*id, a.clone())).collect(),
+            lsm: CfLsmConfig {
+                memtable_size_threshold: 1024,
+                ..CfLsmConfig::default()
+            },
+            wal: RaftWalConfig::enabled().with_durability(DurabilityMode::QuorumMemory),
+            single_wal_apply: SingleWalApplyConfig::enabled().with_async_checkpoint(
+                AsyncCheckpointConfig::enabled().with_max_pending_checkpoints(2),
+            ),
+            secondary_indexes: SecondaryIndexConfig::enabled(),
+            binary_batch: BinaryBatchConfig::enabled(),
+            election_timeout_min_ms: 120,
+            election_timeout_max_ms: 240,
+            heartbeat_interval_ms: 40,
+            ..RaftSqlConfig::default()
+        };
+        reopened.push(RaftSqlDatabase::open(dir.path(), cfg).await.expect("reopen"));
+    }
+
+    for node in &reopened {
+        node.wait_for_leader(Duration::from_secs(5))
+            .await
+            .expect("leader after reopen");
+    }
+
+    for node in &reopened {
+        let fetched = node
+            .fetch_binary_indexed_async(
+                BinaryIndexFetch {
+                    table: "outbox".to_string(),
+                    index_name: "idx_outbox_poll".to_string(),
+                    prefix_values: vec![SqlValue::Int(0)],
+                    after_cursor: Vec::new(),
+                    limit: 100,
+                },
+                ReadConsistency::Linearizable,
+            )
+            .await
+            .expect("fetch all after reopen");
+        let got_ids: Vec<i64> = fetched
+            .into_iter()
+            .filter_map(|r| match r.values.first() {
+                Some(SqlValue::BigInt(id)) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got_ids, expected_ids);
+        let sentinel = node
+            .execute_with_consistency(
+                "SELECT tag FROM sentinel WHERE id = 1",
+                ReadConsistency::Linearizable,
+            )
+            .await
+            .expect("sentinel query");
+        assert!(matches!(sentinel, QueryResult::Rows { rows, .. } if rows.len() == 1));
+        node.verify_local_storage().expect("verify storage");
+    }
+
+    for node in reopened {
+        node.shutdown().await.expect("final shutdown");
     }
 }

@@ -33,7 +33,9 @@ use crate::sql::raft::types::{
 };
 use crate::sql::storage_backend::{SqlStorageBackend, SqlStorageStats, SqlStore};
 use crate::sql::types::{BinaryAppendBatch, BinaryIndexFetch, BinaryRow};
-use crate::storage::cf_lsm::{CfLsmConfig, ExternalWalConfig};
+use crate::storage::cf_lsm::{
+    AsyncCheckpointConfig, BackgroundMaintenanceMetrics, CfLsmConfig, ExternalWalConfig,
+};
 use crate::storage::raft_wal::{RaftWalConfig, SegmentedRaftLogStore};
 
 const RAFT_SQL_ROOT_MARKER: &str = "CEREDB-RAFT-SQL-V1";
@@ -42,11 +44,30 @@ const RAFT_SQL_MARKER_CONTENT: &[u8] = b"ceredb-raft-sql-v1\n";
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SingleWalApplyConfig {
     pub enabled: bool,
+    pub async_checkpoint: AsyncCheckpointConfig,
 }
 
 impl SingleWalApplyConfig {
     pub fn enabled() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            async_checkpoint: AsyncCheckpointConfig::default(),
+        }
+    }
+
+    pub fn with_async_checkpoint(mut self, cfg: AsyncCheckpointConfig) -> Self {
+        self.async_checkpoint = cfg;
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), DBError> {
+        self.async_checkpoint.validate()?;
+        if self.async_checkpoint.enabled && !self.enabled {
+            return Err(DBError::StorageError(
+                "async_checkpoint requires single_wal_apply".to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -116,6 +137,7 @@ impl RaftSqlConfig {
             ));
         }
         self.wal.validate()?;
+        self.single_wal_apply.validate()?;
         self.lsm.validate()?;
         self.group_commit.validate()?;
         if self.heartbeat_interval_ms == 0 {
@@ -536,6 +558,7 @@ impl RaftSqlDatabase {
         let mut lsm_config = config.lsm.clone();
         if config.single_wal_apply.enabled {
             lsm_config.external_wal = ExternalWalConfig::enabled();
+            lsm_config.async_checkpoint = config.single_wal_apply.async_checkpoint;
         }
 
         let log_store =
@@ -551,6 +574,7 @@ impl RaftSqlDatabase {
             snapshot_dir,
             Arc::clone(&commit_metrics),
             config.single_wal_apply.enabled,
+            config.single_wal_apply.async_checkpoint,
             config.lsm.memtable_size_threshold,
             config.secondary_indexes.enabled,
         )?;
@@ -902,6 +926,14 @@ impl RaftSqlDatabase {
 
     pub fn commit_metrics(&self) -> SqlCommitMetricsSnapshot {
         self.commit_metrics.snapshot()
+    }
+
+    pub fn storage_background_metrics(&self) -> Result<BackgroundMaintenanceMetrics, DBError> {
+        let guard = self
+            .store
+            .read()
+            .map_err(|_| DBError::MutexPoisoned("SQL store read lock poisoned".to_string()))?;
+        Ok(guard.background_maintenance_metrics())
     }
 
     pub fn verify_local_storage(&self) -> Result<SqlStorageStats, DBError> {
@@ -2162,6 +2194,161 @@ mod tests {
 
         for node in nodes {
             node.verify_local_storage().expect("verify storage");
+            node.shutdown().await.expect("shutdown node");
+        }
+    }
+
+    #[tokio::test]
+    async fn three_node_single_wal_async_checkpoint_reads_and_crash_replay() {
+        let (dirs, mut nodes, members) = open_three_node_cluster_with(1000, |cfg| {
+            cfg.single_wal_apply = SingleWalApplyConfig::enabled()
+                .with_async_checkpoint(AsyncCheckpointConfig::enabled().with_max_pending_checkpoints(2));
+            cfg.lsm.memtable_size_threshold = 256;
+            cfg.secondary_indexes = SecondaryIndexConfig::enabled();
+            cfg.binary_batch = BinaryBatchConfig::enabled();
+        })
+        .await;
+
+        let leader_id = nodes[0]
+            .wait_for_leader(Duration::from_secs(5))
+            .await
+            .expect("leader");
+        let leader_idx = nodes
+            .iter()
+            .position(|n| n.node_id() == leader_id)
+            .expect("leader idx");
+        nodes[leader_idx]
+            .execute_async("CREATE TABLE events (id BIGINT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (id))")
+            .await
+            .expect("create table");
+
+        for batch_idx in 0..20i64 {
+            let start = batch_idx * 4 + 1;
+            let mut rows = Vec::new();
+            for offset in 0..4i64 {
+                let id = start + offset;
+                rows.push(BinaryRow {
+                    values: vec![
+                        SqlValue::BigInt(id),
+                        SqlValue::Text(format!("payload-{id:04}-{}", "x".repeat(48))),
+                    ],
+                });
+            }
+            let append_fut = nodes[leader_idx].append_binary_batch_async(BinaryAppendBatch {
+                table: "events".to_string(),
+                rows,
+            });
+            let read_fut = nodes[leader_idx].execute_with_consistency(
+                "SELECT id FROM events",
+                ReadConsistency::LocalStale,
+            );
+            let (appended, read_res) = tokio::join!(append_fut, read_fut);
+            assert_eq!(appended.expect("append"), 4);
+            assert!(matches!(read_res.expect("read"), QueryResult::Rows { .. }));
+        }
+
+        let target_applied = nodes[leader_idx]
+            .metrics()
+            .last_applied
+            .map(|id| id.index)
+            .expect("target applied");
+        for node in &nodes {
+            wait_for_applied_at_least(node, target_applied).await;
+        }
+        assert!(
+            nodes[leader_idx]
+                .storage_background_metrics()
+                .expect("bg metrics")
+                .flushes
+                > 0
+        );
+
+        let follower_idx = nodes
+            .iter()
+            .position(|n| n.node_id() != leader_id)
+            .expect("follower idx");
+        let follower_id = nodes[follower_idx].node_id();
+        let follower_addr: SocketAddr = members[&follower_id].parse().expect("follower addr");
+        let crashed_follower = nodes.remove(follower_idx);
+        if let Some(cancel) = crashed_follower
+            .server_cancel
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            cancel.cancel();
+        }
+        if let Some(jh) = crashed_follower.server_handle.lock().await.take() {
+            let _ = jh.await;
+        }
+        crashed_follower
+            .raft
+            .shutdown()
+            .await
+            .expect("simulated crash");
+        drop(crashed_follower);
+
+        let leader_ref = nodes
+            .iter()
+            .find(|n| n.node_id() == leader_id)
+            .expect("leader ref");
+        for id in 81..=90i64 {
+            leader_ref
+                .append_binary_batch_async(BinaryAppendBatch {
+                    table: "events".to_string(),
+                    rows: vec![BinaryRow {
+                        values: vec![
+                            SqlValue::BigInt(id),
+                            SqlValue::Text(format!("after-crash-{id:04}-{}", "y".repeat(48))),
+                        ],
+                    }],
+                })
+                .await
+                .expect("post-crash append");
+        }
+        let final_applied = leader_ref
+            .metrics()
+            .last_applied
+            .map(|id| id.index)
+            .expect("final applied");
+
+        let follower_dir = dirs[(follower_id - 1) as usize].path().to_path_buf();
+        let peers_vec: Vec<(u64, String)> = members
+            .iter()
+            .map(|(id, addr)| (*id, addr.clone()))
+            .collect();
+        let mut restarted_cfg = make_node_config(follower_id, follower_addr, peers_vec, 1000);
+        restarted_cfg.single_wal_apply = SingleWalApplyConfig::enabled()
+            .with_async_checkpoint(AsyncCheckpointConfig::enabled().with_max_pending_checkpoints(2));
+        restarted_cfg.lsm.memtable_size_threshold = 256;
+        restarted_cfg.secondary_indexes = SecondaryIndexConfig::enabled();
+        restarted_cfg.binary_batch = BinaryBatchConfig::enabled();
+        let restarted = RaftSqlDatabase::open(&follower_dir, restarted_cfg)
+            .await
+            .expect("reopen follower");
+        wait_for_applied_at_least(&restarted, final_applied).await;
+
+        let expected = leader_ref
+            .execute_with_consistency(
+                "SELECT id, payload FROM events ORDER BY id",
+                ReadConsistency::Linearizable,
+            )
+            .await
+            .expect("leader select");
+        let actual = restarted
+            .execute_with_consistency(
+                "SELECT id, payload FROM events ORDER BY id",
+                ReadConsistency::Linearizable,
+            )
+            .await
+            .expect("restarted select");
+        assert_eq!(actual, expected);
+        assert!(matches!(actual, QueryResult::Rows { rows, .. } if rows.len() == 90));
+
+        restarted.verify_local_storage().expect("verify follower");
+        restarted.shutdown().await.expect("shutdown follower");
+        for node in nodes {
+            node.verify_local_storage().expect("verify node");
             node.shutdown().await.expect("shutdown node");
         }
     }

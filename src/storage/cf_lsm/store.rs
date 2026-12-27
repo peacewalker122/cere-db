@@ -120,11 +120,22 @@ struct FrozenMemtable {
     min_wal_segment: u64,
 }
 
+#[derive(Clone)]
+struct FrozenCheckpoint {
+    id: u64,
+    items: Vec<Arc<FrozenMemtable>>,
+    committed_sequence: u64,
+    pending_dropped_cfs: Vec<CfId>,
+}
+
 struct LsmState {
     manifest: ManifestData,
+    persisted_committed_sequence: u64,
     memtables: BTreeMap<CfId, CfMemtable>,
     frozen_memtables: BTreeMap<CfId, VecDeque<Arc<FrozenMemtable>>>,
     next_frozen_id: u64,
+    pending_checkpoints: VecDeque<FrozenCheckpoint>,
+    next_checkpoint_id: u64,
     pending_dropped_cfs: BTreeSet<CfId>,
 }
 
@@ -318,12 +329,13 @@ fn key_in_bounds(key: &[u8], start: Bound<&[u8]>, end: Bound<&[u8]>) -> bool {
     start_ok && end_ok
 }
 
-fn freeze_memtable_locked(state: &mut LsmState, cf_id: CfId) -> bool {
-    let Some(mem) = state.memtables.get_mut(&cf_id) else {
-        return false;
-    };
+fn freeze_memtable_returning_locked(
+    state: &mut LsmState,
+    cf_id: CfId,
+) -> Option<Arc<FrozenMemtable>> {
+    let mem = state.memtables.get_mut(&cf_id)?;
     if mem.entries.is_empty() {
-        return false;
+        return None;
     }
     let taken = std::mem::take(mem);
     let max_seq = taken.entries.values().map(|r| r.lsn).max().unwrap_or(0);
@@ -343,8 +355,12 @@ fn freeze_memtable_locked(state: &mut LsmState, cf_id: CfId) -> bool {
         .frozen_memtables
         .entry(cf_id)
         .or_default()
-        .push_back(frozen);
-    true
+        .push_back(Arc::clone(&frozen));
+    Some(frozen)
+}
+
+fn freeze_memtable_locked(state: &mut LsmState, cf_id: CfId) -> bool {
+    freeze_memtable_returning_locked(state, cf_id).is_some()
 }
 
 fn frozen_count_for_cf(state: &LsmState, cf_id: CfId) -> usize {
@@ -612,6 +628,188 @@ fn try_reclaim_wal(ctx: &BackgroundContext) -> Result<bool, DBError> {
     Ok(reclaimed)
 }
 
+fn process_frozen_checkpoint(
+    ctx: &BackgroundContext,
+    checkpoint: &FrozenCheckpoint,
+) -> Result<(), DBError> {
+    let mut written_paths = Vec::with_capacity(checkpoint.items.len());
+    let mut flushed = Vec::with_capacity(checkpoint.items.len());
+    for frozen in &checkpoint.items {
+        let records: Vec<(Vec<u8>, MemtableRecord)> = frozen
+            .entries
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let file_id = alloc_sstable_file_id(&ctx.state)?;
+        let path = sstable_path(&ctx.root, frozen.cf_id, 0, file_id);
+        match write_sstable(
+            &path,
+            file_id,
+            0,
+            &records,
+            ctx.config.bloom_false_positive_rate,
+        ) {
+            Ok(meta) => {
+                written_paths.push(path);
+                flushed.push((frozen.cf_id, frozen.id, frozen.max_seq, meta));
+            }
+            Err(err) => {
+                for created in written_paths {
+                    if created.exists() {
+                        let _ = fs::remove_file(created);
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    let mut flushed_entries = Vec::with_capacity(flushed.len());
+    let mut compaction_cf_ids = Vec::with_capacity(flushed.len());
+    {
+        let _io_guard = ctx
+            .manifest_io_lock
+            .lock()
+            .map_err(|_| DBError::MutexPoisoned("CF-LSM manifest I/O lock poisoned".to_string()))?;
+        let mut next_manifest = {
+            let guard = ctx
+                .state
+                .read()
+                .map_err(|_| DBError::MutexPoisoned("CF-LSM state lock poisoned".to_string()))?;
+            guard.manifest.clone()
+        };
+        let mut removed_paths = Vec::new();
+        for (cf_id, frozen_id, max_seq, meta) in flushed {
+            if let Some(cf) = next_manifest.column_families.get_mut(&cf_id) {
+                cf.flushed_seq = cf.flushed_seq.max(max_seq);
+                cf.levels.entry(0).or_default().push(meta);
+                compaction_cf_ids.push(cf_id);
+            } else {
+                removed_paths.push(sstable_path(&ctx.root, cf_id, 0, meta.file_id));
+            }
+            flushed_entries.push((cf_id, frozen_id));
+        }
+        next_manifest.committed_sequence = checkpoint.committed_sequence;
+        next_manifest.dropped_cfs.clear();
+        save_manifest_atomic(&ctx.root, &next_manifest)?;
+        {
+            let mut guard = ctx
+                .state
+                .write()
+                .map_err(|_| DBError::MutexPoisoned("CF-LSM state lock poisoned".to_string()))?;
+            merge_monotonic_manifest(&mut next_manifest, &guard.manifest);
+            guard.manifest = next_manifest;
+            guard.persisted_committed_sequence = guard
+                .persisted_committed_sequence
+                .max(checkpoint.committed_sequence);
+            for &(cf_id, frozen_id) in &flushed_entries {
+                if let Some(queue) = guard.frozen_memtables.get_mut(&cf_id) {
+                    if queue.front().is_some_and(|f| f.id == frozen_id) {
+                        queue.pop_front();
+                    } else {
+                        queue.retain(|f| f.id != frozen_id);
+                    }
+                    if queue.is_empty() {
+                        guard.frozen_memtables.remove(&cf_id);
+                    }
+                }
+            }
+            if guard
+                .pending_checkpoints
+                .front()
+                .is_some_and(|cp| cp.id == checkpoint.id)
+            {
+                guard.pending_checkpoints.pop_front();
+            } else {
+                guard.pending_checkpoints.retain(|cp| cp.id != checkpoint.id);
+            }
+        }
+        for path in removed_paths {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
+        }
+        let mut removed_any_dir = false;
+        for &cf_id in &checkpoint.pending_dropped_cfs {
+            let dir = cf_dir(&ctx.root, cf_id);
+            if dir.exists() {
+                fs::remove_dir_all(dir)?;
+                removed_any_dir = true;
+            }
+        }
+        if removed_any_dir {
+            sync_dir(&ctx.root.join(SSTABLE_DIR))?;
+        }
+    }
+
+    ctx.metrics
+        .flushes
+        .fetch_add(compaction_cf_ids.len() as u64, Ordering::Relaxed);
+    bump_worker_progress(&ctx.control);
+
+    for cf_id in compaction_cf_ids {
+        while !is_worker_shutdown(&ctx.control) {
+            let manifest_snap = {
+                let guard = ctx
+                    .state
+                    .read()
+                    .map_err(|_| DBError::MutexPoisoned("CF-LSM state lock poisoned".to_string()))?;
+                if !guard.manifest.column_families.contains_key(&cf_id) {
+                    break;
+                }
+                guard.manifest.clone()
+            };
+            let Some(plan) =
+                plan_next_compaction(&ctx.root, cf_id, &manifest_snap, &ctx.config)?
+            else {
+                break;
+            };
+            let new_outputs = execute_compaction_io(
+                &ctx.root,
+                &plan,
+                &manifest_snap,
+                &ctx.config,
+                &mut || alloc_sstable_file_id(&ctx.state),
+            )?;
+            {
+                let _io_guard = ctx.manifest_io_lock.lock().map_err(|_| {
+                    DBError::MutexPoisoned("CF-LSM manifest I/O lock poisoned".to_string())
+                })?;
+                let (persisted_seq, mut next_manifest) = {
+                    let guard = ctx.state.read().map_err(|_| {
+                        DBError::MutexPoisoned("CF-LSM state lock poisoned".to_string())
+                    })?;
+                    (guard.persisted_committed_sequence, guard.manifest.clone())
+                };
+                if !next_manifest.column_families.contains_key(&cf_id) {
+                    for meta in &new_outputs {
+                        let out_path =
+                            sstable_path(&ctx.root, plan.cf_id, plan.target_level, meta.file_id);
+                        if out_path.exists() {
+                            let _ = fs::remove_file(out_path);
+                        }
+                    }
+                    break;
+                }
+                apply_compaction_to_manifest(&plan, new_outputs, &mut next_manifest);
+                next_manifest.committed_sequence = persisted_seq;
+                save_manifest_atomic(&ctx.root, &next_manifest)?;
+                {
+                    let mut guard = ctx.state.write().map_err(|_| {
+                        DBError::MutexPoisoned("CF-LSM state lock poisoned".to_string())
+                    })?;
+                    merge_monotonic_manifest(&mut next_manifest, &guard.manifest);
+                    guard.manifest = next_manifest;
+                }
+                cleanup_compaction_inputs(&ctx.root, &plan)?;
+            }
+            ctx.metrics.compactions.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    Ok(())
+}
+
 fn run_background_worker(ctx: BackgroundContext) {
     loop {
         let seen_epoch = {
@@ -636,6 +834,19 @@ fn run_background_worker(ctx: BackgroundContext) {
         };
 
         let result = (|| -> Result<bool, DBError> {
+            if ctx.config.external_wal.enabled {
+                let checkpoint = {
+                    let guard = ctx.state.read().map_err(|_| {
+                        DBError::MutexPoisoned("CF-LSM state lock poisoned".to_string())
+                    })?;
+                    guard.pending_checkpoints.front().cloned()
+                };
+                if let Some(cp) = checkpoint {
+                    process_frozen_checkpoint(&ctx, &cp)?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
             let frozen = {
                 let guard = ctx
                     .state
@@ -872,18 +1083,24 @@ impl CfLsmStore {
         };
 
         let replay_start_segment = manifest.replay_start_segment;
+        let persisted_committed_sequence = manifest.committed_sequence;
         let state = Arc::new(RwLock::new(LsmState {
             manifest,
+            persisted_committed_sequence,
             memtables,
             frozen_memtables: BTreeMap::new(),
             next_frozen_id: 1,
+            pending_checkpoints: VecDeque::new(),
+            next_checkpoint_id: 1,
             pending_dropped_cfs: BTreeSet::new(),
         }));
         let manifest_io_lock = Arc::new(Mutex::new(()));
         let bg_metrics = Arc::new(BackgroundMetricsAtomic::default());
 
-        let (bg_control, bg_worker) =
-            if config.background_maintenance.enabled && !config.external_wal.enabled {
+        let (bg_control, bg_worker) = if (config.background_maintenance.enabled
+            && !config.external_wal.enabled)
+            || (config.external_wal.enabled && config.async_checkpoint.enabled)
+        {
             let control = Arc::new((Mutex::new(WorkerControl::default()), Condvar::new()));
             let ctx = BackgroundContext {
                 root: root.clone(),
@@ -1048,7 +1265,10 @@ impl CfLsmStore {
             return Ok(());
         }
         self.check_background_error()?;
-        if !txn.dropped_cfs.is_empty() && self.bg_control.is_some() {
+        if self.bg_control.is_some()
+            && (!txn.dropped_cfs.is_empty()
+                || (self.config.external_wal.enabled && !txn.created_cfs.is_empty()))
+        {
             self.wait_for_background_maintenance()?;
         }
 
@@ -1387,6 +1607,101 @@ impl CfLsmStore {
         Ok(())
     }
 
+    pub fn active_memtable_bytes(&self) -> Result<usize, DBError> {
+        let guard = self.read_state()?;
+        let mut total = 0usize;
+        for mem in guard.memtables.values() {
+            total = total.saturating_add(mem.bytes);
+        }
+        Ok(total)
+    }
+
+    pub fn pending_checkpoint_count(&self) -> Result<usize, DBError> {
+        let guard = self.read_state()?;
+        Ok(guard.pending_checkpoints.len())
+    }
+
+    pub fn wait_for_pending_checkpoints_below(&self, max_pending: usize) -> Result<(), DBError> {
+        if max_pending == 0 {
+            return Err(DBError::StorageError(
+                "max_pending checkpoints must be at least 1".to_string(),
+            ));
+        }
+        self.wait_for_backpressure(|state| state.pending_checkpoints.len() >= max_pending)
+    }
+
+    pub fn schedule_async_checkpoint_all_cfs(
+        &mut self,
+        catalog_meta: Option<(&[u8], &[u8])>,
+    ) -> Result<usize, DBError> {
+        if !self.config.external_wal.enabled
+            || !self.config.async_checkpoint.enabled
+            || self.bg_control.is_none()
+        {
+            return Err(DBError::StorageError(
+                "async checkpointing is disabled".to_string(),
+            ));
+        }
+        self.check_background_error()?;
+        let (pending, scheduled) = {
+            let mut guard = self.write_state()?;
+            if let Some((key, value)) = catalog_meta {
+                let next_seq = guard
+                    .manifest
+                    .committed_sequence
+                    .checked_add(1)
+                    .ok_or_else(|| DBError::StorageError("sequence overflow".to_string()))?;
+                guard.manifest.committed_sequence = next_seq;
+                let active_seg = guard.manifest.active_wal_segment;
+                let record = MemtableRecord {
+                    record_type: RecordType::Put,
+                    lsn: next_seq,
+                    key: key.to_vec(),
+                    value: value.to_vec(),
+                };
+                guard
+                    .memtables
+                    .entry(CATALOG_CF_ID)
+                    .or_default()
+                    .apply(key.to_vec(), record, active_seg);
+            }
+            let cf_ids: Vec<CfId> = guard
+                .memtables
+                .iter()
+                .filter(|(_, mem)| !mem.entries.is_empty())
+                .map(|(&cf_id, _)| cf_id)
+                .collect();
+            let mut items = Vec::with_capacity(cf_ids.len());
+            for cf_id in cf_ids {
+                if let Some(frozen) = freeze_memtable_returning_locked(&mut guard, cf_id) {
+                    items.push(frozen);
+                }
+            }
+            let pending_dropped_cfs: Vec<CfId> =
+                std::mem::take(&mut guard.pending_dropped_cfs)
+                    .into_iter()
+                    .collect();
+            if items.is_empty() && pending_dropped_cfs.is_empty() {
+                (guard.pending_checkpoints.len(), false)
+            } else {
+                let id = guard.next_checkpoint_id;
+                guard.next_checkpoint_id = guard.next_checkpoint_id.saturating_add(1);
+                let committed_sequence = guard.manifest.committed_sequence;
+                guard.pending_checkpoints.push_back(FrozenCheckpoint {
+                    id,
+                    items,
+                    committed_sequence,
+                    pending_dropped_cfs,
+                });
+                (guard.pending_checkpoints.len(), true)
+            }
+        };
+        if scheduled {
+            self.signal_background_worker();
+        }
+        Ok(pending)
+    }
+
     pub fn dirty_memtable_bytes(&self) -> Result<usize, DBError> {
         let guard = self.read_state()?;
         let mut total = 0usize;
@@ -1507,6 +1822,9 @@ impl CfLsmStore {
             next_manifest.dropped_cfs.clear();
             let replay_start = next_manifest.replay_start_segment;
             save_manifest_atomic(&self.root, &next_manifest)?;
+            guard.persisted_committed_sequence = guard
+                .persisted_committed_sequence
+                .max(next_manifest.committed_sequence);
             guard.manifest = next_manifest;
             for &cf_id in &flushed_cf_ids {
                 if let Some(mem) = guard.memtables.get_mut(&cf_id) {
@@ -1544,7 +1862,7 @@ impl CfLsmStore {
     }
 
     pub fn flush_cf(&mut self, cf_id: CfId) -> Result<(), DBError> {
-        if self.bg_control.is_some() {
+        if self.bg_control.is_some() && !self.config.external_wal.enabled {
             let froze = {
                 let mut guard = self.write_state()?;
                 freeze_memtable_locked(&mut guard, cf_id)
@@ -1553,6 +1871,9 @@ impl CfLsmStore {
                 self.signal_background_worker();
             }
             return self.wait_for_background_maintenance();
+        }
+        if self.config.external_wal.enabled && self.bg_control.is_some() {
+            self.wait_for_background_maintenance()?;
         }
         let _io_guard = self
             .manifest_io_lock
@@ -2022,7 +2343,7 @@ impl CfLsmStore {
         self.wait_for_background_maintenance()?;
         self.check_background_error()?;
 
-        if self.bg_control.is_some() {
+        if self.bg_control.is_some() && !self.config.external_wal.enabled {
             let should_signal = {
                 let mut guard = self.write_state()?;
                 let cf_ids: Vec<CfId> = guard.memtables.keys().copied().collect();
@@ -2769,5 +3090,161 @@ mod tests {
             .map(|i| (format!("row-{i:05}").into_bytes(), format!("val-{i:05}").into_bytes()))
             .collect();
         assert_eq!(mid, expected_mid);
+    }
+
+    #[test]
+    fn async_checkpoint_defaults_and_validation_fail_closed() {
+        use crate::storage::cf_lsm::{AsyncCheckpointConfig, ExternalWalConfig};
+
+        let defaults = AsyncCheckpointConfig::default();
+        assert!(!defaults.enabled);
+        assert_eq!(defaults.max_pending_checkpoints, 4);
+        assert!(!CfLsmConfig::default().async_checkpoint.enabled);
+
+        let without_external = CfLsmConfig {
+            async_checkpoint: AsyncCheckpointConfig::enabled(),
+            ..CfLsmConfig::default()
+        };
+        assert!(matches!(
+            without_external.validate(),
+            Err(DBError::StorageError(_))
+        ));
+
+        let zero_pending = CfLsmConfig {
+            external_wal: ExternalWalConfig::enabled(),
+            async_checkpoint: AsyncCheckpointConfig::enabled().with_max_pending_checkpoints(0),
+            ..CfLsmConfig::default()
+        };
+        assert!(matches!(
+            zero_pending.validate(),
+            Err(DBError::StorageError(_))
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let sync_cfg = CfLsmConfig {
+            external_wal: ExternalWalConfig::enabled(),
+            ..tight_config()
+        };
+        let mut store = CfLsmStore::open(dir.path(), sync_cfg).unwrap();
+        assert!(matches!(
+            store.schedule_async_checkpoint_all_cfs(Some((b"k", b"v"))),
+            Err(DBError::StorageError(_))
+        ));
+    }
+
+    #[test]
+    fn async_checkpoint_concurrent_reads_reopen_and_ddl_barrier() {
+        use crate::storage::cf_lsm::{AsyncCheckpointConfig, ExternalWalConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = CfLsmConfig {
+            memtable_size_threshold: 64,
+            external_wal: ExternalWalConfig::enabled(),
+            async_checkpoint: AsyncCheckpointConfig::enabled().with_max_pending_checkpoints(2),
+            ..tight_config()
+        };
+        let mut store = CfLsmStore::open(dir.path(), cfg.clone()).unwrap();
+
+        let mut init_txn = store.begin_txn();
+        init_txn.create_cf(1);
+        init_txn.create_cf(2);
+        init_txn.put(1, b"k1".to_vec(), vec![1u8; 48]);
+        init_txn.put(2, b"c2".to_vec(), vec![2u8; 48]);
+        store.commit(init_txn).unwrap();
+        assert!(store.active_memtable_bytes().unwrap() > 0);
+        let pending = store
+            .schedule_async_checkpoint_all_cfs(Some((b"raft_applied", b"1")))
+            .unwrap();
+        assert!(pending >= 1);
+        assert_eq!(store.active_memtable_bytes().unwrap(), 0);
+
+        for i in 0..8u8 {
+            let mut txn = store.begin_txn();
+            txn.put(1, format!("key-{i}").into_bytes(), vec![i; 64]);
+            store.commit(txn).unwrap();
+            assert_eq!(store.get(None, 1, b"k1").unwrap(), Some(vec![1u8; 48]));
+            assert_eq!(
+                store.get(None, 1, format!("key-{i}").as_bytes()).unwrap(),
+                Some(vec![i; 64])
+            );
+            let pending_now = store
+                .schedule_async_checkpoint_all_cfs(Some((
+                    b"raft_applied",
+                    format!("{}", i + 2).as_bytes(),
+                )))
+                .unwrap();
+            if pending_now >= 2 {
+                store.wait_for_pending_checkpoints_below(2).unwrap();
+            }
+        }
+
+        let mut drop_txn = store.begin_txn();
+        drop_txn.drop_cf(2);
+        drop_txn.create_cf(3);
+        drop_txn.put(3, b"k3".to_vec(), b"v3".to_vec());
+        store.commit(drop_txn).unwrap();
+        store
+            .schedule_async_checkpoint_all_cfs(Some((b"raft_applied", b"100")))
+            .unwrap();
+        store.wait_for_background_maintenance().unwrap();
+        assert_eq!(store.pending_checkpoint_count().unwrap(), 0);
+        assert!(store.background_maintenance_metrics().flushes > 0);
+        assert!(!cf_dir(dir.path(), 2).exists());
+        drop(store);
+
+        let reopened = CfLsmStore::open(dir.path(), cfg).unwrap();
+        assert_eq!(reopened.list_cf_ids(), vec![1, 3]);
+        assert_eq!(reopened.get(None, 1, b"k1").unwrap(), Some(vec![1u8; 48]));
+        assert_eq!(reopened.get(None, 3, b"k3").unwrap(), Some(b"v3".to_vec()));
+        assert_eq!(
+            reopened.get(None, CATALOG_CF_ID, b"raft_applied").unwrap(),
+            Some(b"100".to_vec())
+        );
+        for i in 0..8u8 {
+            assert_eq!(
+                reopened.get(None, 1, format!("key-{i}").as_bytes()).unwrap(),
+                Some(vec![i; 64])
+            );
+        }
+        assert_eq!(reopened.wal_segment_count().unwrap(), 0);
+        let _ = reopened.verify_all().unwrap();
+    }
+
+    #[test]
+    fn async_checkpoint_drop_before_flush_recovers_consistent_checkpoint_prefix() {
+        use crate::storage::cf_lsm::{AsyncCheckpointConfig, ExternalWalConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = CfLsmConfig {
+            memtable_size_threshold: 64,
+            external_wal: ExternalWalConfig::enabled(),
+            async_checkpoint: AsyncCheckpointConfig::enabled(),
+            ..tight_config()
+        };
+        let mut store = CfLsmStore::open(dir.path(), cfg.clone()).unwrap();
+
+        let mut t1 = store.begin_txn();
+        t1.create_cf(1);
+        t1.put(1, b"a".to_vec(), b"v1".to_vec());
+        store.commit(t1).unwrap();
+        store
+            .checkpoint_all_cfs(Some((b"raft_applied", b"1")))
+            .unwrap();
+
+        let mut t2 = store.begin_txn();
+        t2.create_cf(2);
+        t2.put(1, b"a".to_vec(), b"v2".to_vec());
+        t2.put(2, b"b".to_vec(), b"unflushed".to_vec());
+        store.commit(t2).unwrap();
+        drop(store);
+
+        let reopened = CfLsmStore::open(dir.path(), cfg).unwrap();
+        assert_eq!(reopened.list_cf_ids(), vec![1]);
+        assert_eq!(reopened.get(None, 1, b"a").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(
+            reopened.get(None, CATALOG_CF_ID, b"raft_applied").unwrap(),
+            Some(b"1".to_vec())
+        );
+        let _ = reopened.verify_all().unwrap();
     }
 }

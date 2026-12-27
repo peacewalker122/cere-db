@@ -9,7 +9,7 @@ use crate::sql::{
     SecondaryIndexConfig, SingleWalApplyConfig, SqlConfig, SqlStorageBackend,
 };
 use crate::storage::cf_lsm::{
-    BackgroundMaintenanceConfig, CfLsmConfig, WalPreallocateConfig,
+    AsyncCheckpointConfig, BackgroundMaintenanceConfig, CfLsmConfig, WalPreallocateConfig,
 };
 use crate::storage::config::StorageConfig;
 use crate::storage::raft::RaftNodeConfig;
@@ -74,6 +74,9 @@ pub struct Config {
 
     #[arg(long, default_value = "false")]
     pub raft_single_wal: bool,
+
+    #[arg(long, default_value_t = false)]
+    pub raft_async_checkpoint: bool,
 
     #[arg(long, default_value = "fsync")]
     pub raft_durability: String,
@@ -306,8 +309,16 @@ impl Config {
         } else {
             GroupCommitConfig::default()
         };
+        if self.raft_async_checkpoint && !self.raft_single_wal {
+            return Err("--raft-async-checkpoint requires --raft-single-wal".to_string());
+        }
         let single_wal_apply = if self.raft_single_wal {
-            SingleWalApplyConfig::enabled()
+            let base = SingleWalApplyConfig::enabled();
+            if self.raft_async_checkpoint {
+                base.with_async_checkpoint(AsyncCheckpointConfig::enabled())
+            } else {
+                base
+            }
         } else {
             SingleWalApplyConfig::default()
         };
@@ -404,6 +415,7 @@ mod tests {
             raft_http_bind: "127.0.0.1:21001".to_string(),
             raft_init: false,
             raft_single_wal: false,
+            raft_async_checkpoint: false,
             raft_durability: "fsync".to_string(),
             sql_mode: false,
             sql_read_local: false,
@@ -675,6 +687,7 @@ mod tests {
         assert!(!defaults.sql_secondary_indexes);
         assert!(!defaults.sql_binary_batch);
         assert!(!defaults.raft_single_wal);
+        assert!(!defaults.raft_async_checkpoint);
         assert_eq!(defaults.raft_durability, "fsync");
 
         let sql_defaults = defaults.to_sql_config().unwrap();
@@ -691,6 +704,7 @@ mod tests {
         assert!(!raft_defaults.secondary_indexes.enabled);
         assert!(!raft_defaults.binary_batch.enabled);
         assert!(!raft_defaults.single_wal_apply.enabled);
+        assert!(!raft_defaults.single_wal_apply.async_checkpoint.enabled);
         assert_eq!(raft_defaults.wal.durability, DurabilityMode::Fsync);
 
         let enabled = Config {
@@ -699,6 +713,7 @@ mod tests {
             sql_secondary_indexes: true,
             sql_binary_batch: true,
             raft_single_wal: true,
+            raft_async_checkpoint: true,
             raft_durability: "QUORUM-MEM".to_string(),
             ..test_config()
         };
@@ -710,7 +725,17 @@ mod tests {
         assert!(enabled_raft.secondary_indexes.enabled);
         assert!(enabled_raft.binary_batch.enabled);
         assert!(enabled_raft.single_wal_apply.enabled);
+        assert!(enabled_raft.single_wal_apply.async_checkpoint.enabled);
         assert_eq!(enabled_raft.wal.durability, DurabilityMode::QuorumMemory);
+
+        let async_without_single_wal = Config {
+            sql_mode: true,
+            raft_mode: true,
+            raft_async_checkpoint: true,
+            ..test_config()
+        };
+        let err = async_without_single_wal.to_raft_sql_config().unwrap_err();
+        assert!(err.contains("--raft-async-checkpoint requires --raft-single-wal"));
 
         let invalid = Config {
             sql_mode: true,

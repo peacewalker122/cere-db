@@ -7,7 +7,8 @@ use crate::storage::btree::{
     BTreeStats, CATALOG_FILE_ID, FileId, PageTxn, PagedBTree, PagerStore,
 };
 use crate::storage::cf_lsm::{
-    CATALOG_CF_ID, CfLsmConfig, CfLsmSnapshot, CfLsmStats, CfLsmStore, CfLsmTxn,
+    BackgroundMaintenanceMetrics, CATALOG_CF_ID, CfLsmConfig, CfLsmSnapshot, CfLsmStats,
+    CfLsmStore, CfLsmTxn,
 };
 
 const _: () = assert!(CATALOG_FILE_ID == CATALOG_CF_ID);
@@ -284,6 +285,43 @@ impl SqlStore {
         match self {
             Self::PagedBTree(_) => Ok(0),
             Self::ColumnFamilyLsm(store) => store.dirty_memtable_bytes(),
+        }
+    }
+
+    pub(crate) fn active_memtable_bytes(&self) -> Result<usize, DBError> {
+        match self {
+            Self::PagedBTree(_) => Ok(0),
+            Self::ColumnFamilyLsm(store) => store.active_memtable_bytes(),
+        }
+    }
+
+    pub(crate) fn schedule_async_checkpoint(
+        &mut self,
+        catalog_meta: Option<(&[u8], &[u8])>,
+    ) -> Result<usize, DBError> {
+        match self {
+            Self::PagedBTree(_) => Err(DBError::StorageError(
+                "schedule_async_checkpoint is only supported on the ColumnFamilyLsm backend"
+                    .to_string(),
+            )),
+            Self::ColumnFamilyLsm(store) => store.schedule_async_checkpoint_all_cfs(catalog_meta),
+        }
+    }
+
+    pub(crate) fn wait_for_pending_checkpoints_below(
+        &self,
+        max_pending: usize,
+    ) -> Result<(), DBError> {
+        match self {
+            Self::PagedBTree(_) => Ok(()),
+            Self::ColumnFamilyLsm(store) => store.wait_for_pending_checkpoints_below(max_pending),
+        }
+    }
+
+    pub(crate) fn background_maintenance_metrics(&self) -> BackgroundMaintenanceMetrics {
+        match self {
+            Self::PagedBTree(_) => BackgroundMaintenanceMetrics::default(),
+            Self::ColumnFamilyLsm(store) => store.background_maintenance_metrics(),
         }
     }
 
