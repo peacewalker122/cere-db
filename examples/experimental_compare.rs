@@ -7,6 +7,7 @@ use ceredb::{
     StorageConfig,
 };
 use clap::{Parser, ValueEnum};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -319,7 +320,7 @@ struct WorkloadParams {
     reinsert_percent: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct WorkloadSummary {
     mutations: usize,
     batches: usize,
@@ -340,6 +341,23 @@ struct Workload {
     deleted_probe: Option<Vec<u8>>,
     absent_probe: Vec<u8>,
     summary: WorkloadSummary,
+}
+
+fn push_put(
+    target: &mut Vec<BatchOperation>,
+    expected: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+    index: usize,
+    round: u64,
+    value_bytes: usize,
+    seed: u64,
+) {
+    let key = key_for(index, seed);
+    let value = value_for(index, round, value_bytes, seed);
+    target.push(BatchOperation::Put {
+        key: key.clone(),
+        value: value.clone(),
+    });
+    expected.insert(key, value);
 }
 
 impl Workload {
@@ -376,26 +394,14 @@ impl Workload {
         let mut expected = BTreeMap::new();
         let mut append = Vec::with_capacity(params.records);
         for index in 0..params.records {
-            let key = key_for(index, params.seed);
-            let value = value_for(index, 0, params.value_bytes, params.seed);
-            append.push(BatchOperation::Put {
-                key: key.clone(),
-                value: value.clone(),
-            });
-            expected.insert(key, value);
+            push_put(&mut append, &mut expected, index, 0, params.value_bytes, params.seed);
         }
 
         let order = shuffled_indices(params.records, params.seed);
         let mut mutate = Vec::new();
 
         for &index in &order[..selection.overwrite_count] {
-            let key = key_for(index, params.seed);
-            let value = value_for(index, 1, params.value_bytes, params.seed);
-            mutate.push(BatchOperation::Put {
-                key: key.clone(),
-                value: value.clone(),
-            });
-            expected.insert(key, value);
+            push_put(&mut mutate, &mut expected, index, 1, params.value_bytes, params.seed);
         }
 
         let deleted_keys =
@@ -407,13 +413,7 @@ impl Workload {
         }
 
         for &index in &deleted_keys[..selection.reinsert_count] {
-            let key = key_for(index, params.seed);
-            let value = value_for(index, 2, params.value_bytes, params.seed);
-            mutate.push(BatchOperation::Put {
-                key: key.clone(),
-                value: value.clone(),
-            });
-            expected.insert(key, value);
+            push_put(&mut mutate, &mut expected, index, 2, params.value_bytes, params.seed);
         }
 
         let mut logical_input_bytes = 0u64;
@@ -655,7 +655,7 @@ async fn read_benchmark<E: AsyncKVEngine>(
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct Census {
     total_bytes: u64,
     wal_bytes: u64,
@@ -663,6 +663,7 @@ struct Census {
     metadata_bytes: u64,
     other_bytes: u64,
     file_count: u64,
+    #[serde(rename = "os_allocated_bytes")]
     allocated_bytes: u64,
 }
 
@@ -739,13 +740,13 @@ fn census(root: &Path) -> Result<Census, HarnessError> {
     Ok(census)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct LevelCount {
     level: u32,
     tables: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct LevelReport {
     levels: Vec<LevelCount>,
     total_tables: usize,
@@ -834,8 +835,9 @@ async fn level_report(kind: EngineKind, root: &Path) -> Result<LevelReport, Harn
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct ClosedObservation {
+    #[serde(rename = "root")]
     census: Census,
     levels: LevelReport,
     generations: Vec<u64>,
@@ -880,102 +882,102 @@ where
     Ok((value, started.elapsed()))
 }
 
-async fn measure_reference(
-    dir: &Path,
-    config: &StorageConfig,
-    workload: &Workload,
-    reads: bool,
-) -> Result<EngineSample, HarnessError> {
-    let mut engine = KV2::open(dir, config.clone()).await?;
-    let ingest = phase_ingest(&mut engine, clone_batches(&workload.append)).await?;
-    let mutate = phase_ingest(&mut engine, clone_batches(&workload.mutate)).await?;
-    let settle = phase_settle(&engine).await?;
-    let (_, preclean_shutdown) = timed(engine.shutdown()).await?;
-    drop(engine);
+trait BenchEngine: AsyncKVEngine + Sized {
+    const KIND: EngineKind;
+    const REOPEN_STAGE: &'static str;
 
-    let preclean = observe_closed(EngineKind::Reference, dir).await?;
-
-    let (mut reopened, preclean_reopen) = timed(KV2::open(dir, config.clone())).await?;
-    verify_engine(&reopened, workload, "reference reopened").await?;
-    let read = if reads {
-        Some(read_benchmark(&reopened, workload).await?)
-    } else {
-        None
-    };
-    let (_, final_shutdown) = timed(reopened.shutdown()).await?;
-    drop(reopened);
-    let final_census = census(dir)?;
-
-    Ok(EngineSample {
-        ingest,
-        mutate,
-        settle,
-        clean: None,
-        recovery: RecoveryTimings {
-            preclean_shutdown,
-            preclean_reopen,
-            postclean_shutdown: None,
-            postclean_reopen: None,
-            final_shutdown,
-        },
-        preclean,
-        postclean: None,
-        final_census,
-        read,
-    })
+    async fn open_bench(dir: &Path, config: &StorageConfig) -> Result<Self, DBError>;
+    async fn clean_if_supported(&mut self) -> Result<Option<CleanStats>, DBError>;
+    async fn shutdown_bench(&mut self) -> Result<(), DBError>;
 }
 
-async fn measure_experimental(
+impl BenchEngine for KV2 {
+    const KIND: EngineKind = EngineKind::Reference;
+    const REOPEN_STAGE: &'static str = "reference reopened";
+
+    async fn open_bench(dir: &Path, config: &StorageConfig) -> Result<Self, DBError> {
+        KV2::open(dir, config.clone()).await
+    }
+
+    async fn clean_if_supported(&mut self) -> Result<Option<CleanStats>, DBError> {
+        Ok(None)
+    }
+
+    async fn shutdown_bench(&mut self) -> Result<(), DBError> {
+        self.shutdown().await
+    }
+}
+
+impl BenchEngine for ExperimentalEngine {
+    const KIND: EngineKind = EngineKind::Experimental;
+    const REOPEN_STAGE: &'static str = "experimental preclean reopen";
+
+    async fn open_bench(dir: &Path, config: &StorageConfig) -> Result<Self, DBError> {
+        ExperimentalEngine::open_with_config(dir, config.clone()).await
+    }
+
+    async fn clean_if_supported(&mut self) -> Result<Option<CleanStats>, DBError> {
+        self.clean().await.map(Some)
+    }
+
+    async fn shutdown_bench(&mut self) -> Result<(), DBError> {
+        self.shutdown().await
+    }
+}
+
+async fn measure_engine<E: BenchEngine>(
     dir: &Path,
     config: &StorageConfig,
     workload: &Workload,
     reads: bool,
 ) -> Result<EngineSample, HarnessError> {
-    let mut engine = ExperimentalEngine::open_with_config(dir, config.clone()).await?;
+    let mut engine = E::open_bench(dir, config).await?;
     let ingest = phase_ingest(&mut engine, clone_batches(&workload.append)).await?;
     let mutate = phase_ingest(&mut engine, clone_batches(&workload.mutate)).await?;
     let settle = phase_settle(&engine).await?;
-    let (_, preclean_shutdown) = timed(engine.shutdown()).await?;
+    let (_, preclean_shutdown) = timed(engine.shutdown_bench()).await?;
     drop(engine);
 
-    let preclean = observe_closed(EngineKind::Experimental, dir).await?;
+    let preclean = observe_closed(E::KIND, dir).await?;
 
-    let (mut reopened, preclean_reopen) =
-        timed(ExperimentalEngine::open_with_config(dir, config.clone())).await?;
-    verify_engine(&reopened, workload, "experimental preclean reopen").await?;
+    let (mut reopened, preclean_reopen) = timed(E::open_bench(dir, config)).await?;
+    verify_engine(&reopened, workload, E::REOPEN_STAGE).await?;
 
-    let clean = reopened.clean().await?;
-    let (_, postclean_shutdown) = timed(reopened.shutdown()).await?;
-    drop(reopened);
-
-    let postclean = observe_closed(EngineKind::Experimental, dir).await?;
-
-    let (mut cleaned, postclean_reopen) =
-        timed(ExperimentalEngine::open_with_config(dir, config.clone())).await?;
-    verify_engine(&cleaned, workload, "experimental cleaned reopen").await?;
+    let clean = reopened.clean_if_supported().await?;
+    let (active, postclean_shutdown, postclean_reopen, postclean) = if clean.is_some() {
+        let (_, post_sd) = timed(reopened.shutdown_bench()).await?;
+        drop(reopened);
+        let post_obs = observe_closed(E::KIND, dir).await?;
+        let (cleaned, post_ro) = timed(E::open_bench(dir, config)).await?;
+        verify_engine(&cleaned, workload, "experimental cleaned reopen").await?;
+        (cleaned, Some(post_sd), Some(post_ro), Some(post_obs))
+    } else {
+        (reopened, None, None, None)
+    };
     let read = if reads {
-        Some(read_benchmark(&cleaned, workload).await?)
+        Some(read_benchmark(&active, workload).await?)
     } else {
         None
     };
-    let (_, final_shutdown) = timed(cleaned.shutdown()).await?;
-    drop(cleaned);
+    let mut active = active;
+    let (_, final_shutdown) = timed(active.shutdown_bench()).await?;
+    drop(active);
     let final_census = census(dir)?;
 
     Ok(EngineSample {
         ingest,
         mutate,
         settle,
-        clean: Some(clean),
+        clean,
         recovery: RecoveryTimings {
             preclean_shutdown,
             preclean_reopen,
-            postclean_shutdown: Some(postclean_shutdown),
-            postclean_reopen: Some(postclean_reopen),
+            postclean_shutdown,
+            postclean_reopen,
             final_shutdown,
         },
         preclean,
-        postclean: Some(postclean),
+        postclean,
         final_census,
         read,
     })
@@ -1095,9 +1097,9 @@ async fn run_sample(
         reinsert_percent: spec.reinsert_percent,
     })?;
     let sample = match kind {
-        EngineKind::Reference => measure_reference(dir, config, &workload, spec.reads).await?,
+        EngineKind::Reference => measure_engine::<KV2>(dir, config, &workload, spec.reads).await?,
         EngineKind::Experimental => {
-            measure_experimental(dir, config, &workload, spec.reads).await?
+            measure_engine::<ExperimentalEngine>(dir, config, &workload, spec.reads).await?
         }
     };
     Ok(SampleRow {
@@ -1251,46 +1253,15 @@ fn clean_json(clean: &CleanStats) -> Value {
 }
 
 fn census_json(census: &Census) -> Value {
-    json!({
-        "total_bytes": census.total_bytes,
-        "wal_bytes": census.wal_bytes,
-        "sstable_bytes": census.sstable_bytes,
-        "metadata_bytes": census.metadata_bytes,
-        "other_bytes": census.other_bytes,
-        "file_count": census.file_count,
-        "os_allocated_bytes": census.allocated_bytes,
-    })
+    json!(census)
 }
 
 fn level_counts_json(levels: &[LevelCount]) -> Value {
-    Value::Array(
-        levels
-            .iter()
-            .map(|entry| {
-                json!({
-                    "level": entry.level,
-                    "tables": entry.tables,
-                })
-            })
-            .collect(),
-    )
-}
-
-fn levels_json(levels: &LevelReport) -> Value {
-    json!({
-        "levels": level_counts_json(&levels.levels),
-        "total_tables": levels.total_tables,
-        "total_records": levels.total_records,
-        "compaction_observed": levels.compaction_observed,
-    })
+    json!(levels)
 }
 
 fn closed_json(observation: &ClosedObservation) -> Value {
-    json!({
-        "root": census_json(&observation.census),
-        "levels": levels_json(&observation.levels),
-        "generations": observation.generations,
-    })
+    json!(observation)
 }
 
 fn read_json(read: &ReadTiming) -> Value {
@@ -1314,18 +1285,7 @@ fn sample_json(row: &SampleRow) -> Value {
         "sample_index": row.sample_index,
         "warmup": row.warmup,
         "seed": row.seed,
-        "workload": {
-            "mutations": row.workload.mutations,
-            "batches": row.workload.batches,
-            "append_mutations": row.workload.append_mutations,
-            "overwrite_mutations": row.workload.overwrite_mutations,
-            "delete_mutations": row.workload.delete_mutations,
-            "reinsert_mutations": row.workload.reinsert_mutations,
-            "logical_input_bytes": row.workload.logical_input_bytes,
-            "live_records": row.workload.live_records,
-            "live_logical_bytes": row.workload.live_logical_bytes,
-            "live_value_bytes": row.workload.live_value_bytes,
-        },
+        "workload": row.workload,
         "elapsed_ns": {
             "ingest": ns(sample.ingest),
             "mutate": ns(sample.mutate),
@@ -1396,6 +1356,31 @@ where
     rows.iter().filter_map(|row| select(&row.sample)).collect()
 }
 
+fn ns_stats<F>(rows: &[&SampleRow], select: F) -> Value
+where
+    F: Fn(&EngineSample) -> Option<u64>,
+{
+    stats_json(collect_ns(rows, select))
+}
+
+fn amp_stats<F>(rows: &[&SampleRow], select: F) -> Value
+where
+    F: Fn(&EngineSample) -> Option<&Census>,
+{
+    stats_f64_json(
+        rows.iter()
+            .filter_map(|row| {
+                select(&row.sample)
+                    .and_then(|c| space_amplification(c, row.workload.live_logical_bytes))
+            })
+            .collect(),
+    )
+}
+
+fn max_level(levels: &LevelReport) -> u32 {
+    levels.levels.iter().map(|entry| entry.level).max().unwrap_or(0)
+}
+
 fn engine_summary(rows: &[&SampleRow], kind: EngineKind) -> Value {
     let mine: Vec<&SampleRow> = rows
         .iter()
@@ -1405,23 +1390,24 @@ fn engine_summary(rows: &[&SampleRow], kind: EngineKind) -> Value {
     let live_logical_bytes = mine
         .first()
         .map_or(0, |row| row.workload.live_logical_bytes);
+    let last_postclean = mine.last().and_then(|row| row.sample.postclean.as_ref());
     json!({
         "engine": kind.label(),
         "samples": mine.len(),
         "elapsed_ns": {
-            "ingest": stats_json(collect_ns(&mine, |sample| Some(ns(sample.ingest)))),
-            "mutate": stats_json(collect_ns(&mine, |sample| Some(ns(sample.mutate)))),
-            "settle": stats_json(collect_ns(&mine, |sample| Some(ns(sample.settle)))),
-            "clean_pause": stats_json(collect_ns(&mine, |sample| sample.clean.as_ref().map(|clean| ns(clean.write_pause)))),
-            "clean_elapsed": stats_json(collect_ns(&mine, |sample| sample.clean.as_ref().map(|clean| ns(clean.elapsed)))),
-            "shutdown_preclean": stats_json(collect_ns(&mine, |sample| Some(ns(sample.recovery.preclean_shutdown)))),
-            "reopen_preclean": stats_json(collect_ns(&mine, |sample| Some(ns(sample.recovery.preclean_reopen)))),
-            "shutdown_postclean": stats_json(collect_ns(&mine, |sample| sample.recovery.postclean_shutdown.map(ns))),
-            "reopen_postclean": stats_json(collect_ns(&mine, |sample| sample.recovery.postclean_reopen.map(ns))),
-            "point_get": stats_json(collect_ns(&mine, |sample| sample.read.as_ref().map(|read| ns(read.get)))),
-            "scan": stats_json(collect_ns(&mine, |sample| sample.read.as_ref().map(|read| ns(read.scan)))),
-            "shutdown_final": stats_json(collect_ns(&mine, |sample| Some(ns(sample.recovery.final_shutdown)))),
-            "lifecycle_phase_sum": stats_json(collect_ns(&mine, |sample| Some(phase_sum_ns(sample)))),
+            "ingest": ns_stats(&mine, |s| Some(ns(s.ingest))),
+            "mutate": ns_stats(&mine, |s| Some(ns(s.mutate))),
+            "settle": ns_stats(&mine, |s| Some(ns(s.settle))),
+            "clean_pause": ns_stats(&mine, |s| s.clean.as_ref().map(|c| ns(c.write_pause))),
+            "clean_elapsed": ns_stats(&mine, |s| s.clean.as_ref().map(|c| ns(c.elapsed))),
+            "shutdown_preclean": ns_stats(&mine, |s| Some(ns(s.recovery.preclean_shutdown))),
+            "reopen_preclean": ns_stats(&mine, |s| Some(ns(s.recovery.preclean_reopen))),
+            "shutdown_postclean": ns_stats(&mine, |s| s.recovery.postclean_shutdown.map(ns)),
+            "reopen_postclean": ns_stats(&mine, |s| s.recovery.postclean_reopen.map(ns)),
+            "point_get": ns_stats(&mine, |s| s.read.as_ref().map(|r| ns(r.get))),
+            "scan": ns_stats(&mine, |s| s.read.as_ref().map(|r| ns(r.scan))),
+            "shutdown_final": ns_stats(&mine, |s| Some(ns(s.recovery.final_shutdown))),
+            "lifecycle_phase_sum": ns_stats(&mine, |s| Some(phase_sum_ns(s))),
         },
         "lifecycle_basis": "explicit_phase_sum",
         "recovery_phases": {
@@ -1429,39 +1415,27 @@ fn engine_summary(rows: &[&SampleRow], kind: EngineKind) -> Value {
             "experimental": ["preclean_shutdown", "preclean_reopen", "postclean_shutdown", "postclean_reopen", "final_shutdown"],
         },
         "rewrite_bytes": {
-            "copied_payload": stats_json(collect_ns(&mine, |sample| sample.clean.as_ref().map(|clean| clean.copied_payload_bytes))),
+            "copied_payload": ns_stats(&mine, |s| s.clean.as_ref().map(|c| c.copied_payload_bytes)),
             "logical_input": stats_json(mine.iter().map(|row| row.workload.logical_input_bytes).collect()),
         },
         "space": {
             "live_logical_bytes": live_logical_bytes,
-            "preclean_total_bytes": stats_json(collect_ns(&mine, |sample| Some(sample.preclean.census.total_bytes))),
-            "postclean_total_bytes": stats_json(collect_ns(&mine, |sample| sample.postclean.as_ref().map(|observation| observation.census.total_bytes))),
-            "final_total_bytes": stats_json(collect_ns(&mine, |sample| Some(sample.final_census.total_bytes))),
-            "space_amplification_preclean": stats_f64_json(
-                mine.iter()
-                    .filter_map(|row| space_amplification(&row.sample.preclean.census, row.workload.live_logical_bytes))
-                    .collect()
-            ),
-            "space_amplification_postclean": stats_f64_json(
-                mine.iter()
-                    .filter_map(|row| row.sample.postclean.as_ref().and_then(|observation| space_amplification(&observation.census, row.workload.live_logical_bytes)))
-                    .collect()
-            ),
-            "space_amplification_final": stats_f64_json(
-                mine.iter()
-                    .filter_map(|row| space_amplification(&row.sample.final_census, row.workload.live_logical_bytes))
-                    .collect()
-            ),
+            "preclean_total_bytes": ns_stats(&mine, |s| Some(s.preclean.census.total_bytes)),
+            "postclean_total_bytes": ns_stats(&mine, |s| s.postclean.as_ref().map(|o| o.census.total_bytes)),
+            "final_total_bytes": ns_stats(&mine, |s| Some(s.final_census.total_bytes)),
+            "space_amplification_preclean": amp_stats(&mine, |s| Some(&s.preclean.census)),
+            "space_amplification_postclean": amp_stats(&mine, |s| s.postclean.as_ref().map(|o| &o.census)),
+            "space_amplification_final": amp_stats(&mine, |s| Some(&s.final_census)),
         },
         "level_evidence": {
             "preclean_compaction_observed": mine.iter().any(|row| row.sample.preclean.levels.compaction_observed),
-            "postclean_compaction_observed": mine.iter().any(|row| row.sample.postclean.as_ref().is_some_and(|observation| observation.levels.compaction_observed)),
-            "preclean_max_level": mine.iter().map(|row| row.sample.preclean.levels.levels.iter().map(|entry| entry.level).max().unwrap_or(0)).max().unwrap_or(0),
-            "postclean_max_level": mine.iter().filter_map(|row| row.sample.postclean.as_ref()).map(|observation| observation.levels.levels.iter().map(|entry| entry.level).max().unwrap_or(0)).max().unwrap_or(0),
+            "postclean_compaction_observed": mine.iter().any(|row| row.sample.postclean.as_ref().is_some_and(|o| o.levels.compaction_observed)),
+            "preclean_max_level": mine.iter().map(|row| max_level(&row.sample.preclean.levels)).max().unwrap_or(0),
+            "postclean_max_level": mine.iter().filter_map(|row| row.sample.postclean.as_ref()).map(|o| max_level(&o.levels)).max().unwrap_or(0),
             "preclean_table_counts_last_sample": mine.last().map(|row| level_counts_json(&row.sample.preclean.levels.levels)),
-            "postclean_table_counts_last_sample": mine.last().and_then(|row| row.sample.postclean.as_ref()).map(|observation| level_counts_json(&observation.levels.levels)),
+            "postclean_table_counts_last_sample": last_postclean.map(|o| level_counts_json(&o.levels.levels)),
             "preclean_total_tables_last_sample": mine.last().map(|row| row.sample.preclean.levels.total_tables),
-            "postclean_total_tables_last_sample": mine.last().and_then(|row| row.sample.postclean.as_ref()).map(|observation| observation.levels.total_tables),
+            "postclean_total_tables_last_sample": last_postclean.map(|o| o.levels.total_tables),
         },
     })
 }
@@ -1614,13 +1588,13 @@ struct FtsRun {
     final_census: Census,
 }
 
-async fn fts_reference(
+async fn run_fts<E: BenchEngine>(
     dir: &Path,
     config: &StorageConfig,
     documents: &[FtsDocument],
     chunk: usize,
 ) -> Result<FtsRun, HarnessError> {
-    let engine = KV2::open(dir, config.clone()).await?;
+    let engine = E::open_bench(dir, config).await?;
     let mut index = FtsIndex::open(engine).await?;
     let started = Instant::now();
     for group in documents.chunks(chunk) {
@@ -1636,73 +1610,12 @@ async fn fts_reference(
     let ingest = started.elapsed();
     let mut engine = index.into_inner();
     let settle = phase_settle(&engine).await?;
-    let (_, preclean_shutdown) = timed(engine.shutdown()).await?;
+    let (_, preclean_shutdown) = timed(engine.shutdown_bench()).await?;
     drop(engine);
 
-    let preclean = observe_closed(EngineKind::Reference, dir).await?;
+    let preclean = observe_closed(E::KIND, dir).await?;
 
-    let (engine, preclean_reopen) = timed(KV2::open(dir, config.clone())).await?;
-    let index = FtsIndex::open(engine).await?;
-    let (observation, elapsed) = observe_fts(&index, documents).await?;
-    let mut engine = index.into_inner();
-    let (_, final_shutdown) = timed(engine.shutdown()).await?;
-    drop(engine);
-    let final_census = census(dir)?;
-
-    Ok(FtsRun {
-        engine: EngineKind::Reference,
-        documents: documents.len(),
-        chunk,
-        ingest,
-        settle,
-        clean: None,
-        recovery: RecoveryTimings {
-            preclean_shutdown,
-            preclean_reopen,
-            postclean_shutdown: None,
-            postclean_reopen: None,
-            final_shutdown,
-        },
-        preclean_observation: FtsObservationTiming {
-            observation,
-            elapsed,
-        },
-        postclean_observation: None,
-        preclean,
-        postclean: None,
-        final_census,
-    })
-}
-
-async fn fts_experimental(
-    dir: &Path,
-    config: &StorageConfig,
-    documents: &[FtsDocument],
-    chunk: usize,
-) -> Result<FtsRun, HarnessError> {
-    let engine = ExperimentalEngine::open_with_config(dir, config.clone()).await?;
-    let mut index = FtsIndex::open(engine).await?;
-    let started = Instant::now();
-    for group in documents.chunks(chunk) {
-        index
-            .put_documents(
-                group
-                    .iter()
-                    .map(|document| (document.id.clone(), document.text.clone()))
-                    .collect(),
-            )
-            .await?;
-    }
-    let ingest = started.elapsed();
-    let mut engine = index.into_inner();
-    let settle = phase_settle(&engine).await?;
-    let (_, preclean_shutdown) = timed(engine.shutdown()).await?;
-    drop(engine);
-
-    let preclean = observe_closed(EngineKind::Experimental, dir).await?;
-
-    let (engine, preclean_reopen) =
-        timed(ExperimentalEngine::open_with_config(dir, config.clone())).await?;
+    let (engine, preclean_reopen) = timed(E::open_bench(dir, config)).await?;
     let index = FtsIndex::open(engine).await?;
     let (observation, elapsed) = observe_fts(&index, documents).await?;
     let preclean_observation = FtsObservationTiming {
@@ -1710,44 +1623,71 @@ async fn fts_experimental(
         elapsed,
     };
     let mut engine = index.into_inner();
-    let clean = engine.clean().await?;
-    let (_, postclean_shutdown) = timed(engine.shutdown()).await?;
-    drop(engine);
-
-    let postclean = observe_closed(EngineKind::Experimental, dir).await?;
-
-    let (engine, postclean_reopen) =
-        timed(ExperimentalEngine::open_with_config(dir, config.clone())).await?;
-    let index = FtsIndex::open(engine).await?;
-    let (observation, elapsed) = observe_fts(&index, documents).await?;
-    let postclean_observation = FtsObservationTiming {
-        observation,
-        elapsed,
-    };
-    let mut engine = index.into_inner();
-    let (_, final_shutdown) = timed(engine.shutdown()).await?;
+    let clean = engine.clean_if_supported().await?;
+    let (mut engine, postclean_shutdown, postclean_reopen, postclean, postclean_observation) =
+        if clean.is_some() {
+            let (_, post_sd) = timed(engine.shutdown_bench()).await?;
+            drop(engine);
+            let post_obs = observe_closed(E::KIND, dir).await?;
+            let (engine, post_ro) = timed(E::open_bench(dir, config)).await?;
+            let index = FtsIndex::open(engine).await?;
+            let (observation, elapsed) = observe_fts(&index, documents).await?;
+            (
+                index.into_inner(),
+                Some(post_sd),
+                Some(post_ro),
+                Some(post_obs),
+                Some(FtsObservationTiming {
+                    observation,
+                    elapsed,
+                }),
+            )
+        } else {
+            (engine, None, None, None, None)
+        };
+    let (_, final_shutdown) = timed(engine.shutdown_bench()).await?;
     drop(engine);
     let final_census = census(dir)?;
 
     Ok(FtsRun {
-        engine: EngineKind::Experimental,
+        engine: E::KIND,
         documents: documents.len(),
         chunk,
         ingest,
         settle,
-        clean: Some(clean),
+        clean,
         recovery: RecoveryTimings {
             preclean_shutdown,
             preclean_reopen,
-            postclean_shutdown: Some(postclean_shutdown),
-            postclean_reopen: Some(postclean_reopen),
+            postclean_shutdown,
+            postclean_reopen,
             final_shutdown,
         },
         preclean_observation,
-        postclean_observation: Some(postclean_observation),
+        postclean_observation,
         preclean,
-        postclean: Some(postclean),
+        postclean,
         final_census,
+    })
+}
+
+fn fts_section_json(
+    documents_len: usize,
+    chunk: usize,
+    equivalent: bool,
+    detail: String,
+    baseline: &FtsRun,
+    experimental: &FtsRun,
+) -> Value {
+    json!({
+        "role": "functional_equivalence_only",
+        "samples": 1,
+        "documents": documents_len,
+        "put_documents_chunk": chunk,
+        "equivalent": equivalent,
+        "detail": detail,
+        "baseline": fts_run_json(baseline),
+        "experimental": fts_run_json(experimental),
     })
 }
 
@@ -1856,48 +1796,48 @@ fn require(condition: bool, message: impl Into<String>) -> Result<(), HarnessErr
 }
 
 async fn expect_closed(engine: &mut ExperimentalEngine) -> Result<(), HarnessError> {
-    if engine.get(b"closed-probe").await.is_ok() {
-        return Err(HarnessError::Pilot("get succeeded after shutdown".into()));
-    }
-    if engine.scan(..).await.is_ok() {
-        return Err(HarnessError::Pilot("scan succeeded after shutdown".into()));
-    }
-    if engine
-        .put(b"closed-probe".to_vec(), b"value".to_vec())
-        .await
-        .is_ok()
-    {
-        return Err(HarnessError::Pilot("put succeeded after shutdown".into()));
-    }
-    if engine.delete(b"closed-probe".to_vec()).await.is_ok() {
-        return Err(HarnessError::Pilot(
-            "delete succeeded after shutdown".into(),
-        ));
-    }
-    if engine
-        .write_batch(vec![BatchOperation::Put {
-            key: b"closed-probe".to_vec(),
-            value: b"value".to_vec(),
-        }])
-        .await
-        .is_ok()
-    {
-        return Err(HarnessError::Pilot(
-            "write_batch succeeded after shutdown".into(),
-        ));
-    }
-    if engine.await_pending_writes().await.is_ok() {
-        return Err(HarnessError::Pilot(
-            "await_pending_writes succeeded after shutdown".into(),
-        ));
-    }
-    if engine.clean().await.is_ok() {
-        return Err(HarnessError::Pilot("clean succeeded after shutdown".into()));
-    }
-    if engine.shutdown().await.is_ok() {
-        return Err(HarnessError::Pilot("shutdown succeeded twice".into()));
-    }
-    Ok(())
+    require(engine.get(b"closed-probe").await.is_err(), "get succeeded after shutdown")?;
+    require(engine.scan(..).await.is_err(), "scan succeeded after shutdown")?;
+    require(
+        engine
+            .put(b"closed-probe".to_vec(), b"value".to_vec())
+            .await
+            .is_err(),
+        "put succeeded after shutdown",
+    )?;
+    require(
+        engine.delete(b"closed-probe".to_vec()).await.is_err(),
+        "delete succeeded after shutdown",
+    )?;
+    require(
+        engine
+            .write_batch(vec![BatchOperation::Put {
+                key: b"closed-probe".to_vec(),
+                value: b"value".to_vec(),
+            }])
+            .await
+            .is_err(),
+        "write_batch succeeded after shutdown",
+    )?;
+    require(
+        engine.await_pending_writes().await.is_err(),
+        "await_pending_writes succeeded after shutdown",
+    )?;
+    require(engine.clean().await.is_err(), "clean succeeded after shutdown")?;
+    require(engine.shutdown().await.is_err(), "shutdown succeeded twice")
+}
+
+async fn assert_guard_value(
+    engine: &ExperimentalEngine,
+    expected: &[u8],
+    missing_msg: &str,
+    mismatch_msg: &str,
+) -> Result<(), HarnessError> {
+    let value = engine
+        .get(b"guard")
+        .await?
+        .ok_or_else(|| HarnessError::Pilot(missing_msg.into()))?;
+    require(value.as_slice() == expected, mismatch_msg)
 }
 
 async fn pilot_mode_guards(dir: &Path, config: &StorageConfig) -> Result<(), HarnessError> {
@@ -1906,18 +1846,14 @@ async fn pilot_mode_guards(dir: &Path, config: &StorageConfig) -> Result<(), Har
     engine.put(b"guard".to_vec(), b"one".to_vec()).await?;
     engine.await_pending_writes().await?;
     let first = engine.clean().await?;
-    require(
-        first.live_records == 1,
-        "first guard clean lost the live record",
-    )?;
-    let value = engine
-        .get(b"guard")
-        .await?
-        .ok_or_else(|| HarnessError::Pilot("guard key is missing after the first clean".into()))?;
-    require(
-        value.as_slice() == b"one",
+    require(first.live_records == 1, "first guard clean lost the live record")?;
+    assert_guard_value(
+        &engine,
+        b"one",
+        "guard key is missing after the first clean",
         "guard key changed after the first clean",
-    )?;
+    )
+    .await?;
     engine.put(b"guard".to_vec(), b"two".to_vec()).await?;
     engine.await_pending_writes().await?;
     let second = engine.clean().await?;
@@ -1925,29 +1861,25 @@ async fn pilot_mode_guards(dir: &Path, config: &StorageConfig) -> Result<(), Har
         second.old_generation == first.new_generation,
         "second clean did not start from the first clean generation",
     )?;
-    require(
-        second.live_records == 1,
-        "second guard clean lost the live record",
-    )?;
-    let value = engine
-        .get(b"guard")
-        .await?
-        .ok_or_else(|| HarnessError::Pilot("guard key is missing after the second clean".into()))?;
-    require(
-        value.as_slice() == b"two",
+    require(second.live_records == 1, "second guard clean lost the live record")?;
+    assert_guard_value(
+        &engine,
+        b"two",
+        "guard key is missing after the second clean",
         "guard key did not keep the latest value after the second clean",
-    )?;
+    )
+    .await?;
     engine.shutdown().await?;
     expect_closed(&mut engine).await?;
     drop(engine);
     let mut reopened = ExperimentalEngine::open_with_config(dir, config.clone()).await?;
-    let value = reopened.get(b"guard").await?.ok_or_else(|| {
-        HarnessError::Pilot("guard key is missing after mode-guard reopen".into())
-    })?;
-    require(
-        value.as_slice() == b"two",
+    assert_guard_value(
+        &reopened,
+        b"two",
+        "guard key is missing after mode-guard reopen",
         "guard key value changed after mode-guard reopen",
-    )?;
+    )
+    .await?;
     reopened.shutdown().await?;
     Ok(())
 }
@@ -2072,14 +2004,9 @@ async fn run_pilot(
     let documents = build_fts_documents(PILOT_FTS_DOCUMENTS, DEFAULT_SEED ^ 0xA5A5_5A5A_1234_5678)?;
     create_fresh_dir(&fts_reference_dir)?;
     create_fresh_dir(&fts_experimental_dir)?;
-    let fts_baseline = fts_reference(
-        &fts_reference_dir,
-        config,
-        &documents,
-        PILOT_FTS_DOCUMENT_CHUNK,
-    )
-    .await?;
-    let fts_experimental = fts_experimental(
+    let fts_baseline =
+        run_fts::<KV2>(&fts_reference_dir, config, &documents, PILOT_FTS_DOCUMENT_CHUNK).await?;
+    let fts_experimental = run_fts::<ExperimentalEngine>(
         &fts_experimental_dir,
         config,
         &documents,
@@ -2131,16 +2058,14 @@ async fn run_pilot(
             "reference": engine_summary(&rows, EngineKind::Reference),
             "experimental": engine_summary(&rows, EngineKind::Experimental),
         },
-        "fts": {
-            "role": "functional_equivalence_only",
-            "samples": 1,
-            "documents": documents.len(),
-            "put_documents_chunk": PILOT_FTS_DOCUMENT_CHUNK,
-            "equivalent": equivalent,
-            "detail": detail,
-            "baseline": fts_run_json(&fts_baseline),
-            "experimental": fts_run_json(&fts_experimental),
-        },
+        "fts": fts_section_json(
+            documents.len(),
+            PILOT_FTS_DOCUMENT_CHUNK,
+            equivalent,
+            detail,
+            &fts_baseline,
+            &fts_experimental,
+        ),
         "limitations": [
             "pilot output validates the harness and correctness checks only; it is not a performance result",
             "one sample, no warmup, 32 records, and 4 KiB values",
@@ -2346,26 +2271,18 @@ async fn run_benchmark(
                     delete_percent: cli.delete_percent,
                     reinsert_percent: cli.reinsert_percent,
                 };
-                run_sample(
-                    EngineKind::Reference,
-                    &spec,
-                    config,
-                    &base.join(format!(
-                        "{}-{batch_size}/warmup-{warmup_index}/reference",
-                        case.name
-                    )),
-                )
-                .await?;
-                run_sample(
-                    EngineKind::Experimental,
-                    &spec,
-                    config,
-                    &base.join(format!(
-                        "{}-{batch_size}/warmup-{warmup_index}/experimental",
-                        case.name
-                    )),
-                )
-                .await?;
+                for (kind, dir_name) in [
+                    (EngineKind::Reference, "reference"),
+                    (EngineKind::Experimental, "experimental"),
+                ] {
+                    run_sample(
+                        kind,
+                        &spec,
+                        config,
+                        &base.join(format!("{}-{batch_size}/warmup-{warmup_index}/{dir_name}", case.name)),
+                    )
+                    .await?;
+                }
             }
             for sample_index in 0..cli.repetitions {
                 let order = if sample_index % 2 == 0 {
@@ -2443,9 +2360,10 @@ async fn run_benchmark(
         let experimental_dir = base.join("fts/experimental");
         create_fresh_dir(&baseline_dir)?;
         create_fresh_dir(&experimental_dir)?;
-        let baseline = fts_reference(&baseline_dir, config, &documents, FTS_DOCUMENT_CHUNK).await?;
+        let baseline = run_fts::<KV2>(&baseline_dir, config, &documents, FTS_DOCUMENT_CHUNK).await?;
         let experimental =
-            fts_experimental(&experimental_dir, config, &documents, FTS_DOCUMENT_CHUNK).await?;
+            run_fts::<ExperimentalEngine>(&experimental_dir, config, &documents, FTS_DOCUMENT_CHUNK)
+                .await?;
         let (equivalent, detail) = compare_fts(&baseline, &experimental);
         if !equivalent {
             return Err(HarnessError::Verification(format!(
@@ -2453,16 +2371,14 @@ async fn run_benchmark(
             )));
         }
         println!("fts matched documents={} equivalence=pass", documents.len());
-        json!({
-            "role": "functional_equivalence_only",
-            "samples": 1,
-            "documents": documents.len(),
-            "put_documents_chunk": FTS_DOCUMENT_CHUNK,
-            "equivalent": equivalent,
-            "detail": detail,
-            "baseline": fts_run_json(&baseline),
-            "experimental": fts_run_json(&experimental),
-        })
+        fts_section_json(
+            documents.len(),
+            FTS_DOCUMENT_CHUNK,
+            equivalent,
+            detail,
+            &baseline,
+            &experimental,
+        )
     };
 
     Ok(json!({

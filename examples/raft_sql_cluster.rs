@@ -1,3 +1,6 @@
+#[path = "common/mod.rs"]
+mod common;
+
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::net::SocketAddr;
@@ -7,22 +10,22 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use ceredb::{
-    BackgroundMaintenanceConfig, CfLsmConfig, CommitDelayConfig, GroupCommitConfig, QueryResult,
-    RaftSqlConfig, RaftSqlDatabase, RaftWalConfig, ReadConsistency, SqlCommitMetricsSnapshot,
-    SqlValue, WalPreallocateConfig,
+    CommitDelayConfig, GroupCommitConfig, QueryResult, RaftSqlConfig, RaftSqlDatabase,
+    RaftWalConfig, ReadConsistency, SqlCommitMetricsSnapshot, SqlValue,
 };
 use chrono::Utc;
-use serde_json::json;
+use common::{
+    LARGE_HEX_BYTES, OUTBOX_TABLE_DDL, PG_WRITE_SMALL_TPS, PG_WRITE_TPS, XorShift64,
+    create_temp_dir as common_temp_dir, latency_avg_p99, parse_arg, rate_per_sec, split_work,
+    tuned_lsm_config,
+};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
-const LARGE_HEX_BYTES: usize = 6400;
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 const PARTITION_SIZE: i64 = 1_000_000;
 
 const CFLSM_OPT_WRITE_TPS: f64 = 794.43;
 const CFLSM_OPT_WRITE_SMALL_TPS: f64 = 887.59;
-const PG_WRITE_TPS: f64 = 582.18;
-const PG_WRITE_SMALL_TPS: f64 = 543.53;
 
 #[derive(Debug, Clone)]
 struct CliOptions {
@@ -47,16 +50,6 @@ impl Default for CliOptions {
     }
 }
 
-fn parse_usize_arg(
-    args: &mut impl Iterator<Item = String>,
-    flag: &str,
-) -> Result<usize, Box<dyn Error>> {
-    let raw = args
-        .next()
-        .ok_or_else(|| format!("missing value for {flag}"))?;
-    Ok(raw.parse::<usize>()?)
-}
-
 fn parse_args() -> Result<CliOptions, Box<dyn Error>> {
     let mut opts = CliOptions::default();
     let mut args = std::env::args().skip(1);
@@ -67,11 +60,11 @@ fn parse_args() -> Result<CliOptions, Box<dyn Error>> {
                 opts.work_dir = Some(PathBuf::from(raw));
             }
             "--optimized" => opts.optimized = true,
-            "--write-tx" => opts.write_tx = parse_usize_arg(&mut args, "--write-tx")?,
+            "--write-tx" => opts.write_tx = parse_arg(&mut args, "--write-tx")?,
             "--write-small-tx" => {
-                opts.write_small_tx = parse_usize_arg(&mut args, "--write-small-tx")?;
+                opts.write_small_tx = parse_arg(&mut args, "--write-small-tx")?;
             }
-            "--clients" => opts.clients = parse_usize_arg(&mut args, "--clients")?,
+            "--clients" => opts.clients = parse_arg(&mut args, "--clients")?,
             "--smoke" => {
                 opts.write_tx = 32;
                 opts.write_small_tx = 32;
@@ -93,55 +86,43 @@ fn parse_args() -> Result<CliOptions, Box<dyn Error>> {
     Ok(opts)
 }
 
-struct XorShift64 {
-    state: u64,
-}
-
-impl XorShift64 {
-    fn new(seed: u64) -> Self {
-        Self {
-            state: if seed == 0 {
-                0x9e37_79b9_7f4a_7c15
-            } else {
-                seed
-            },
-        }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.state = x;
-        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    fn fill_json_blob(&mut self, buf: &mut String) {
-        buf.clear();
-        buf.push_str("{\"blob\":\"");
-        let bytes = unsafe { buf.as_mut_vec() };
-        for _ in 0..(LARGE_HEX_BYTES / 8) {
-            let mut val = self.next_u64();
-            for _ in 0..16 {
-                bytes.push(HEX_DIGITS[(val & 0x0f) as usize]);
-                val >>= 4;
-            }
-        }
-        bytes.extend_from_slice(b"\"}");
-    }
-}
-
 fn create_temp_dir(work_dir: Option<&Path>) -> Result<TempDir, Box<dyn Error>> {
-    match work_dir {
-        Some(parent) => {
-            std::fs::create_dir_all(parent)?;
-            Ok(tempfile::Builder::new()
-                .prefix("ceredb-raft-sql-")
-                .tempdir_in(parent)?)
-        }
-        None => Ok(TempDir::new()?),
+    common_temp_dir(work_dir, Some("ceredb-raft-sql-"))
+}
+
+fn outbox_insert_sql(id: i64, shard: i32, txid: i64, event_type: &str, payload: &str, ts: &str) -> String {
+    format!(
+        "INSERT INTO outbox (id, shard_key, txid, event_type, record_key, headers, payload, created_at) VALUES ({id}, {shard}, {txid}, '{event_type}', NULL, NULL, {}, {ts})",
+        sql_quote(payload),
+    )
+}
+
+fn last_applied(node: &RaftSqlDatabase) -> u64 {
+    node.metrics().last_applied.map(|id| id.index).unwrap_or(0)
+}
+
+async fn assert_outbox_ids(
+    node: &RaftSqlDatabase,
+    expected_ids: &[i64],
+    message: String,
+) -> Result<(), Box<dyn Error>> {
+    let rows = node
+        .execute_with_consistency(
+            "SELECT id FROM outbox ORDER BY id",
+            ReadConsistency::Linearizable,
+        )
+        .await?;
+    let expected = QueryResult::Rows {
+        columns: vec!["id".to_string()],
+        rows: expected_ids
+            .iter()
+            .map(|&id| vec![SqlValue::BigInt(id)])
+            .collect(),
+    };
+    if rows != expected {
+        return Err(message.into());
     }
+    Ok(())
 }
 
 fn make_node_config(
@@ -157,15 +138,7 @@ fn make_node_config(
     cfg.election_timeout_max_ms = 240;
     cfg.heartbeat_interval_ms = 40;
     if optimized {
-        cfg.lsm = CfLsmConfig {
-            memtable_size_threshold: 16 * 1024 * 1024,
-            target_sstable_bytes: 16 * 1024 * 1024,
-            level_base_bytes: 64 * 1024 * 1024,
-            wal_segment_size: 16 * 1024 * 1024,
-            background_maintenance: BackgroundMaintenanceConfig::enabled(),
-            wal_preallocate: WalPreallocateConfig::enabled(),
-            ..CfLsmConfig::default()
-        };
+        cfg.lsm = tuned_lsm_config(16, 16, true, true, None);
         cfg.wal = RaftWalConfig::enabled().with_preallocate(true);
         cfg.group_commit = GroupCommitConfig::enabled()
             .with_commit_delay(CommitDelayConfig::enabled(500));
@@ -240,14 +213,6 @@ fn sql_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-fn percentile_ms(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
-}
-
 fn diff_metrics(
     before: SqlCommitMetricsSnapshot,
     after: SqlCommitMetricsSnapshot,
@@ -274,6 +239,23 @@ struct BenchStats {
     batches: u64,
     avg_batch: f64,
     max_batch: usize,
+}
+
+impl BenchStats {
+    fn to_json(&self) -> Value {
+        json!({
+            "name": self.workload,
+            "total_tx": self.total_tx,
+            "clients": self.clients,
+            "tps": self.tps,
+            "avg_ms": self.avg_ms,
+            "p99_ms": self.p99_ms,
+            "wall_secs": self.wall_secs,
+            "committed_batches": self.batches,
+            "avg_batch_size": self.avg_batch,
+            "max_batch_size": self.max_batch
+        })
+    }
 }
 
 async fn run_phase_1_walkthrough(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
@@ -304,11 +286,7 @@ async fn run_phase_1_walkthrough(opts: &CliOptions) -> Result<(), Box<dyn Error>
     let follower = Arc::clone(&nodes[follower_idx]);
     let leader = Arc::clone(&nodes[leader_idx]);
 
-    follower
-        .execute_async(
-            "CREATE TABLE outbox (id BIGINT NOT NULL, shard_key INT NOT NULL, txid BIGINT NOT NULL, event_type TEXT NOT NULL, record_key TEXT NULL, headers TEXT NULL, payload TEXT NOT NULL, created_at TIMESTAMP NOT NULL, PRIMARY KEY (id)) PARTITION BY RANGE (id)",
-        )
-        .await?;
+    follower.execute_async(OUTBOX_TABLE_DDL).await?;
     follower
         .execute_async("CREATE TABLE outbox_p_0 PARTITION OF outbox FOR VALUES FROM (1) TO (1000001)")
         .await?;
@@ -330,31 +308,20 @@ async fn run_phase_1_walkthrough(opts: &CliOptions) -> Result<(), Box<dyn Error>
     let ts = sql_quote(&Utc::now().to_rfc3339());
     let commit_res = follower
         .execute_transaction_async(&[
-            &format!("INSERT INTO outbox (id, shard_key, txid, event_type, record_key, headers, payload, created_at) VALUES (1, 1, 1, 'created', NULL, NULL, '{{}}', {ts})"),
-            &format!("INSERT INTO outbox (id, shard_key, txid, event_type, record_key, headers, payload, created_at) VALUES (1000001, 2, 1, 'created', NULL, NULL, '{{}}', {ts})"),
+            &outbox_insert_sql(1, 1, 1, "created", "{}", &ts),
+            &outbox_insert_sql(1000001, 2, 1, "created", "{}", &ts),
             &format!("INSERT INTO outbox_consumer_offsets (consumer_group, shard_key, last_seen_txid, last_seen_id, updated_at) VALUES ('cg-main', 1, 1, 1, {ts})"),
         ])
         .await?;
-    let target_applied = leader
-        .metrics()
-        .last_applied
-        .map(|id| id.index)
-        .unwrap_or(0);
+    let target_applied = last_applied(&leader);
     for node in &nodes {
         wait_for_applied_at_least(node, target_applied).await?;
-        let rows = node
-            .execute_with_consistency(
-                "SELECT id FROM outbox ORDER BY id",
-                ReadConsistency::Linearizable,
-            )
-            .await?;
-        let expected = QueryResult::Rows {
-            columns: vec!["id".to_string()],
-            rows: vec![vec![SqlValue::BigInt(1)], vec![SqlValue::BigInt(1000001)]],
-        };
-        if rows != expected {
-            return Err(format!("node {} diverged after atomic commit", node.node_id()).into());
-        }
+        assert_outbox_ids(
+            node,
+            &[1, 1000001],
+            format!("node {} diverged after atomic commit", node.node_id()),
+        )
+        .await?;
     }
     println!(
         "[3/6] Forwarded 3-statement atomic txn through follower node={} ({} results); all 3 nodes converged at applied={}",
@@ -365,27 +332,20 @@ async fn run_phase_1_walkthrough(opts: &CliOptions) -> Result<(), Box<dyn Error>
 
     let rollback_err = leader
         .execute_transaction_async(&[
-            &format!("INSERT INTO outbox (id, shard_key, txid, event_type, record_key, headers, payload, created_at) VALUES (2, 1, 2, 'ghost', NULL, NULL, '{{}}', {ts})"),
-            &format!("INSERT INTO outbox (id, shard_key, txid, event_type, record_key, headers, payload, created_at) VALUES (1, 1, 2, 'dup', NULL, NULL, '{{}}', {ts})"),
+            &outbox_insert_sql(2, 1, 2, "ghost", "{}", &ts),
+            &outbox_insert_sql(1, 1, 2, "dup", "{}", &ts),
         ])
         .await;
     if rollback_err.is_ok() {
         return Err("expected duplicate PK atomic txn to fail".into());
     }
     for node in &nodes {
-        let rows = node
-            .execute_with_consistency(
-                "SELECT id FROM outbox ORDER BY id",
-                ReadConsistency::Linearizable,
-            )
-            .await?;
-        let expected = QueryResult::Rows {
-            columns: vec!["id".to_string()],
-            rows: vec![vec![SqlValue::BigInt(1)], vec![SqlValue::BigInt(1000001)]],
-        };
-        if rows != expected {
-            return Err(format!("node {} leaked partial row after rollback", node.node_id()).into());
-        }
+        assert_outbox_ids(
+            node,
+            &[1, 1000001],
+            format!("node {} leaked partial row after rollback", node.node_id()),
+        )
+        .await?;
     }
     println!("[4/6] Failing atomic txn rolled back cleanly on leader and both followers");
 
@@ -398,23 +358,15 @@ async fn run_phase_1_walkthrough(opts: &CliOptions) -> Result<(), Box<dyn Error>
 
     for id in 3..=12i64 {
         leader
-            .execute_async(&format!(
-                "INSERT INTO outbox (id, shard_key, txid, event_type, record_key, headers, payload, created_at) VALUES ({id}, 1, {id}, 'catchup', NULL, NULL, '{{}}', {ts})"
-            ))
+            .execute_async(&outbox_insert_sql(id, 1, id, "catchup", "{}", &ts))
             .await?;
     }
     leader.trigger_snapshot().await?;
     tokio::time::sleep(Duration::from_millis(150)).await;
     leader
-        .execute_async(&format!(
-            "INSERT INTO outbox (id, shard_key, txid, event_type, record_key, headers, payload, created_at) VALUES (13, 1, 13, 'after-snap', NULL, NULL, '{{}}', {ts})"
-        ))
+        .execute_async(&outbox_insert_sql(13, 1, 13, "after-snap", "{}", &ts))
         .await?;
-    let catchup_applied = leader
-        .metrics()
-        .last_applied
-        .map(|id| id.index)
-        .unwrap_or(0);
+    let catchup_applied = last_applied(&leader);
 
     let follower_dir = dirs[(follower_id - 1) as usize].path().to_path_buf();
     let peers_vec: Vec<(u64, String)> = members
@@ -429,22 +381,12 @@ async fn run_phase_1_walkthrough(opts: &CliOptions) -> Result<(), Box<dyn Error>
         .await?,
     );
     wait_for_applied_at_least(&restarted_follower, catchup_applied).await?;
-    let expected_after_catchup = QueryResult::Rows {
-        columns: vec!["id".to_string()],
-        rows: [1i64, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 1000001]
-            .into_iter()
-            .map(|id| vec![SqlValue::BigInt(id)])
-            .collect(),
-    };
-    let caught_up_rows = restarted_follower
-        .execute_with_consistency(
-            "SELECT id FROM outbox ORDER BY id",
-            ReadConsistency::Linearizable,
-        )
-        .await?;
-    if caught_up_rows != expected_after_catchup {
-        return Err("restarted follower failed to catch up to leader state".into());
-    }
+    assert_outbox_ids(
+        &restarted_follower,
+        &[1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 1000001],
+        "restarted follower failed to catch up to leader state".to_string(),
+    )
+    .await?;
     println!(
         "[5/6] Follower node={follower_id} caught up via snapshot + log replay to applied={catchup_applied} (13 rows)"
     );
@@ -476,37 +418,25 @@ async fn run_phase_1_walkthrough(opts: &CliOptions) -> Result<(), Box<dyn Error>
 
     survivors[0]
         .execute_transaction_async(&[
-            &format!("INSERT INTO outbox (id, shard_key, txid, event_type, record_key, headers, payload, created_at) VALUES (14, 1, 14, 'failover-a', NULL, NULL, '{{}}', {ts})"),
-            &format!("INSERT INTO outbox (id, shard_key, txid, event_type, record_key, headers, payload, created_at) VALUES (15, 1, 15, 'failover-b', NULL, NULL, '{{}}', {ts})"),
+            &outbox_insert_sql(14, 1, 14, "failover-a", "{}", &ts),
+            &outbox_insert_sql(15, 1, 15, "failover-b", "{}", &ts),
         ])
         .await?;
 
-    let final_applied = survivors
-        .iter()
-        .find(|n| n.node_id() == new_leader_id)
-        .ok_or("new leader missing")?
-        .metrics()
-        .last_applied
-        .map(|id| id.index)
-        .unwrap_or(0);
-    let expected_final = QueryResult::Rows {
-        columns: vec!["id".to_string()],
-        rows: [1i64, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1000001]
-            .into_iter()
-            .map(|id| vec![SqlValue::BigInt(id)])
-            .collect(),
-    };
+    let final_applied = last_applied(
+        survivors
+            .iter()
+            .find(|n| n.node_id() == new_leader_id)
+            .ok_or("new leader missing")?,
+    );
     for survivor in &survivors {
         wait_for_applied_at_least(survivor, final_applied).await?;
-        let rows = survivor
-            .execute_with_consistency(
-                "SELECT id FROM outbox ORDER BY id",
-                ReadConsistency::Linearizable,
-            )
-            .await?;
-        if rows != expected_final {
-            return Err(format!("survivor node {} diverged after failover", survivor.node_id()).into());
-        }
+        assert_outbox_ids(
+            survivor,
+            &[1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1000001],
+            format!("survivor node {} diverged after failover", survivor.node_id()),
+        )
+        .await?;
         survivor.verify_local_storage()?;
     }
     println!(
@@ -526,13 +456,11 @@ async fn run_write_workload(
     large_payload: bool,
 ) -> Result<BenchStats, Box<dyn Error>> {
     let before = leader.commit_metrics();
-    let base = total_tx / clients;
-    let rem = total_tx % clients;
     let wall_start = Instant::now();
     let mut handles = Vec::with_capacity(clients);
 
     for client_idx in 0..clients {
-        let count = base + usize::from(client_idx < rem);
+        let count = split_work(total_tx, clients, client_idx);
         let db = Arc::clone(&leader);
         let id_gen = Arc::clone(&next_id);
         let shard = ((client_idx % 8) + 1) as i32;
@@ -553,10 +481,7 @@ async fn run_write_workload(
                 }
                 let id = id_gen.fetch_add(1, Ordering::Relaxed);
                 let ts = sql_quote(&Utc::now().to_rfc3339());
-                let sql = format!(
-                    "INSERT INTO outbox (id, shard_key, txid, event_type, record_key, headers, payload, created_at) VALUES ({id}, {shard}, {id}, 'bench', NULL, NULL, {}, {ts})",
-                    sql_quote(&payload)
-                );
+                let sql = outbox_insert_sql(id, shard, id, "bench", &payload, &ts);
                 let t0 = Instant::now();
                 db.execute_async(&sql)
                     .await
@@ -575,17 +500,8 @@ async fn run_write_workload(
     let wall_secs = wall_start.elapsed().as_secs_f64();
     let after = leader.commit_metrics();
     let diff = diff_metrics(before, after);
-    all_lats.sort_by(|a, b| a.total_cmp(b));
-    let tps = if wall_secs > 0.0 {
-        total_tx as f64 / wall_secs
-    } else {
-        0.0
-    };
-    let avg_ms = if all_lats.is_empty() {
-        0.0
-    } else {
-        all_lats.iter().sum::<f64>() / all_lats.len() as f64
-    };
+    let (avg_ms, p99_ms) = latency_avg_p99(&mut all_lats);
+    let tps = rate_per_sec(total_tx, wall_secs);
     let avg_batch = if diff.committed_batches > 0 {
         diff.committed_writes as f64 / diff.committed_batches as f64
     } else {
@@ -598,7 +514,7 @@ async fn run_write_workload(
         clients,
         tps,
         avg_ms,
-        p99_ms: percentile_ms(&all_lats, 0.99),
+        p99_ms,
         wall_secs,
         batches: diff.committed_batches,
         avg_batch,
@@ -621,11 +537,7 @@ async fn run_phase_2_bench(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         .cloned()
         .ok_or("leader missing")?;
 
-    leader
-        .execute_async(
-            "CREATE TABLE outbox (id BIGINT NOT NULL, shard_key INT NOT NULL, txid BIGINT NOT NULL, event_type TEXT NOT NULL, record_key TEXT NULL, headers TEXT NULL, payload TEXT NOT NULL, created_at TIMESTAMP NOT NULL, PRIMARY KEY (id)) PARTITION BY RANGE (id)",
-        )
-        .await?;
+    leader.execute_async(OUTBOX_TABLE_DDL).await?;
     for bucket in 0..4i64 {
         let lo = bucket * PARTITION_SIZE + 1;
         let hi = lo + PARTITION_SIZE;
@@ -687,32 +599,7 @@ async fn run_phase_2_bench(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         "routing": "leader",
         "optimized": opts.optimized,
         "clients": opts.clients,
-        "workloads": [
-            {
-                "name": large.workload,
-                "total_tx": large.total_tx,
-                "clients": large.clients,
-                "tps": large.tps,
-                "avg_ms": large.avg_ms,
-                "p99_ms": large.p99_ms,
-                "wall_secs": large.wall_secs,
-                "committed_batches": large.batches,
-                "avg_batch_size": large.avg_batch,
-                "max_batch_size": large.max_batch
-            },
-            {
-                "name": small.workload,
-                "total_tx": small.total_tx,
-                "clients": small.clients,
-                "tps": small.tps,
-                "avg_ms": small.avg_ms,
-                "p99_ms": small.p99_ms,
-                "wall_secs": small.wall_secs,
-                "committed_batches": small.batches,
-                "avg_batch_size": small.avg_batch,
-                "max_batch_size": small.max_batch
-            }
-        ],
+        "workloads": [large.to_json(), small.to_json()],
         "reference": {
             "cf_lsm_optimized_tcp": {
                 "partitioned_write_tps": CFLSM_OPT_WRITE_TPS,

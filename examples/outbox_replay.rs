@@ -1,3 +1,6 @@
+#[path = "common/mod.rs"]
+mod common;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
@@ -10,24 +13,22 @@ use std::time::Instant;
 
 use ceredb::sql::ScanAccess;
 use ceredb::{
-    BackgroundMaintenanceConfig, CfLsmConfig, CommitDelayConfig, GroupCommitConfig,
-    MultiClientServer, QueryResult, ResponseStatus, ServerConfig, SqlCommitMetricsSnapshot,
-    SqlConfig, SqlDatabase, SqlEntrypoint, SqlStorageBackend, SqlValue, TcpClient, TcpTransport,
-    TokioSpawner, WalPreallocateConfig,
+    CommitDelayConfig, GroupCommitConfig, MultiClientServer, QueryResult, ResponseStatus,
+    ServerConfig, SqlCommitMetricsSnapshot, SqlConfig, SqlDatabase, SqlEntrypoint,
+    SqlStorageBackend, SqlValue, TcpClient, TcpTransport, TokioSpawner,
 };
 use chrono::{DateTime, Duration, Utc};
+use common::{
+    LARGE_HEX_BYTES, OUTBOX_TABLE_DDL, PG_WRITE_SMALL_TPS, PG_WRITE_TPS, XorShift64,
+    latency_avg_p99, parse_arg, percentile, rate_per_sec, split_work, tuned_lsm_config,
+};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
-const LARGE_HEX_BYTES: usize = 6400;
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-
 const PG_CYCLE_TPS: f64 = 137.24;
 const PG_CYCLE_AVG_MS: f64 = 7.286;
-const PG_WRITE_TPS: f64 = 582.18;
 const PG_WRITE_AVG_MS: f64 = 13.742;
-const PG_WRITE_SMALL_TPS: f64 = 543.53;
 const PG_WRITE_SMALL_AVG_MS: f64 = 14.719;
 const PG_E2E_RUNS_EPS: [f64; 5] = [27698.0, 25803.0, 29029.0, 26104.0, 27078.0];
 const PG_E2E_MEDIAN_EPS: f64 = 27078.0;
@@ -84,26 +85,13 @@ impl Default for BenchTuning {
 
 fn sql_config_for(backend: SqlStorageBackend, tuning: BenchTuning) -> SqlConfig {
     let base = match backend {
-        SqlStorageBackend::ColumnFamilyLsm => {
-            let lsm = CfLsmConfig {
-                memtable_size_threshold: (tuning.memtable_mb as usize) * 1024 * 1024,
-                target_sstable_bytes: tuning.memtable_mb * 1024 * 1024,
-                level_base_bytes: tuning.memtable_mb * 4 * 1024 * 1024,
-                wal_segment_size: tuning.wal_mb * 1024 * 1024,
-                background_maintenance: if tuning.bg_maintenance {
-                    BackgroundMaintenanceConfig::enabled()
-                } else {
-                    BackgroundMaintenanceConfig::default()
-                },
-                wal_preallocate: if tuning.wal_prealloc {
-                    WalPreallocateConfig::enabled()
-                } else {
-                    WalPreallocateConfig::default()
-                },
-                ..CfLsmConfig::default()
-            };
-            SqlConfig::column_family_lsm_with(lsm)
-        }
+        SqlStorageBackend::ColumnFamilyLsm => SqlConfig::column_family_lsm_with(tuned_lsm_config(
+            tuning.memtable_mb,
+            tuning.wal_mb,
+            tuning.bg_maintenance,
+            tuning.wal_prealloc,
+            None,
+        )),
         SqlStorageBackend::PagedBTree => SqlConfig::paged_btree(),
     };
     if tuning.group_commit {
@@ -168,28 +156,28 @@ fn parse_args() -> Result<CliOptions, Box<dyn Error>> {
                     other => return Err(format!("invalid --backend value: {other}").into()),
                 };
             }
-            "--cycle-tx" => opts.cycle_tx = parse_usize_arg(&mut args, "--cycle-tx")?,
-            "--write-tx" => opts.write_tx = parse_usize_arg(&mut args, "--write-tx")?,
+            "--cycle-tx" => opts.cycle_tx = parse_arg(&mut args, "--cycle-tx")?,
+            "--write-tx" => opts.write_tx = parse_arg(&mut args, "--write-tx")?,
             "--write-small-tx" => {
-                opts.write_small_tx = parse_usize_arg(&mut args, "--write-small-tx")?;
+                opts.write_small_tx = parse_arg(&mut args, "--write-small-tx")?;
             }
-            "--clients" => opts.clients = parse_usize_arg(&mut args, "--clients")?,
-            "--e2e-runs" => opts.e2e_runs = parse_usize_arg(&mut args, "--e2e-runs")?,
-            "--e2e-events" => opts.e2e_events = parse_usize_arg(&mut args, "--e2e-events")?,
-            "--e2e-batch" => opts.e2e_batch = parse_usize_arg(&mut args, "--e2e-batch")?,
+            "--clients" => opts.clients = parse_arg(&mut args, "--clients")?,
+            "--e2e-runs" => opts.e2e_runs = parse_arg(&mut args, "--e2e-runs")?,
+            "--e2e-events" => opts.e2e_events = parse_arg(&mut args, "--e2e-events")?,
+            "--e2e-batch" => opts.e2e_batch = parse_arg(&mut args, "--e2e-batch")?,
             "--skip-replay" => opts.skip_replay = true,
             "--skip-bench" => opts.skip_bench = true,
             "--group-commit" => opts.tuning.group_commit = true,
             "--bg-maintenance" => opts.tuning.bg_maintenance = true,
             "--wal-prealloc" => opts.tuning.wal_prealloc = true,
             "--commit-delay-us" => {
-                opts.tuning.commit_delay_us = parse_u64_arg(&mut args, "--commit-delay-us")?;
+                opts.tuning.commit_delay_us = parse_arg(&mut args, "--commit-delay-us")?;
             }
             "--memtable-mb" => {
-                opts.tuning.memtable_mb = parse_u64_arg(&mut args, "--memtable-mb")?;
+                opts.tuning.memtable_mb = parse_arg(&mut args, "--memtable-mb")?;
             }
             "--wal-mb" => {
-                opts.tuning.wal_mb = parse_u64_arg(&mut args, "--wal-mb")?;
+                opts.tuning.wal_mb = parse_arg(&mut args, "--wal-mb")?;
             }
             "--optimized" => {
                 opts.tuning.group_commit = true;
@@ -238,18 +226,6 @@ fn parse_args() -> Result<CliOptions, Box<dyn Error>> {
         return Err("--commit-delay-us requires --group-commit".into());
     }
     Ok(opts)
-}
-
-fn parse_usize_arg(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<usize, Box<dyn Error>> {
-    let raw = args.next().ok_or_else(|| format!("missing value for {flag}"))?;
-    let val = raw.parse::<usize>()?;
-    Ok(val)
-}
-
-fn parse_u64_arg(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<u64, Box<dyn Error>> {
-    let raw = args.next().ok_or_else(|| format!("missing value for {flag}"))?;
-    let val = raw.parse::<u64>()?;
-    Ok(val)
 }
 
 #[derive(Debug)]
@@ -338,9 +314,7 @@ impl OutboxStore {
             return Err(OutboxError::Backend("partition_size must be positive".to_string()));
         }
         let db = Arc::new(SqlDatabase::open(root, sql_config_for(backend, tuning))?);
-        db.execute(
-            "CREATE TABLE outbox (id BIGINT NOT NULL, shard_key INT NOT NULL, txid BIGINT NOT NULL, event_type TEXT NOT NULL, record_key TEXT NULL, headers TEXT NULL, payload TEXT NOT NULL, created_at TIMESTAMP NOT NULL, PRIMARY KEY (id)) PARTITION BY RANGE (id)",
-        )?;
+        db.execute(OUTBOX_TABLE_DDL)?;
         db.execute(
             "CREATE TABLE outbox_consumer_offsets (consumer_group TEXT NOT NULL, shard_key INT NOT NULL, last_seen_txid BIGINT NOT NULL, last_seen_id BIGINT NOT NULL, updated_at TIMESTAMP NOT NULL, PRIMARY KEY (consumer_group, shard_key))",
         )?;
@@ -736,41 +710,6 @@ fn as_opt_text(value: &SqlValue) -> Result<Option<String>, OutboxError> {
     }
 }
 
-struct XorShift64 {
-    state: u64,
-}
-
-impl XorShift64 {
-    fn new(seed: u64) -> Self {
-        Self {
-            state: if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed },
-        }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.state = x;
-        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    fn fill_json_blob(&mut self, buf: &mut String) {
-        buf.clear();
-        buf.push_str("{\"blob\":\"");
-        let bytes = unsafe { buf.as_mut_vec() };
-        for _ in 0..(LARGE_HEX_BYTES / 8) {
-            let mut val = self.next_u64();
-            for _ in 0..16 {
-                bytes.push(HEX_DIGITS[(val & 0x0f) as usize]);
-                val >>= 4;
-            }
-        }
-        bytes.extend_from_slice(b"\"}");
-    }
-}
-
 fn walk_bytes(path: &Path) -> std::io::Result<u64> {
     if !path.exists() {
         return Ok(0);
@@ -788,14 +727,6 @@ fn walk_bytes(path: &Path) -> std::io::Result<u64> {
     Ok(total)
 }
 
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
-    sorted[idx]
-}
-
 fn median(values: &[f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
@@ -811,13 +742,108 @@ fn median(values: &[f64]) -> f64 {
 }
 
 fn create_temp_dir(work_dir: Option<&Path>) -> Result<TempDir, Box<dyn Error>> {
-    match work_dir {
-        Some(dir) => {
-            fs::create_dir_all(dir)?;
-            Ok(TempDir::new_in(dir)?)
-        }
-        None => Ok(TempDir::new()?),
+    common::create_temp_dir(work_dir, None)
+}
+
+fn format_insert_outbox_sql(id: i64, shard: i32, payload: &str, now: DateTime<Utc>) -> String {
+    format!(
+        "INSERT INTO outbox (id, shard_key, txid, event_type, record_key, headers, payload, created_at) VALUES ({id}, {shard}, {id}, 'bench', NULL, NULL, {}, {})",
+        sql_quote(payload),
+        sql_quote(&now.to_rfc3339()),
+    )
+}
+
+fn format_update_offset_sql(
+    group: &str,
+    shard: i32,
+    txid: i64,
+    id: i64,
+    now: DateTime<Utc>,
+) -> String {
+    format!(
+        "UPDATE outbox_consumer_offsets SET last_seen_txid = {txid}, last_seen_id = {id}, updated_at = {} WHERE consumer_group = {} AND shard_key = {shard}",
+        sql_quote(&now.to_rfc3339()),
+        sql_quote(group),
+    )
+}
+
+fn open_bench_store(
+    work_dir: Option<&Path>,
+    backend: SqlStorageBackend,
+    tuning: BenchTuning,
+    init_offset: Option<(&str, i32)>,
+) -> Result<(TempDir, Arc<OutboxStore>), Box<dyn Error>> {
+    let dir = create_temp_dir(work_dir)?;
+    let store = Arc::new(OutboxStore::open(dir.path(), backend, tuning, 1_000_000)?);
+    store.ensure_partitions(3)?;
+    if let Some((group, shard)) = init_offset {
+        store.db.execute(&format!(
+            "INSERT INTO outbox_consumer_offsets (consumer_group, shard_key, last_seen_txid, last_seen_id, updated_at) VALUES ({}, {shard}, 0, 0, {})",
+            sql_quote(group),
+            sql_quote(&Utc::now().to_rfc3339()),
+        ))?;
     }
+    Ok((dir, store))
+}
+
+fn finalize_e2e_result(
+    runs_ms: Vec<f64>,
+    runs_eps: Vec<f64>,
+    dir: &Path,
+) -> Result<E2eResult, Box<dyn Error>> {
+    let disk_bytes = walk_bytes(dir)?;
+    let min_eps = runs_eps.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_eps = runs_eps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let median_eps = median(&runs_eps);
+    Ok(E2eResult {
+        runs_ms,
+        runs_eps,
+        median_eps,
+        min_eps,
+        max_eps,
+        disk_bytes,
+    })
+}
+
+fn run_with_tcp_server<T, F, Fut>(db: Arc<SqlDatabase>, f: F) -> Result<T, Box<dyn Error>>
+where
+    F: FnOnce(std::net::SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = Result<T, Box<dyn Error>>>,
+{
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let transport = TcpTransport::bind("127.0.0.1:0", 4 * 1024 * 1024).await?;
+        let addr = transport.local_addr()?;
+        let server = Arc::new(MultiClientServer::new(
+            ServerConfig::enabled(addr.to_string()),
+            Arc::new(SqlEntrypoint::new(db)),
+            Arc::new(TokioSpawner),
+        )?);
+        let shutdown = CancellationToken::new();
+        let server_task = {
+            let server_ref = Arc::clone(&server);
+            let cancel = shutdown.clone();
+            tokio::spawn(async move { server_ref.serve(transport, cancel).await })
+        };
+        let output = f(addr).await?;
+        shutdown.cancel();
+        let _ = server_task.await??;
+        Ok(output)
+    })
+}
+
+fn log_tx_result(label: &str, tx: &TxBenchResult) {
+    eprintln!(
+        "[{label}] {} tps={:.2} avg={:.3}ms wall={:.2}s batches={} max_b={}",
+        tx.workload,
+        tx.tps,
+        tx.avg_ms,
+        tx.wall_secs,
+        tx.commit_metrics.committed_batches,
+        tx.commit_metrics.max_batch_size
+    );
 }
 
 fn run_replay(
@@ -1067,17 +1093,9 @@ fn bench_consumer_e2e(
             batch_size,
         );
     }
-    let dir = create_temp_dir(work_dir)?;
-    let store = Arc::new(OutboxStore::open(dir.path(), backend, tuning, 1_000_000)?);
-    store.ensure_partitions(3)?;
+    let (dir, store) = open_bench_store(work_dir, backend, tuning, Some(("bench-e2e", 9)))?;
     let shard: i32 = 9;
     let group = "bench-e2e";
-    let init_sql = format!(
-        "INSERT INTO outbox_consumer_offsets (consumer_group, shard_key, last_seen_txid, last_seen_id, updated_at) VALUES ({}, {shard}, 0, 0, {})",
-        sql_quote(group),
-        sql_quote(&Utc::now().to_rfc3339()),
-    );
-    store.db.execute(&init_sql)?;
 
     let mut runs_ms = Vec::with_capacity(runs);
     let mut runs_eps = Vec::with_capacity(runs);
@@ -1089,12 +1107,9 @@ fn bench_consumer_e2e(
         for _ in 0..events_per_run {
             store.insert_event(shard, "bench", None, None, "{}", ts)?;
         }
-        let reset_sql = format!(
-            "UPDATE outbox_consumer_offsets SET last_seen_txid = 0, last_seen_id = 0, updated_at = {} WHERE consumer_group = {} AND shard_key = {shard}",
-            sql_quote(&Utc::now().to_rfc3339()),
-            sql_quote(group),
-        );
-        store.db.execute(&reset_sql)?;
+        store
+            .db
+            .execute(&format_update_offset_sql(group, shard, 0, 0, Utc::now()))?;
 
         let mut consumer = OutboxConsumer::new(
             Arc::clone(&store),
@@ -1128,28 +1143,11 @@ fn bench_consumer_e2e(
             return Err(format!("e2e consumed {consumed}, expected {events_per_run}").into());
         }
         let secs = elapsed.as_secs_f64();
-        let ms = secs * 1000.0;
-        let eps = if secs > 0.0 {
-            events_per_run as f64 / secs
-        } else {
-            0.0
-        };
-        runs_ms.push(ms);
-        runs_eps.push(eps);
+        runs_ms.push(secs * 1000.0);
+        runs_eps.push(rate_per_sec(events_per_run, secs));
     }
 
-    let disk_bytes = walk_bytes(dir.path())?;
-    let min_eps = runs_eps.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_eps = runs_eps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let median_eps = median(&runs_eps);
-    Ok(E2eResult {
-        runs_ms,
-        runs_eps,
-        median_eps,
-        min_eps,
-        max_eps,
-        disk_bytes,
-    })
+    finalize_e2e_result(runs_ms, runs_eps, dir.path())
 }
 
 fn bench_partitioned_cycle(
@@ -1162,13 +1160,7 @@ fn bench_partitioned_cycle(
     if via_tcp {
         return bench_partitioned_cycle_tcp(backend, tuning, work_dir, total_tx);
     }
-    let dir = create_temp_dir(work_dir)?;
-    let store = Arc::new(OutboxStore::open(dir.path(), backend, tuning, 1_000_000)?);
-    store.ensure_partitions(3)?;
-    store.db.execute(&format!(
-        "INSERT INTO outbox_consumer_offsets (consumer_group, shard_key, last_seen_txid, last_seen_id, updated_at) VALUES ('bench', 1, 0, 0, {})",
-        sql_quote(&Utc::now().to_rfc3339())
-    ))?;
+    let (dir, store) = open_bench_store(work_dir, backend, tuning, Some(("bench", 1)))?;
     let before_metrics = store.db.commit_metrics();
 
     let mut rng = XorShift64::new(0x1234_5678_9abc_def0);
@@ -1184,10 +1176,9 @@ fn bench_partitioned_cycle(
             "SELECT txid FROM outbox WHERE id = {id} AND shard_key = 1"
         ))?)?;
         let txid = as_bigint(&rows[0][0])?;
-        store.db.execute(&format!(
-            "UPDATE outbox_consumer_offsets SET last_seen_txid = {txid}, last_seen_id = {id}, updated_at = {} WHERE consumer_group = 'bench' AND shard_key = 1",
-            sql_quote(&now.to_rfc3339())
-        ))?;
+        store
+            .db
+            .execute(&format_update_offset_sql("bench", 1, txid, id, now))?;
         latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
     let wall_secs = wall_start.elapsed().as_secs_f64();
@@ -1225,17 +1216,13 @@ fn bench_partitioned_write(
             large_payload,
         );
     }
-    let dir = create_temp_dir(work_dir)?;
-    let store = Arc::new(OutboxStore::open(dir.path(), backend, tuning, 1_000_000)?);
-    store.ensure_partitions(3)?;
+    let (dir, store) = open_bench_store(work_dir, backend, tuning, None)?;
     let before_metrics = store.db.commit_metrics();
 
-    let base = total_tx / clients;
-    let rem = total_tx % clients;
     let wall_start = Instant::now();
     let mut handles = Vec::with_capacity(clients);
     for client_idx in 0..clients {
-        let count = base + usize::from(client_idx < rem);
+        let count = split_work(total_tx, clients, client_idx);
         let store_ref = Arc::clone(&store);
         let shard = ((client_idx % 8) + 1) as i32;
         handles.push(thread::spawn(move || -> Result<Vec<f64>, String> {
@@ -1321,51 +1308,25 @@ fn bench_consumer_e2e_tcp(
     events_per_run: usize,
     batch_size: usize,
 ) -> Result<E2eResult, Box<dyn Error>> {
-    let dir = create_temp_dir(work_dir)?;
-    let store = Arc::new(OutboxStore::open(dir.path(), backend, tuning, 1_000_000)?);
-    store.ensure_partitions(3)?;
+    let (dir, store) = open_bench_store(work_dir, backend, tuning, Some(("bench-e2e", 9)))?;
     let shard: i32 = 9;
     let group = "bench-e2e";
-    store.db.execute(&format!(
-        "INSERT INTO outbox_consumer_offsets (consumer_group, shard_key, last_seen_txid, last_seen_id, updated_at) VALUES ({}, {shard}, 0, 0, {})",
-        sql_quote(group),
-        sql_quote(&Utc::now().to_rfc3339()),
-    ))?;
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    let mut runs_ms = Vec::with_capacity(runs);
-    let mut runs_eps = Vec::with_capacity(runs);
-    rt.block_on(async {
-        let transport = TcpTransport::bind("127.0.0.1:0", 4 * 1024 * 1024).await?;
-        let addr = transport.local_addr()?;
-        let server = Arc::new(MultiClientServer::new(
-            ServerConfig::enabled(addr.to_string()),
-            Arc::new(SqlEntrypoint::new(Arc::clone(&store.db))),
-            Arc::new(TokioSpawner),
-        )?);
-        let shutdown = CancellationToken::new();
-        let server_task = {
-            let server_ref = Arc::clone(&server);
-            let cancel = shutdown.clone();
-            tokio::spawn(async move { server_ref.serve(transport, cancel).await })
-        };
+    let store_ref = Arc::clone(&store);
+    let (runs_ms, runs_eps) = run_with_tcp_server(Arc::clone(&store.db), |addr| async move {
         let mut client = TcpClient::connect(addr, 16 * 1024 * 1024).await?;
-
+        let mut runs_ms = Vec::with_capacity(runs);
+        let mut runs_eps = Vec::with_capacity(runs);
         for _ in 0..runs {
-            store
+            store_ref
                 .db
                 .execute(&format!("DELETE FROM outbox WHERE shard_key = {shard}"))?;
             let ts = Utc::now();
             for _ in 0..events_per_run {
-                store.insert_event(shard, "bench", None, None, "{}", ts)?;
+                store_ref.insert_event(shard, "bench", None, None, "{}", ts)?;
             }
-            store.db.execute(&format!(
-                "UPDATE outbox_consumer_offsets SET last_seen_txid = 0, last_seen_id = 0, updated_at = {} WHERE consumer_group = {} AND shard_key = {shard}",
-                sql_quote(&Utc::now().to_rfc3339()),
-                sql_quote(group),
-            ))?;
+            store_ref
+                .db
+                .execute(&format_update_offset_sql(group, shard, 0, 0, Utc::now()))?;
 
             let mut local_cursor: Option<Cursor> = None;
             let mut consumed = 0usize;
@@ -1389,7 +1350,7 @@ fn bench_consumer_e2e_tcp(
                     Some(l) => server_cur.max(l),
                     None => server_cur,
                 };
-                if store.offset_out_of_range(cur.id)? {
+                if store_ref.offset_out_of_range(cur.id)? {
                     return Err("unexpected OffsetOutOfRange in tcp e2e".into());
                 }
                 let batch_payload = tcp_exec_ok(
@@ -1416,13 +1377,7 @@ fn bench_consumer_e2e_tcp(
                 }
                 tcp_exec_ok(
                     &mut client,
-                    &format!(
-                        "UPDATE outbox_consumer_offsets SET last_seen_txid = {}, last_seen_id = {}, updated_at = {} WHERE consumer_group = {} AND shard_key = {shard}",
-                        last.txid,
-                        last.id,
-                        sql_quote(&Utc::now().to_rfc3339()),
-                        sql_quote(group)
-                    ),
+                    &format_update_offset_sql(group, shard, last.txid, last.id, Utc::now()),
                 )
                 .await?;
                 local_cursor = Some(last);
@@ -1431,13 +1386,7 @@ fn bench_consumer_e2e_tcp(
             if let Some(last) = final_cursor {
                 tcp_exec_ok(
                     &mut client,
-                    &format!(
-                        "UPDATE outbox_consumer_offsets SET last_seen_txid = {}, last_seen_id = {}, updated_at = {} WHERE consumer_group = {} AND shard_key = {shard}",
-                        last.txid,
-                        last.id,
-                        sql_quote(&Utc::now().to_rfc3339()),
-                        sql_quote(group)
-                    ),
+                    &format_update_offset_sql(group, shard, last.txid, last.id, Utc::now()),
                 )
                 .await?;
             }
@@ -1446,31 +1395,14 @@ fn bench_consumer_e2e_tcp(
             }
             let secs = elapsed.as_secs_f64();
             runs_ms.push(secs * 1000.0);
-            runs_eps.push(if secs > 0.0 {
-                events_per_run as f64 / secs
-            } else {
-                0.0
-            });
+            runs_eps.push(rate_per_sec(events_per_run, secs));
         }
 
         let _ = client.send("EXIT").await?;
-        shutdown.cancel();
-        let _ = server_task.await??;
-        Ok::<(), Box<dyn Error>>(())
+        Ok((runs_ms, runs_eps))
     })?;
 
-    let disk_bytes = walk_bytes(dir.path())?;
-    let min_eps = runs_eps.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_eps = runs_eps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let median_eps = median(&runs_eps);
-    Ok(E2eResult {
-        runs_ms,
-        runs_eps,
-        median_eps,
-        min_eps,
-        max_eps,
-        disk_bytes,
-    })
+    finalize_e2e_result(runs_ms, runs_eps, dir.path())
 }
 
 fn bench_partitioned_cycle_tcp(
@@ -1479,32 +1411,10 @@ fn bench_partitioned_cycle_tcp(
     work_dir: Option<&Path>,
     total_tx: usize,
 ) -> Result<TxBenchResult, Box<dyn Error>> {
-    let dir = create_temp_dir(work_dir)?;
-    let store = Arc::new(OutboxStore::open(dir.path(), backend, tuning, 1_000_000)?);
-    store.ensure_partitions(3)?;
-    store.db.execute(&format!(
-        "INSERT INTO outbox_consumer_offsets (consumer_group, shard_key, last_seen_txid, last_seen_id, updated_at) VALUES ('bench', 1, 0, 0, {})",
-        sql_quote(&Utc::now().to_rfc3339())
-    ))?;
+    let (dir, store) = open_bench_store(work_dir, backend, tuning, Some(("bench", 1)))?;
     let before_metrics = store.db.commit_metrics();
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    let (wall_secs, latencies_ms) = rt.block_on(async {
-        let transport = TcpTransport::bind("127.0.0.1:0", 4 * 1024 * 1024).await?;
-        let addr = transport.local_addr()?;
-        let server = Arc::new(MultiClientServer::new(
-            ServerConfig::enabled(addr.to_string()),
-            Arc::new(SqlEntrypoint::new(Arc::clone(&store.db))),
-            Arc::new(TokioSpawner),
-        )?);
-        let shutdown = CancellationToken::new();
-        let server_task = {
-            let server_ref = Arc::clone(&server);
-            let cancel = shutdown.clone();
-            tokio::spawn(async move { server_ref.serve(transport, cancel).await })
-        };
+    let store_ref = Arc::clone(&store);
+    let (wall_secs, latencies_ms) = run_with_tcp_server(Arc::clone(&store.db), |addr| async move {
         let mut client = TcpClient::connect(addr, 16 * 1024 * 1024).await?;
         let mut rng = XorShift64::new(0x1234_5678_9abc_def0);
         let mut payload = String::with_capacity(LARGE_HEX_BYTES * 2 + 16);
@@ -1513,14 +1423,9 @@ fn bench_partitioned_cycle_tcp(
         for _ in 0..total_tx {
             rng.fill_json_blob(&mut payload);
             let now = Utc::now();
-            let id = store.next_id.fetch_add(1, Ordering::Relaxed);
+            let id = store_ref.next_id.fetch_add(1, Ordering::Relaxed);
             let t0 = Instant::now();
-            let insert_sql = format!(
-                "INSERT INTO outbox (id, shard_key, txid, event_type, record_key, headers, payload, created_at) VALUES ({id}, 1, {id}, 'bench', NULL, NULL, {}, {})",
-                sql_quote(&payload),
-                sql_quote(&now.to_rfc3339()),
-            );
-            tcp_exec_ok(&mut client, &insert_sql).await?;
+            tcp_exec_ok(&mut client, &format_insert_outbox_sql(id, 1, &payload, now)).await?;
             let sel_payload = tcp_exec_ok(
                 &mut client,
                 &format!("SELECT txid FROM outbox WHERE id = {id} AND shard_key = 1"),
@@ -1528,21 +1433,12 @@ fn bench_partitioned_cycle_tcp(
             .await?;
             let rows = parse_tsv_data_lines(&sel_payload);
             let txid = rows[0][0].parse::<i64>()?;
-            tcp_exec_ok(
-                &mut client,
-                &format!(
-                    "UPDATE outbox_consumer_offsets SET last_seen_txid = {txid}, last_seen_id = {id}, updated_at = {} WHERE consumer_group = 'bench' AND shard_key = 1",
-                    sql_quote(&now.to_rfc3339())
-                ),
-            )
-            .await?;
+            tcp_exec_ok(&mut client, &format_update_offset_sql("bench", 1, txid, id, now)).await?;
             lats.push(t0.elapsed().as_secs_f64() * 1000.0);
         }
         let wall_secs = wall_start.elapsed().as_secs_f64();
         let _ = client.send("EXIT").await?;
-        shutdown.cancel();
-        let _ = server_task.await??;
-        Ok::<(f64, Vec<f64>), Box<dyn Error>>((wall_secs, lats))
+        Ok((wall_secs, lats))
     })?;
 
     let commit_metrics = diff_metrics(before_metrics, store.db.commit_metrics());
@@ -1567,36 +1463,15 @@ fn bench_partitioned_write_tcp(
     total_tx: usize,
     large_payload: bool,
 ) -> Result<TxBenchResult, Box<dyn Error>> {
-    let dir = create_temp_dir(work_dir)?;
-    let store = Arc::new(OutboxStore::open(dir.path(), backend, tuning, 1_000_000)?);
-    store.ensure_partitions(3)?;
+    let (dir, store) = open_bench_store(work_dir, backend, tuning, None)?;
     let before_metrics = store.db.commit_metrics();
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    let (wall_secs, all_latencies) = rt.block_on(async {
-        let transport = TcpTransport::bind("127.0.0.1:0", 4 * 1024 * 1024).await?;
-        let addr = transport.local_addr()?;
-        let server = Arc::new(MultiClientServer::new(
-            ServerConfig::enabled(addr.to_string()),
-            Arc::new(SqlEntrypoint::new(Arc::clone(&store.db))),
-            Arc::new(TokioSpawner),
-        )?);
-        let shutdown = CancellationToken::new();
-        let server_task = {
-            let server_ref = Arc::clone(&server);
-            let cancel = shutdown.clone();
-            tokio::spawn(async move { server_ref.serve(transport, cancel).await })
-        };
-
-        let base = total_tx / clients;
-        let rem = total_tx % clients;
+    let store_outer = Arc::clone(&store);
+    let (wall_secs, all_latencies) = run_with_tcp_server(Arc::clone(&store.db), |addr| async move {
         let wall_start = Instant::now();
         let mut handles = Vec::with_capacity(clients);
         for client_idx in 0..clients {
-            let count = base + usize::from(client_idx < rem);
-            let store_ref = Arc::clone(&store);
+            let count = split_work(total_tx, clients, client_idx);
+            let store_ref = Arc::clone(&store_outer);
             let shard = ((client_idx % 8) + 1) as i32;
             handles.push(tokio::spawn(async move {
                 let mut client = TcpClient::connect(addr, 16 * 1024 * 1024)
@@ -1618,11 +1493,7 @@ fn bench_partitioned_write_tcp(
                     }
                     let now = Utc::now();
                     let id = store_ref.next_id.fetch_add(1, Ordering::Relaxed);
-                    let sql = format!(
-                        "INSERT INTO outbox (id, shard_key, txid, event_type, record_key, headers, payload, created_at) VALUES ({id}, {shard}, {id}, 'bench', NULL, NULL, {}, {})",
-                        sql_quote(&payload),
-                        sql_quote(&now.to_rfc3339()),
-                    );
+                    let sql = format_insert_outbox_sql(id, shard, &payload, now);
                     let t0 = Instant::now();
                     let resp = client.send(&sql).await.map_err(|e| e.to_string())?;
                     if resp.status != ResponseStatus::Ok {
@@ -1641,9 +1512,7 @@ fn bench_partitioned_write_tcp(
             all_lats.extend(lats);
         }
         let wall_secs = wall_start.elapsed().as_secs_f64();
-        shutdown.cancel();
-        let _ = server_task.await??;
-        Ok::<(f64, Vec<f64>), Box<dyn Error>>((wall_secs, all_lats))
+        Ok((wall_secs, all_lats))
     })?;
 
     let commit_metrics = diff_metrics(before_metrics, store.db.commit_metrics());
@@ -1668,17 +1537,8 @@ fn build_tx_result(
     disk_bytes: u64,
     commit_metrics: SqlCommitMetricsSnapshot,
 ) -> TxBenchResult {
-    latencies_ms.sort_by(|a, b| a.total_cmp(b));
-    let avg_ms = if latencies_ms.is_empty() {
-        0.0
-    } else {
-        latencies_ms.iter().sum::<f64>() / latencies_ms.len() as f64
-    };
-    let tps = if wall_secs > 0.0 {
-        total_tx as f64 / wall_secs
-    } else {
-        0.0
-    };
+    let (avg_ms, p99_ms) = latency_avg_p99(&mut latencies_ms);
+    let tps = rate_per_sec(total_tx, wall_secs);
     TxBenchResult {
         workload,
         clients,
@@ -1688,7 +1548,7 @@ fn build_tx_result(
         avg_ms,
         p50_ms: percentile(&latencies_ms, 0.50),
         p95_ms: percentile(&latencies_ms, 0.95),
-        p99_ms: percentile(&latencies_ms, 0.99),
+        p99_ms,
         disk_bytes,
         commit_metrics,
     }
@@ -1720,28 +1580,22 @@ fn print_summary(results: &[BackendBenchResult], opts: &CliOptions) {
         "batches",
         "max_b"
     );
-    println!(
-        "{:<10} {:<24} {:>7} {:>8} {:>10.2} {:>9.3} {:>9} {:>9} {:>9} {:>8} {:>6}",
-        "pg17", "partitioned_cycle", 1, 3000, PG_CYCLE_TPS, PG_CYCLE_AVG_MS, "-", "-", "-", "-", "-"
-    );
-    println!(
-        "{:<10} {:<24} {:>7} {:>8} {:>10.2} {:>9.3} {:>9} {:>9} {:>9} {:>8} {:>6}",
-        "pg17", "partitioned_write", 8, 16000, PG_WRITE_TPS, PG_WRITE_AVG_MS, "-", "-", "-", "-", "-"
-    );
-    println!(
-        "{:<10} {:<24} {:>7} {:>8} {:>10.2} {:>9.3} {:>9} {:>9} {:>9} {:>8} {:>6}",
-        "pg17",
-        "partitioned_write_small",
-        8,
-        16000,
-        PG_WRITE_SMALL_TPS,
-        PG_WRITE_SMALL_AVG_MS,
-        "-",
-        "-",
-        "-",
-        "-",
-        "-"
-    );
+    for (workload, clients, total_tx, tps, avg_ms) in [
+        ("partitioned_cycle", 1, 3000, PG_CYCLE_TPS, PG_CYCLE_AVG_MS),
+        ("partitioned_write", 8, 16000, PG_WRITE_TPS, PG_WRITE_AVG_MS),
+        (
+            "partitioned_write_small",
+            8,
+            16000,
+            PG_WRITE_SMALL_TPS,
+            PG_WRITE_SMALL_AVG_MS,
+        ),
+    ] {
+        println!(
+            "{:<10} {:<24} {:>7} {:>8} {:>10.2} {:>9.3} {:>9} {:>9} {:>9} {:>8} {:>6}",
+            "pg17", workload, clients, total_tx, tps, avg_ms, "-", "-", "-", "-", "-"
+        );
+    }
     for res in results {
         for tx in [&res.cycle, &res.write_large, &res.write_small] {
             println!(
@@ -1899,14 +1753,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 work_dir,
                 opts.cycle_tx,
             )?;
-            eprintln!(
-                "[{label}] partitioned_cycle tps={:.2} avg={:.3}ms wall={:.2}s batches={} max_b={}",
-                cycle.tps,
-                cycle.avg_ms,
-                cycle.wall_secs,
-                cycle.commit_metrics.committed_batches,
-                cycle.commit_metrics.max_batch_size
-            );
+            log_tx_result(label, &cycle);
             let write_large = bench_partitioned_write(
                 "partitioned_write",
                 backend,
@@ -1917,14 +1764,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 opts.write_tx,
                 true,
             )?;
-            eprintln!(
-                "[{label}] partitioned_write tps={:.2} avg={:.3}ms wall={:.2}s batches={} max_b={}",
-                write_large.tps,
-                write_large.avg_ms,
-                write_large.wall_secs,
-                write_large.commit_metrics.committed_batches,
-                write_large.commit_metrics.max_batch_size
-            );
+            log_tx_result(label, &write_large);
             let write_small = bench_partitioned_write(
                 "partitioned_write_small",
                 backend,
@@ -1935,14 +1775,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 opts.write_small_tx,
                 false,
             )?;
-            eprintln!(
-                "[{label}] partitioned_write_small tps={:.2} avg={:.3}ms wall={:.2}s batches={} max_b={}",
-                write_small.tps,
-                write_small.avg_ms,
-                write_small.wall_secs,
-                write_small.commit_metrics.committed_batches,
-                write_small.commit_metrics.max_batch_size
-            );
+            log_tx_result(label, &write_small);
             bench_results.push(BackendBenchResult {
                 backend: label,
                 e2e,

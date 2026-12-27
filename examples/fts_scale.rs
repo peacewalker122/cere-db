@@ -57,10 +57,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .memtable_size_threshold(MEMTABLE_BYTES)
         .build()?;
     let wal_segment_size = config.wal_segment_size;
-    let metadata = json!({"status":"IN_PROGRESS","generator_format_version":FORMAT_VERSION,"target_documents":count,"document_id_format":"doc{n:07}, n starts at zero","document_text_format":"UTF-8: common, group{n%1000:04}, unique{n:07}, variable repeated 1+n%4 times","memtable_size_threshold_bytes":MEMTABLE_BYTES,"wal_segment_size_bytes":wal_segment_size,"db_path":db.display().to_string(),"resumable":false,"acknowledgement":"successful public put_document call; not an independent full-index count proof"});
     fs::write(
         root.join("metadata.json"),
-        serde_json::to_vec_pretty(&metadata)?,
+        serde_json::to_vec_pretty(&metadata_json("IN_PROGRESS", count, wal_segment_size, &db))?,
     )?;
     let log = OpenOptions::new()
         .create_new(true)
@@ -126,9 +125,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let disk_bytes = walk_bytes(&db)?;
     fs::write(
         root.join("metadata.json"),
-        serde_json::to_vec_pretty(
-            &json!({"status":"COMPLETE","generator_format_version":FORMAT_VERSION,"target_documents":count,"document_id_format":"doc{n:07}, n starts at zero","document_text_format":"UTF-8: common, group{n%1000:04}, unique{n:07}, variable repeated 1+n%4 times","memtable_size_threshold_bytes":MEMTABLE_BYTES,"wal_segment_size_bytes":wal_segment_size,"db_path":db.display().to_string(),"resumable":false,"acknowledgement":"successful public put_document call; not an independent full-index count proof"}),
-        )?,
+        serde_json::to_vec_pretty(&metadata_json("COMPLETE", count, wal_segment_size, &db))?,
     )?;
     fs::write(
         root.join("completion.json"),
@@ -137,6 +134,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?,
     )?;
     Ok(())
+}
+
+fn metadata_json(
+    status: &str,
+    count: u64,
+    wal_segment_size: u64,
+    db: &std::path::Path,
+) -> serde_json::Value {
+    json!({"status":status,"generator_format_version":FORMAT_VERSION,"target_documents":count,"document_id_format":"doc{n:07}, n starts at zero","document_text_format":"UTF-8: common, group{n%1000:04}, unique{n:07}, variable repeated 1+n%4 times","memtable_size_threshold_bytes":MEMTABLE_BYTES,"wal_segment_size_bytes":wal_segment_size,"db_path":db.display().to_string(),"resumable":false,"acknowledgement":"successful public put_document call; not an independent full-index count proof"})
 }
 
 fn walk_bytes(path: &std::path::Path) -> std::io::Result<u64> {

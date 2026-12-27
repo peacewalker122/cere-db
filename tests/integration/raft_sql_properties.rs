@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,25 +8,19 @@ use ceredb::error::DBError;
 use ceredb::storage::raft::types::TypeConfig;
 use ceredb::storage::raft_wal::{RaftWalConfig, SegmentedRaftLogStore};
 use ceredb::{
-    MultiClientServer, QueryResult, RaftSqlConfig, RaftSqlDatabase, RaftSqlEntrypoint,
-    ReadConsistency, ResponseStatus, ServerConfig, SqlValue, TcpClient, TcpTransport, TokioSpawner,
+    QueryResult, RaftSqlConfig, RaftSqlDatabase, RaftSqlEntrypoint, ReadConsistency,
+    ResponseStatus, SqlValue, TcpClient,
 };
 use hegel::generators as gs;
-use hegel::{HealthCheck, Settings, TestCase};
+use hegel::TestCase;
 use openraft::storage::{RaftLogReader, RaftLogStorage, RaftLogStorageExt};
 use openraft::{Entry, EntryPayload, LeaderId, LogId, Vote};
 use tempfile::TempDir;
-use tokio_util::sync::CancellationToken;
 
-const SEGMENT_EXT: &str = ".rlog";
-
-fn prop_settings(cases: u64) -> Settings {
-    let settings = Settings::new().suppress_health_check([HealthCheck::TooSlow]);
-    match std::env::var("HEGEL_TEST_CASES") {
-        Ok(value) if !value.trim().is_empty() => settings,
-        _ => settings.test_cases(cases),
-    }
-}
+use crate::common::{
+    leader_and_follower_idx, list_files_with_ext, open_raft_cluster, prop_settings,
+    shutdown_raft_nodes, start_tcp_server, wait_for_applied_at_least,
+};
 
 fn make_entry(term: u64, index: u64, data: Vec<u8>) -> Entry<TypeConfig> {
     Entry {
@@ -36,18 +29,15 @@ fn make_entry(term: u64, index: u64, data: Vec<u8>) -> Entry<TypeConfig> {
     }
 }
 
-fn list_wal_segments(dir: &Path) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
-        .expect("read WAL dir")
-        .map(|entry| entry.expect("dir entry").path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with(SEGMENT_EXT))
-        })
-        .collect();
-    paths.sort();
-    paths
+fn bigint_id_rows(range: std::ops::RangeInclusive<i64>) -> QueryResult {
+    QueryResult::Rows {
+        columns: vec!["id".to_string()],
+        rows: range.map(|id| vec![SqlValue::BigInt(id)]).collect(),
+    }
+}
+
+async fn assert_tcp_status(client: &mut TcpClient, sql: &str, expected: ResponseStatus) {
+    assert_eq!(client.send(sql).await.expect(sql).status, expected);
 }
 
 #[derive(Debug, Clone)]
@@ -127,58 +117,15 @@ fn make_raft_sql_config(
 async fn open_three_node_cluster(
     snapshot_logs_since_last: u64,
 ) -> (Vec<TempDir>, Vec<RaftSqlDatabase>, BTreeMap<u64, String>) {
-    let mut dirs = Vec::new();
-    let mut nodes = Vec::new();
-    let mut members = BTreeMap::new();
-
-    for node_id in 1u64..=3 {
-        let dir = TempDir::new().expect("tempdir");
-        let bind = SocketAddr::from(([127, 0, 0, 1], 0));
-        let cfg = make_raft_sql_config(node_id, bind, Vec::new(), snapshot_logs_since_last);
-        let db = RaftSqlDatabase::open(dir.path(), cfg)
-            .await
-            .expect("open raft SQL node");
-        members.insert(node_id, db.http_addr().to_string());
-        dirs.push(dir);
-        nodes.push(db);
-    }
-
-    nodes[0]
-        .initialize_cluster(members.clone())
-        .await
-        .expect("initialize cluster");
-
-    for node in &nodes {
-        node.wait_for_leader(Duration::from_secs(5))
-            .await
-            .expect("wait for leader");
-    }
-
-    (dirs, nodes, members)
-}
-
-async fn wait_for_applied_at_least(node: &RaftSqlDatabase, min_index: u64) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let applied = node.metrics().last_applied.map(|id| id.index).unwrap_or(0);
-        if applied >= min_index {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "node {} stuck at applied={}, expected >= {}",
-            node.node_id(),
-            applied,
-            min_index
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-async fn shutdown_all(nodes: Vec<RaftSqlDatabase>) {
-    for node in nodes {
-        node.shutdown().await.expect("shutdown raft node");
-    }
+    open_raft_cluster(3, |node_id| {
+        make_raft_sql_config(
+            node_id,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Vec::new(),
+            snapshot_logs_since_last,
+        )
+    })
+    .await
 }
 
 fn model_rows_to_query_result(model: &BTreeMap<i64, i64>) -> QueryResult {
@@ -351,7 +298,7 @@ fn segmented_raft_wal_differential_and_crash_properties(tc: TestCase) {
                 .expect("append crash check batch");
             drop(store);
 
-            let segments = list_wal_segments(temp.path());
+            let segments = list_files_with_ext(temp.path(), "rlog");
             let final_path = segments.last().expect("final WAL segment").clone();
             let mut final_bytes = fs::read(&final_path).expect("read final segment");
             if preallocate_enabled {
@@ -399,14 +346,7 @@ async fn three_node_raft_sql_atomic_transactions_rollback_and_forwarding() {
         .wait_for_leader(Duration::from_secs(5))
         .await
         .expect("leader elected");
-    let follower_idx = nodes
-        .iter()
-        .position(|n| n.node_id() != leader_id)
-        .expect("follower node");
-    let leader_idx = nodes
-        .iter()
-        .position(|n| n.node_id() == leader_id)
-        .expect("leader node");
+    let (leader_idx, follower_idx) = leader_and_follower_idx(&nodes, leader_id);
     let follower = &nodes[follower_idx];
     let leader = &nodes[leader_idx];
 
@@ -484,7 +424,7 @@ async fn three_node_raft_sql_atomic_transactions_rollback_and_forwarding() {
             .expect("verify node local storage");
     }
 
-    shutdown_all(nodes).await;
+    shutdown_raft_nodes(nodes).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -580,10 +520,7 @@ async fn three_node_raft_sql_leader_failover_and_snapshot_catchup() {
         )
         .await
         .expect("caught up follower read");
-    let expected_16 = QueryResult::Rows {
-        columns: vec!["id".to_string()],
-        rows: (1..=16i64).map(|id| vec![SqlValue::BigInt(id)]).collect(),
-    };
+    let expected_16 = bigint_id_rows(1..=16);
     assert_eq!(caught_up, expected_16);
 
     let old_leader_idx = nodes
@@ -629,10 +566,7 @@ async fn three_node_raft_sql_leader_failover_and_snapshot_catchup() {
         .map(|id| id.index)
         .expect("final applied index");
 
-    let expected_18 = QueryResult::Rows {
-        columns: vec!["id".to_string()],
-        rows: (1..=18i64).map(|id| vec![SqlValue::BigInt(id)]).collect(),
-    };
+    let expected_18 = bigint_id_rows(1..=18);
 
     for survivor in &survivors {
         wait_for_applied_at_least(survivor, final_applied).await;
@@ -649,7 +583,7 @@ async fn three_node_raft_sql_leader_failover_and_snapshot_catchup() {
             .expect("verify survivor storage");
     }
 
-    shutdown_all(survivors).await;
+    shutdown_raft_nodes(survivors).await;
 }
 
 #[hegel::test(prop_settings(10))]
@@ -777,7 +711,7 @@ fn three_node_raft_sql_converges_to_reference_model(tc: TestCase) {
                 .expect("verify local storage");
         }
 
-        shutdown_all(nodes).await;
+        shutdown_raft_nodes(nodes).await;
     });
 }
 
@@ -798,95 +732,35 @@ async fn tcp_raft_sql_entrypoint_begin_commit_rollback_and_forwarding() {
         .find(|n| n.node_id() != leader_id)
         .expect("follower node");
 
-    let transport = TcpTransport::bind("127.0.0.1:0", 1024 * 1024)
-        .await
-        .expect("bind tcp");
-    let addr = transport.local_addr().expect("local addr");
-    let server = Arc::new(
-        MultiClientServer::new(
-            ServerConfig::enabled(addr.to_string()),
-            Arc::new(RaftSqlEntrypoint::new(Arc::clone(follower))),
-            Arc::new(TokioSpawner),
-        )
-        .expect("create server"),
-    );
-    let shutdown = CancellationToken::new();
-    let server_task = {
-        let server_ref = Arc::clone(&server);
-        let cancel = shutdown.clone();
-        tokio::spawn(async move { server_ref.serve(transport, cancel).await })
-    };
+    let (addr, shutdown, server_task, server) =
+        start_tcp_server(Arc::new(RaftSqlEntrypoint::new(Arc::clone(follower)))).await;
 
     let mut client = TcpClient::connect(addr, 1024 * 1024)
         .await
         .expect("connect");
-    assert_eq!(client.send("BEGIN").await.expect("begin").status, ResponseStatus::Ok);
-    assert_eq!(
-        client
-            .send("CREATE TABLE accounts (id BIGINT PRIMARY KEY, bal BIGINT NOT NULL)")
-            .await
-            .expect("create")
-            .status,
-        ResponseStatus::Ok
-    );
-    assert_eq!(
-        client
-            .send("INSERT INTO accounts VALUES (1, 100), (2, 200)")
-            .await
-            .expect("insert")
-            .status,
-        ResponseStatus::Ok
-    );
-    assert_eq!(
-        client.send("COMMIT").await.expect("commit").status,
-        ResponseStatus::Ok
-    );
-
-    assert_eq!(client.send("BEGIN").await.expect("begin").status, ResponseStatus::Ok);
-    assert_eq!(
-        client
-            .send("INSERT INTO accounts VALUES (3, 300)")
-            .await
-            .expect("insert")
-            .status,
-        ResponseStatus::Ok
-    );
-    assert_eq!(
-        client.send("ROLLBACK").await.expect("rollback").status,
-        ResponseStatus::Ok
-    );
-
-    assert_eq!(client.send("BEGIN").await.expect("begin").status, ResponseStatus::Ok);
-    assert_eq!(
-        client
-            .send("INSERT INTO accounts VALUES (4, 400)")
-            .await
-            .expect("insert")
-            .status,
-        ResponseStatus::Ok
-    );
-    assert_eq!(
-        client
-            .send("INSERT INTO accounts VALUES (1, 999)")
-            .await
-            .expect("dup")
-            .status,
-        ResponseStatus::Ok
-    );
-    assert_eq!(
-        client.send("COMMIT").await.expect("commit err").status,
-        ResponseStatus::Err
-    );
-
-    assert_eq!(client.send("BEGIN").await.expect("begin").status, ResponseStatus::Ok);
-    assert_eq!(
-        client
-            .send("INSERT INTO accounts VALUES (5, 500)")
-            .await
-            .expect("insert")
-            .status,
-        ResponseStatus::Ok
-    );
+    for (sql, status) in [
+        ("BEGIN", ResponseStatus::Ok),
+        (
+            "CREATE TABLE accounts (id BIGINT PRIMARY KEY, bal BIGINT NOT NULL)",
+            ResponseStatus::Ok,
+        ),
+        (
+            "INSERT INTO accounts VALUES (1, 100), (2, 200)",
+            ResponseStatus::Ok,
+        ),
+        ("COMMIT", ResponseStatus::Ok),
+        ("BEGIN", ResponseStatus::Ok),
+        ("INSERT INTO accounts VALUES (3, 300)", ResponseStatus::Ok),
+        ("ROLLBACK", ResponseStatus::Ok),
+        ("BEGIN", ResponseStatus::Ok),
+        ("INSERT INTO accounts VALUES (4, 400)", ResponseStatus::Ok),
+        ("INSERT INTO accounts VALUES (1, 999)", ResponseStatus::Ok),
+        ("COMMIT", ResponseStatus::Err),
+        ("BEGIN", ResponseStatus::Ok),
+        ("INSERT INTO accounts VALUES (5, 500)", ResponseStatus::Ok),
+    ] {
+        assert_tcp_status(&mut client, sql, status).await;
+    }
     drop(client);
 
     tokio::time::sleep(Duration::from_millis(80)).await;

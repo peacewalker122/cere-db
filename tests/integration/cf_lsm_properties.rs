@@ -13,30 +13,16 @@ use ceredb::{
     ExperimentalEngine, KV2, QueryResult, SqlConfig, SqlDatabase, SqlStorageStats, SqlValue,
 };
 use hegel::generators as gs;
-use hegel::{HealthCheck, Settings, TestCase};
+use hegel::TestCase;
+
+use crate::common::{
+    draw_wal_fault, eval_3vl_and, eval_3vl_or, exec_sql_all, prop_settings, tight_lsm_config,
+};
 
 const INTERESTING_KEYS: [&[u8]; 6] = [b"", &[0x00], &[0x00, 0x01], &[0x80], &[0xff], b"k"];
 
-fn storage_settings() -> Settings {
-    let settings = Settings::new().suppress_health_check([HealthCheck::TooSlow]);
-    match std::env::var("HEGEL_TEST_CASES") {
-        Ok(value) if !value.trim().is_empty() => settings,
-        _ => settings.test_cases(25),
-    }
-}
-
-fn tight_lsm_config() -> CfLsmConfig {
-    CfLsmConfig {
-        memtable_size_threshold: 64,
-        max_level0_files: 2,
-        target_sstable_bytes: 128,
-        level_base_bytes: 256,
-        level_size_multiplier: 2,
-        wal_segment_size: 256,
-        max_retained_wal_segments: 2,
-        bloom_false_positive_rate: 0.01,
-        ..CfLsmConfig::default()
-    }
+fn storage_settings() -> hegel::Settings {
+    prop_settings(25)
 }
 
 fn fill_pattern(len: usize, seed: u8) -> Vec<u8> {
@@ -128,11 +114,19 @@ fn verify_cf_models(
     let _ = store.verify_all().unwrap();
 }
 
-#[hegel::test(storage_settings())]
-fn cf_lsm_multi_cf_flushes_compaction_and_reopen_match_model(tc: TestCase) {
-    let op_count = tc.draw(gs::integers::<usize>().min_value(1).max_value(14));
+fn run_cf_op_model(
+    tc: &TestCase,
+    max_ops: usize,
+    min_ops: usize,
+    initial_temp_cf: u64,
+    cfg: CfLsmConfig,
+    seed_cf1: bool,
+    check_immediate_gets: bool,
+    expect_bg_worker: bool,
+) {
+    let op_count = tc.draw(gs::integers::<usize>().min_value(min_ops).max_value(max_ops));
     let mut ops = Vec::with_capacity(op_count);
-    let mut temp_cf = 100u64;
+    let mut temp_cf = initial_temp_cf;
     for _ in 0..op_count {
         let op = tc.draw(cf_op_gen(temp_cf));
         if matches!(op, CfOp::CreateAndDropTemp { .. }) {
@@ -142,26 +136,46 @@ fn cf_lsm_multi_cf_flushes_compaction_and_reopen_match_model(tc: TestCase) {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let cfg = tight_lsm_config();
     let mut store = CfLsmStore::open(dir.path(), cfg.clone()).unwrap();
+    if expect_bg_worker {
+        assert!(store.background_maintenance_metrics().worker_active);
+    }
     let mut init = store.begin_txn();
     init.create_cf(1);
     init.create_cf(2);
+    if seed_cf1 {
+        init.put(1, b"seed".to_vec(), vec![1u8; 128]);
+    }
     store.commit(init).unwrap();
+    if expect_bg_worker {
+        store.wait_for_background_maintenance().unwrap();
+    }
 
     let mut models: BTreeMap<CfId, BTreeMap<Vec<u8>, Vec<u8>>> = BTreeMap::new();
-    models.insert(1, BTreeMap::new());
+    models.insert(
+        1,
+        if seed_cf1 {
+            BTreeMap::from([(b"seed".to_vec(), vec![1u8; 128])])
+        } else {
+            BTreeMap::new()
+        },
+    );
     models.insert(2, BTreeMap::new());
     let mut seen: BTreeMap<CfId, BTreeSet<Vec<u8>>> = BTreeMap::new();
+    if seed_cf1 {
+        seen.insert(1, BTreeSet::from([b"seed".to_vec()]));
+    }
 
+    let mut total_flushes = 0u64;
     for op in ops {
         match op {
             CfOp::Put { cf_id, key, value } => {
-                let mut txn = store.begin_txn();
-                txn.put(cf_id, key.clone(), value.clone());
-                store.commit(txn).unwrap();
+                commit_put(&mut store, cf_id, key.clone(), value.clone());
                 seen.entry(cf_id).or_default().insert(key.clone());
-                models.entry(cf_id).or_default().insert(key, value);
+                models.entry(cf_id).or_default().insert(key.clone(), value.clone());
+                if check_immediate_gets {
+                    assert_eq!(store.get(None, cf_id, &key).unwrap(), Some(value));
+                }
             }
             CfOp::Delete { cf_id, key } => {
                 let mut txn = store.begin_txn();
@@ -169,6 +183,9 @@ fn cf_lsm_multi_cf_flushes_compaction_and_reopen_match_model(tc: TestCase) {
                 store.commit(txn).unwrap();
                 seen.entry(cf_id).or_default().insert(key.clone());
                 models.entry(cf_id).or_default().remove(&key);
+                if check_immediate_gets {
+                    assert_eq!(store.get(None, cf_id, &key).unwrap(), None);
+                }
             }
             CfOp::MultiPut {
                 key1,
@@ -182,13 +199,22 @@ fn cf_lsm_multi_cf_flushes_compaction_and_reopen_match_model(tc: TestCase) {
                 store.commit(txn).unwrap();
                 seen.entry(1).or_default().insert(key1.clone());
                 seen.entry(2).or_default().insert(key2.clone());
-                models.entry(1).or_default().insert(key1, val1);
-                models.entry(2).or_default().insert(key2, val2);
+                models.entry(1).or_default().insert(key1.clone(), val1.clone());
+                models.entry(2).or_default().insert(key2.clone(), val2.clone());
+                if check_immediate_gets {
+                    assert_eq!(store.get(None, 1, &key1).unwrap(), Some(val1));
+                    assert_eq!(store.get(None, 2, &key2).unwrap(), Some(val2));
+                }
             }
             CfOp::CreateAndDropTemp { temp_cf, key } => {
+                let temp_val = if seed_cf1 {
+                    vec![5u8; 160]
+                } else {
+                    b"tmp".to_vec()
+                };
                 let mut t1 = store.begin_txn();
                 t1.create_cf(temp_cf);
-                t1.put(temp_cf, key, b"tmp".to_vec());
+                t1.put(temp_cf, key, temp_val);
                 store.commit(t1).unwrap();
                 let mut t2 = store.begin_txn();
                 t2.drop_cf(temp_cf);
@@ -196,17 +222,38 @@ fn cf_lsm_multi_cf_flushes_compaction_and_reopen_match_model(tc: TestCase) {
                 assert!(!store.list_cf_ids().contains(&temp_cf));
             }
             CfOp::Reopen => {
+                if expect_bg_worker {
+                    total_flushes += store.background_maintenance_metrics().flushes;
+                }
                 drop(store);
                 store = CfLsmStore::open(dir.path(), cfg.clone()).unwrap();
+                if expect_bg_worker {
+                    assert!(store.background_maintenance_metrics().worker_active);
+                }
             }
         }
     }
 
     verify_cf_models(&store, &models, &seen);
+    if expect_bg_worker {
+        total_flushes += store.background_maintenance_metrics().flushes;
+        assert!(total_flushes > 0);
+    }
     drop(store);
 
     let reopened = CfLsmStore::open(dir.path(), cfg).unwrap();
     verify_cf_models(&reopened, &models, &seen);
+}
+
+fn commit_put(store: &mut CfLsmStore, cf_id: CfId, key: Vec<u8>, value: Vec<u8>) {
+    let mut txn = store.begin_txn();
+    txn.put(cf_id, key, value);
+    store.commit(txn).unwrap();
+}
+
+#[hegel::test(storage_settings())]
+fn cf_lsm_multi_cf_flushes_compaction_and_reopen_match_model(tc: TestCase) {
+    run_cf_op_model(&tc, 14, 1, 100, tight_lsm_config(), false, false, false);
 }
 
 fn snapshot_cf_store(store: &CfLsmStore, cf_ids: &[CfId]) -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -288,16 +335,7 @@ fn cf_lsm_wal_crash_recovery_is_atomic_across_cfs(tc: TestCase) {
         let _ = full_reopened.verify_all().unwrap();
     }
 
-    let faulted_tail = if truncate_fault {
-        let cut = tc.draw(gs::integers::<usize>().max_value(txn_bytes.len()));
-        txn_bytes[..cut].to_vec()
-    } else {
-        let pos = tc.draw(gs::integers::<usize>().max_value(txn_bytes.len() - 1));
-        let mask = tc.draw(gs::integers::<u8>().min_value(1).max_value(u8::MAX));
-        let mut flipped = txn_bytes.clone();
-        flipped[pos] ^= mask;
-        flipped
-    };
+    let faulted_tail = draw_wal_fault(&tc, &txn_bytes, truncate_fault);
 
     let mut faulted_wal = base_wal_bytes.clone();
     faulted_wal.extend_from_slice(&faulted_tail);
@@ -446,47 +484,56 @@ fn sql_note_value(note: &Option<String>, big: bool) -> SqlValue {
     }
 }
 
+fn assert_sql_table_rows(
+    db: &SqlDatabase,
+    table: &str,
+    key_col: &str,
+    rows: Vec<Vec<SqlValue>>,
+) {
+    assert_eq!(
+        db.execute(&format!(
+            "SELECT {key_col}, note FROM {table} ORDER BY {key_col} ASC"
+        ))
+        .unwrap(),
+        QueryResult::Rows {
+            columns: vec![key_col.into(), "note".into()],
+            rows,
+        }
+    );
+}
+
 fn verify_sql_cf_state(
     db: &SqlDatabase,
     range_model: &BTreeMap<i64, SqlValue>,
     list_model: &BTreeMap<String, SqlValue>,
     plain_model: &BTreeMap<i64, SqlValue>,
 ) {
-    let range_rows: Vec<Vec<SqlValue>> = range_model
-        .iter()
-        .map(|(&k, v)| vec![SqlValue::BigInt(k), v.clone()])
-        .collect();
-    assert_eq!(
-        db.execute("SELECT id, note FROM range_t ORDER BY id ASC")
-            .unwrap(),
-        QueryResult::Rows {
-            columns: vec!["id".into(), "note".into()],
-            rows: range_rows,
-        }
+    assert_sql_table_rows(
+        db,
+        "range_t",
+        "id",
+        range_model
+            .iter()
+            .map(|(&k, v)| vec![SqlValue::BigInt(k), v.clone()])
+            .collect(),
     );
-    let list_rows: Vec<Vec<SqlValue>> = list_model
-        .iter()
-        .map(|(k, v)| vec![SqlValue::Text(k.clone()), v.clone()])
-        .collect();
-    assert_eq!(
-        db.execute("SELECT k, note FROM list_t ORDER BY k ASC")
-            .unwrap(),
-        QueryResult::Rows {
-            columns: vec!["k".into(), "note".into()],
-            rows: list_rows,
-        }
+    assert_sql_table_rows(
+        db,
+        "list_t",
+        "k",
+        list_model
+            .iter()
+            .map(|(k, v)| vec![SqlValue::Text(k.clone()), v.clone()])
+            .collect(),
     );
-    let plain_rows: Vec<Vec<SqlValue>> = plain_model
-        .iter()
-        .map(|(&k, v)| vec![SqlValue::BigInt(k), v.clone()])
-        .collect();
-    assert_eq!(
-        db.execute("SELECT id, note FROM plain_t ORDER BY id ASC")
-            .unwrap(),
-        QueryResult::Rows {
-            columns: vec!["id".into(), "note".into()],
-            rows: plain_rows,
-        }
+    assert_sql_table_rows(
+        db,
+        "plain_t",
+        "id",
+        plain_model
+            .iter()
+            .map(|(&k, v)| vec![SqlValue::BigInt(k), v.clone()])
+            .collect(),
     );
     let stats = db.verify_storage().unwrap();
     assert!(matches!(stats, SqlStorageStats::ColumnFamilyLsm(_)));
@@ -507,30 +554,20 @@ fn sql_cf_lsm_partitioned_tables_match_reference_model(tc: TestCase) {
     let cfg = SqlConfig::column_family_lsm_with(tight_lsm_config());
     let mut db = SqlDatabase::open(dir.path(), cfg.clone()).unwrap();
 
-    db.execute(
-        "CREATE TABLE range_t (id BIGINT NOT NULL, note TEXT, PRIMARY KEY (id)) PARTITION BY RANGE (id)",
-    )
-    .unwrap();
-    db.execute("CREATE TABLE range_lo PARTITION OF range_t FOR VALUES FROM (0) TO (100)")
-        .unwrap();
-    db.execute("CREATE TABLE range_hi PARTITION OF range_t FOR VALUES FROM (100) TO (200)")
-        .unwrap();
-    db.execute("CREATE TABLE range_def PARTITION OF range_t DEFAULT")
-        .unwrap();
-
-    db.execute(
-        "CREATE TABLE list_t (k TEXT NOT NULL, note TEXT, PRIMARY KEY (k)) PARTITION BY LIST (k)",
-    )
-    .unwrap();
-    db.execute("CREATE TABLE list_ab PARTITION OF list_t FOR VALUES IN ('alpha', 'beta')")
-        .unwrap();
-    db.execute("CREATE TABLE list_gd PARTITION OF list_t FOR VALUES IN ('gamma', 'delta')")
-        .unwrap();
-    db.execute("CREATE TABLE list_def PARTITION OF list_t DEFAULT")
-        .unwrap();
-
-    db.execute("CREATE TABLE plain_t (id BIGINT NOT NULL, note TEXT, PRIMARY KEY (id))")
-        .unwrap();
+    exec_sql_all(
+        &db,
+        &[
+            "CREATE TABLE range_t (id BIGINT NOT NULL, note TEXT, PRIMARY KEY (id)) PARTITION BY RANGE (id)",
+            "CREATE TABLE range_lo PARTITION OF range_t FOR VALUES FROM (0) TO (100)",
+            "CREATE TABLE range_hi PARTITION OF range_t FOR VALUES FROM (100) TO (200)",
+            "CREATE TABLE range_def PARTITION OF range_t DEFAULT",
+            "CREATE TABLE list_t (k TEXT NOT NULL, note TEXT, PRIMARY KEY (k)) PARTITION BY LIST (k)",
+            "CREATE TABLE list_ab PARTITION OF list_t FOR VALUES IN ('alpha', 'beta')",
+            "CREATE TABLE list_gd PARTITION OF list_t FOR VALUES IN ('gamma', 'delta')",
+            "CREATE TABLE list_def PARTITION OF list_t DEFAULT",
+            "CREATE TABLE plain_t (id BIGINT NOT NULL, note TEXT, PRIMARY KEY (id))",
+        ],
+    );
 
     let mut range_model: BTreeMap<i64, SqlValue> = BTreeMap::new();
     let mut list_model: BTreeMap<String, SqlValue> = BTreeMap::new();
@@ -723,16 +760,8 @@ impl RangePred {
             Self::Lt(v) => Some(id < *v),
             Self::Gte(v) => Some(id >= *v),
             Self::ValIsNull => Some(note.is_none()),
-            Self::And(a, b) => match (a.eval_3vl(id, note), b.eval_3vl(id, note)) {
-                (Some(false), _) | (_, Some(false)) => Some(false),
-                (Some(true), Some(true)) => Some(true),
-                _ => None,
-            },
-            Self::Or(a, b) => match (a.eval_3vl(id, note), b.eval_3vl(id, note)) {
-                (Some(true), _) | (_, Some(true)) => Some(true),
-                (Some(false), Some(false)) => Some(false),
-                _ => None,
-            },
+            Self::And(a, b) => eval_3vl_and(a.eval_3vl(id, note), b.eval_3vl(id, note)),
+            Self::Or(a, b) => eval_3vl_or(a.eval_3vl(id, note), b.eval_3vl(id, note)),
             Self::Not(inner) => inner.eval_3vl(id, note).map(|v| !v),
         }
     }
@@ -781,18 +810,16 @@ fn sql_cf_lsm_partition_pruning_soundness_and_explain(tc: TestCase) {
         SqlConfig::column_family_lsm_with(tight_lsm_config()),
     )
     .unwrap();
-    db.execute(
-        "CREATE TABLE rp (id BIGINT NOT NULL, note TEXT, PRIMARY KEY (id)) PARTITION BY RANGE (id)",
-    )
-    .unwrap();
-    db.execute("CREATE TABLE rp_neg PARTITION OF rp FOR VALUES FROM (-100) TO (0)")
-        .unwrap();
-    db.execute("CREATE TABLE rp_low PARTITION OF rp FOR VALUES FROM (0) TO (100)")
-        .unwrap();
-    db.execute("CREATE TABLE rp_high PARTITION OF rp FOR VALUES FROM (100) TO (200)")
-        .unwrap();
-    db.execute("CREATE TABLE rp_def PARTITION OF rp DEFAULT")
-        .unwrap();
+    exec_sql_all(
+        &db,
+        &[
+            "CREATE TABLE rp (id BIGINT NOT NULL, note TEXT, PRIMARY KEY (id)) PARTITION BY RANGE (id)",
+            "CREATE TABLE rp_neg PARTITION OF rp FOR VALUES FROM (-100) TO (0)",
+            "CREATE TABLE rp_low PARTITION OF rp FOR VALUES FROM (0) TO (100)",
+            "CREATE TABLE rp_high PARTITION OF rp FOR VALUES FROM (100) TO (200)",
+            "CREATE TABLE rp_def PARTITION OF rp DEFAULT",
+        ],
+    );
 
     let rows: Vec<(i64, Option<&str>)> = vec![
         (-200, Some("def-lo")),
@@ -882,14 +909,14 @@ fn cf_lsm_drop_partition_and_cascade_remove_cf_directories() {
         SqlConfig::column_family_lsm_with(tight_lsm_config()),
     )
     .unwrap();
-    db.execute(
-        "CREATE TABLE ev (id BIGINT NOT NULL, body TEXT, PRIMARY KEY (id)) PARTITION BY RANGE (id)",
-    )
-    .unwrap();
-    db.execute("CREATE TABLE ev_a PARTITION OF ev FOR VALUES FROM (0) TO (100)")
-        .unwrap();
-    db.execute("CREATE TABLE ev_b PARTITION OF ev FOR VALUES FROM (100) TO (200)")
-        .unwrap();
+    exec_sql_all(
+        &db,
+        &[
+            "CREATE TABLE ev (id BIGINT NOT NULL, body TEXT, PRIMARY KEY (id)) PARTITION BY RANGE (id)",
+            "CREATE TABLE ev_a PARTITION OF ev FOR VALUES FROM (0) TO (100)",
+            "CREATE TABLE ev_b PARTITION OF ev FOR VALUES FROM (100) TO (200)",
+        ],
+    );
     db.execute(&format!(
         "INSERT INTO ev VALUES (1, '{}'), (150, '{}')",
         "a".repeat(200),
@@ -1009,9 +1036,7 @@ fn cf_lsm_preallocated_wal_recovery_and_corruption_invariants(tc: TestCase) {
             let val = fill_pattern(len, seed.wrapping_add(i as u8));
             let key = format!("k{i}").into_bytes();
             let cf_id = if i % 2 == 0 { 1 } else { 2 };
-            let mut txn = store.begin_txn();
-            txn.put(cf_id, key.clone(), val.clone());
-            store.commit(txn).unwrap();
+            commit_put(&mut store, cf_id, key.clone(), val.clone());
             expected.insert((cf_id, key), val);
         }
         active_wal_path = store.active_wal_path();
@@ -1023,9 +1048,7 @@ fn cf_lsm_preallocated_wal_recovery_and_corruption_invariants(tc: TestCase) {
         for ((cf_id, key), val) in &expected {
             assert_eq!(reopened.get(None, *cf_id, key).unwrap(), Some(val.clone()));
         }
-        let mut txn = reopened.begin_txn();
-        txn.put(1, b"after-reopen".to_vec(), b"ok".to_vec());
-        reopened.commit(txn).unwrap();
+        commit_put(&mut reopened, 1, b"after-reopen".to_vec(), b"ok".to_vec());
         expected.insert((1, b"after-reopen".to_vec()), b"ok".to_vec());
         let _ = reopened.verify_all().unwrap();
         drop(reopened);
@@ -1033,9 +1056,7 @@ fn cf_lsm_preallocated_wal_recovery_and_corruption_invariants(tc: TestCase) {
 
     {
         let mut switched = CfLsmStore::open(dir.path(), non_prealloc_cfg.clone()).unwrap();
-        let mut txn = switched.begin_txn();
-        txn.put(2, b"switched".to_vec(), b"plain".to_vec());
-        switched.commit(txn).unwrap();
+        commit_put(&mut switched, 2, b"switched".to_vec(), b"plain".to_vec());
         expected.insert((2, b"switched".to_vec()), b"plain".to_vec());
         let _ = switched.verify_all().unwrap();
         drop(switched);
@@ -1043,14 +1064,10 @@ fn cf_lsm_preallocated_wal_recovery_and_corruption_invariants(tc: TestCase) {
 
     let wal_path_for_tail = {
         let mut store = CfLsmStore::open(dir.path(), prealloc_cfg.clone()).unwrap();
-        let mut txn = store.begin_txn();
-        txn.put(1, b"tail-base".to_vec(), b"ok".to_vec());
-        store.commit(txn).unwrap();
+        commit_put(&mut store, 1, b"tail-base".to_vec(), b"ok".to_vec());
         expected.insert((1, b"tail-base".to_vec()), b"ok".to_vec());
         if !store.active_wal_path().exists() {
-            let mut txn2 = store.begin_txn();
-            txn2.put(1, b"tail-base-2".to_vec(), b"ok".to_vec());
-            store.commit(txn2).unwrap();
+            commit_put(&mut store, 1, b"tail-base-2".to_vec(), b"ok".to_vec());
             expected.insert((1, b"tail-base-2".to_vec()), b"ok".to_vec());
         }
         let p = store.active_wal_path();
@@ -1077,9 +1094,7 @@ fn cf_lsm_preallocated_wal_recovery_and_corruption_invariants(tc: TestCase) {
     {
         let mut recovered = CfLsmStore::open(dir.path(), prealloc_cfg.clone()).unwrap();
         assert_eq!(recovered.get(None, 1, b"ghost").unwrap(), None);
-        let mut txn = recovered.begin_txn();
-        txn.put(1, b"post-uncommitted".to_vec(), b"yes".to_vec());
-        recovered.commit(txn).unwrap();
+        commit_put(&mut recovered, 1, b"post-uncommitted".to_vec(), b"yes".to_vec());
         expected.insert((1, b"post-uncommitted".to_vec()), b"yes".to_vec());
         let _ = recovered.verify_all().unwrap();
         drop(recovered);
@@ -1099,9 +1114,7 @@ fn cf_lsm_preallocated_wal_recovery_and_corruption_invariants(tc: TestCase) {
         t1.create_cf(1);
         t1.put(1, b"a".to_vec(), b"1".to_vec());
         store.commit(t1).unwrap();
-        let mut t2 = store.begin_txn();
-        t2.put(1, b"b".to_vec(), b"2".to_vec());
-        store.commit(t2).unwrap();
+        commit_put(&mut store, 1, b"b".to_vec(), b"2".to_vec());
         corrupt_wal_path = store.active_wal_path();
         drop(store);
     }
@@ -1120,99 +1133,10 @@ fn cf_lsm_preallocated_wal_recovery_and_corruption_invariants(tc: TestCase) {
 
 #[hegel::test(storage_settings())]
 fn cf_lsm_background_maintenance_matches_model_with_concurrent_reads_and_drops(tc: TestCase) {
-    let op_count = tc.draw(gs::integers::<usize>().min_value(2).max_value(16));
-    let mut ops = Vec::with_capacity(op_count);
-    let mut temp_cf = 200u64;
-    for _ in 0..op_count {
-        let op = tc.draw(cf_op_gen(temp_cf));
-        if matches!(op, CfOp::CreateAndDropTemp { .. }) {
-            temp_cf += 1;
-        }
-        ops.push(op);
-    }
-
-    let dir = tempfile::tempdir().unwrap();
     let cfg = CfLsmConfig {
         background_maintenance: BackgroundMaintenanceConfig::enabled(),
         wal_preallocate: WalPreallocateConfig::enabled(),
         ..tight_lsm_config()
     };
-    let mut store = CfLsmStore::open(dir.path(), cfg.clone()).unwrap();
-    assert!(store.background_maintenance_metrics().worker_active);
-
-    let mut init = store.begin_txn();
-    init.create_cf(1);
-    init.create_cf(2);
-    init.put(1, b"seed".to_vec(), vec![1u8; 128]);
-    store.commit(init).unwrap();
-    store.wait_for_background_maintenance().unwrap();
-
-    let mut models: BTreeMap<CfId, BTreeMap<Vec<u8>, Vec<u8>>> = BTreeMap::new();
-    models.insert(1, BTreeMap::from([(b"seed".to_vec(), vec![1u8; 128])]));
-    models.insert(2, BTreeMap::new());
-    let mut seen: BTreeMap<CfId, BTreeSet<Vec<u8>>> = BTreeMap::new();
-    seen.insert(1, BTreeSet::from([b"seed".to_vec()]));
-
-    let mut total_flushes = 0u64;
-    for op in ops {
-        match op {
-            CfOp::Put { cf_id, key, value } => {
-                let mut txn = store.begin_txn();
-                txn.put(cf_id, key.clone(), value.clone());
-                store.commit(txn).unwrap();
-                seen.entry(cf_id).or_default().insert(key.clone());
-                models.entry(cf_id).or_default().insert(key.clone(), value.clone());
-                assert_eq!(store.get(None, cf_id, &key).unwrap(), Some(value));
-            }
-            CfOp::Delete { cf_id, key } => {
-                let mut txn = store.begin_txn();
-                txn.delete(cf_id, key.clone());
-                store.commit(txn).unwrap();
-                seen.entry(cf_id).or_default().insert(key.clone());
-                models.entry(cf_id).or_default().remove(&key);
-                assert_eq!(store.get(None, cf_id, &key).unwrap(), None);
-            }
-            CfOp::MultiPut {
-                key1,
-                val1,
-                key2,
-                val2,
-            } => {
-                let mut txn = store.begin_txn();
-                txn.put(1, key1.clone(), val1.clone());
-                txn.put(2, key2.clone(), val2.clone());
-                store.commit(txn).unwrap();
-                seen.entry(1).or_default().insert(key1.clone());
-                seen.entry(2).or_default().insert(key2.clone());
-                models.entry(1).or_default().insert(key1.clone(), val1.clone());
-                models.entry(2).or_default().insert(key2.clone(), val2.clone());
-                assert_eq!(store.get(None, 1, &key1).unwrap(), Some(val1));
-                assert_eq!(store.get(None, 2, &key2).unwrap(), Some(val2));
-            }
-            CfOp::CreateAndDropTemp { temp_cf, key } => {
-                let mut t1 = store.begin_txn();
-                t1.create_cf(temp_cf);
-                t1.put(temp_cf, key, vec![5u8; 160]);
-                store.commit(t1).unwrap();
-                let mut t2 = store.begin_txn();
-                t2.drop_cf(temp_cf);
-                store.commit(t2).unwrap();
-                assert!(!store.list_cf_ids().contains(&temp_cf));
-            }
-            CfOp::Reopen => {
-                total_flushes += store.background_maintenance_metrics().flushes;
-                drop(store);
-                store = CfLsmStore::open(dir.path(), cfg.clone()).unwrap();
-                assert!(store.background_maintenance_metrics().worker_active);
-            }
-        }
-    }
-
-    verify_cf_models(&store, &models, &seen);
-    total_flushes += store.background_maintenance_metrics().flushes;
-    assert!(total_flushes > 0);
-    drop(store);
-
-    let reopened = CfLsmStore::open(dir.path(), cfg).unwrap();
-    verify_cf_models(&reopened, &models, &seen);
+    run_cf_op_model(&tc, 16, 2, 200, cfg, true, true, true);
 }

@@ -11,7 +11,11 @@ use ceredb::storage::btree::{
 use ceredb::storage::experimental::classify_storage_root;
 use ceredb::{ExperimentalEngine, KV2, QueryResult, SqlConfig, SqlDatabase, SqlValue};
 use hegel::generators as gs;
-use hegel::{HealthCheck, PrintableGenerator, Settings, TestCase};
+use hegel::{PrintableGenerator, TestCase};
+
+use crate::common::{
+    draw_byte_range, draw_wal_fault, eval_3vl_and, eval_3vl_or, exec_sql_all, prop_settings,
+};
 
 const INTERESTING_BTREE_KEYS: [&[u8]; 8] = [
     b"",
@@ -30,12 +34,8 @@ const NOTE_VALUES: [&str; 5] = ["a", "b", "c", "hello", "z"];
 const RANGE_PARTITIONS: [&str; 4] = ["range_neg", "range_zero", "range_pos", "range_def"];
 const LIST_PARTITIONS: [&str; 3] = ["list_a", "list_b", "list_def"];
 
-fn storage_settings() -> Settings {
-    let settings = Settings::new().suppress_health_check([HealthCheck::TooSlow]);
-    match std::env::var("HEGEL_TEST_CASES") {
-        Ok(value) if !value.trim().is_empty() => settings,
-        _ => settings.test_cases(25),
-    }
+fn storage_settings() -> hegel::Settings {
+    prop_settings(25)
 }
 
 fn fill_pattern(len: usize, seed: u8) -> Vec<u8> {
@@ -107,45 +107,8 @@ fn btree_op_gen() -> impl PrintableGenerator<BTreeOp> {
 
 fn byte_range_gen() -> impl PrintableGenerator<ByteRange> {
     hegel::compose!(|tc| {
-        let first = draw_btree_key(tc);
-        let second = draw_btree_key(tc);
-        let (low, high) = if first <= second {
-            (first, second)
-        } else {
-            (second, first)
-        };
-        if low < high {
-            let start = match tc.draw(gs::integers::<u8>().max_value(2)) {
-                0 => Bound::Unbounded,
-                1 => Bound::Included(low),
-                _ => Bound::Excluded(low),
-            };
-            let end = match tc.draw(gs::integers::<u8>().max_value(2)) {
-                0 => Bound::Unbounded,
-                1 => Bound::Included(high),
-                _ => Bound::Excluded(high),
-            };
-            ByteRange { start, end }
-        } else {
-            match tc.draw(gs::integers::<u8>().max_value(3)) {
-                0 => ByteRange {
-                    start: Bound::Unbounded,
-                    end: Bound::Unbounded,
-                },
-                1 => ByteRange {
-                    start: Bound::Included(low),
-                    end: Bound::Unbounded,
-                },
-                2 => ByteRange {
-                    start: Bound::Unbounded,
-                    end: Bound::Included(high),
-                },
-                _ => ByteRange {
-                    start: Bound::Included(low),
-                    end: Bound::Included(high),
-                },
-            }
-        }
+        let (start, end) = draw_byte_range(tc, draw_btree_key(tc), draw_btree_key(tc));
+        ByteRange { start, end }
     })
 }
 
@@ -340,16 +303,7 @@ fn fpi_wal_crash_recovery_is_atomic_across_partitions(tc: TestCase) {
         wal_bytes = wal::encode_transaction(10, &[], &page_images).unwrap();
     }
 
-    let faulted = if truncate_fault {
-        let cut = tc.draw(gs::integers::<usize>().max_value(wal_bytes.len()));
-        wal_bytes[..cut].to_vec()
-    } else {
-        let pos = tc.draw(gs::integers::<usize>().max_value(wal_bytes.len() - 1));
-        let mask = tc.draw(gs::integers::<u8>().min_value(1).max_value(u8::MAX));
-        let mut corrupted = wal_bytes.clone();
-        corrupted[pos] ^= mask;
-        corrupted
-    };
+    let faulted = draw_wal_fault(&tc, &wal_bytes, truncate_fault);
 
     let faulted_len = faulted.len() as u64;
     fs::write(&wal_path, faulted).unwrap();
@@ -587,32 +541,55 @@ fn verify_sql_table_query(
 }
 
 fn setup_model_tables(db: &SqlDatabase) {
-    db.execute(
-        "CREATE TABLE range_t (k BIGINT NOT NULL, id INT NOT NULL, val INT, note TEXT, PRIMARY KEY (k, id)) PARTITION BY RANGE (k)",
-    )
-    .unwrap();
-    db.execute("CREATE TABLE range_t_neg PARTITION OF range_t FOR VALUES FROM (-50) TO (0)")
-        .unwrap();
-    db.execute("CREATE TABLE range_t_pos PARTITION OF range_t FOR VALUES FROM (0) TO (50)")
-        .unwrap();
-    db.execute("CREATE TABLE range_t_def PARTITION OF range_t DEFAULT")
-        .unwrap();
+    exec_sql_all(
+        db,
+        &[
+            "CREATE TABLE range_t (k BIGINT NOT NULL, id INT NOT NULL, val INT, note TEXT, PRIMARY KEY (k, id)) PARTITION BY RANGE (k)",
+            "CREATE TABLE range_t_neg PARTITION OF range_t FOR VALUES FROM (-50) TO (0)",
+            "CREATE TABLE range_t_pos PARTITION OF range_t FOR VALUES FROM (0) TO (50)",
+            "CREATE TABLE range_t_def PARTITION OF range_t DEFAULT",
+            "CREATE TABLE list_t (region TEXT NOT NULL, id INT NOT NULL, val INT, note TEXT, PRIMARY KEY (region, id)) PARTITION BY LIST (region)",
+            "CREATE TABLE list_t_a PARTITION OF list_t FOR VALUES IN ('alpha', 'beta')",
+            "CREATE TABLE list_t_b PARTITION OF list_t FOR VALUES IN ('gamma')",
+            "CREATE TABLE list_t_def PARTITION OF list_t DEFAULT",
+            "CREATE TABLE plain_t (k BIGINT NOT NULL, id INT NOT NULL, val INT, note TEXT, PRIMARY KEY (k, id))",
+        ],
+    );
+}
 
-    db.execute(
-        "CREATE TABLE list_t (region TEXT NOT NULL, id INT NOT NULL, val INT, note TEXT, PRIMARY KEY (region, id)) PARTITION BY LIST (region)",
-    )
-    .unwrap();
-    db.execute("CREATE TABLE list_t_a PARTITION OF list_t FOR VALUES IN ('alpha', 'beta')")
-        .unwrap();
-    db.execute("CREATE TABLE list_t_b PARTITION OF list_t FOR VALUES IN ('gamma')")
-        .unwrap();
-    db.execute("CREATE TABLE list_t_def PARTITION OF list_t DEFAULT")
-        .unwrap();
+fn table_meta(table: &RangeOrListTable, key_idx: usize) -> (&'static str, &'static str, SqlValue) {
+    match table {
+        RangeOrListTable::Range => ("range_t", "k", SqlValue::BigInt(RANGE_KEYS[key_idx])),
+        RangeOrListTable::List => (
+            "list_t",
+            "region",
+            SqlValue::Text(LIST_KEYS[key_idx % LIST_KEYS.len()].to_string()),
+        ),
+        RangeOrListTable::Plain => ("plain_t", "k", SqlValue::BigInt(RANGE_KEYS[key_idx])),
+    }
+}
 
-    db.execute(
-        "CREATE TABLE plain_t (k BIGINT NOT NULL, id INT NOT NULL, val INT, note TEXT, PRIMARY KEY (k, id))",
-    )
-    .unwrap();
+fn verify_all_model_tables(
+    db: &SqlDatabase,
+    tables: &BTreeMap<&'static str, Vec<ModelRow>>,
+    asc: bool,
+    nulls_first: bool,
+    limit: usize,
+    offset: usize,
+) {
+    for (table, key_col) in [("range_t", "k"), ("list_t", "region"), ("plain_t", "k")] {
+        verify_sql_table_query(
+            db,
+            table,
+            key_col,
+            &tables[table],
+            asc,
+            nulls_first,
+            limit,
+            offset,
+        );
+    }
+    verify_table_file_invariants(db);
 }
 
 #[hegel::test(storage_settings())]
@@ -643,14 +620,7 @@ fn sql_partitioned_tables_match_reference_model(tc: TestCase) {
                 note,
                 large_note,
             } => {
-                let (name, key) = match table {
-                    RangeOrListTable::Range => ("range_t", SqlValue::BigInt(RANGE_KEYS[key_idx])),
-                    RangeOrListTable::List => (
-                        "list_t",
-                        SqlValue::Text(LIST_KEYS[key_idx % LIST_KEYS.len()].to_string()),
-                    ),
-                    RangeOrListTable::Plain => ("plain_t", SqlValue::BigInt(RANGE_KEYS[key_idx])),
-                };
+                let (name, _, key) = table_meta(&table, key_idx);
                 let val_sql = val.map_or(SqlValue::Null, SqlValue::Int);
                 let note_sql = if large_note {
                     SqlValue::Text("m".repeat(4200))
@@ -686,19 +656,7 @@ fn sql_partitioned_tables_match_reference_model(tc: TestCase) {
                 new_val,
                 new_note,
             } => {
-                let (name, key_col, new_key) = match table {
-                    RangeOrListTable::Range => {
-                        ("range_t", "k", SqlValue::BigInt(RANGE_KEYS[new_key_idx]))
-                    }
-                    RangeOrListTable::List => (
-                        "list_t",
-                        "region",
-                        SqlValue::Text(LIST_KEYS[new_key_idx % LIST_KEYS.len()].to_string()),
-                    ),
-                    RangeOrListTable::Plain => {
-                        ("plain_t", "k", SqlValue::BigInt(RANGE_KEYS[new_key_idx]))
-                    }
-                };
+                let (name, key_col, new_key) = table_meta(&table, new_key_idx);
                 let new_val_sql = new_val.map_or(SqlValue::Null, SqlValue::Int);
                 let new_note_sql = new_note.map_or(SqlValue::Null, SqlValue::Text);
                 let sql = format!(
@@ -748,20 +706,15 @@ fn sql_partitioned_tables_match_reference_model(tc: TestCase) {
             }
             SqlModelOp::CreateDynamicMm => {
                 if !dynamic_mm_exists {
-                    db.execute(
-                        "CREATE TABLE range_mm (k BIGINT NOT NULL, id INT NOT NULL, PRIMARY KEY (k, id)) PARTITION BY RANGE (k)",
-                    )
-                    .unwrap();
-                    db.execute(
-                        "CREATE TABLE range_mm_lo PARTITION OF range_mm FOR VALUES FROM (MINVALUE) TO (0)",
-                    )
-                    .unwrap();
-                    db.execute(
-                        "CREATE TABLE range_mm_hi PARTITION OF range_mm FOR VALUES FROM (0) TO (MAXVALUE)",
-                    )
-                    .unwrap();
-                    db.execute("INSERT INTO range_mm VALUES (-5, 1), (5, 2)")
-                        .unwrap();
+                    exec_sql_all(
+                        &db,
+                        &[
+                            "CREATE TABLE range_mm (k BIGINT NOT NULL, id INT NOT NULL, PRIMARY KEY (k, id)) PARTITION BY RANGE (k)",
+                            "CREATE TABLE range_mm_lo PARTITION OF range_mm FOR VALUES FROM (MINVALUE) TO (0)",
+                            "CREATE TABLE range_mm_hi PARTITION OF range_mm FOR VALUES FROM (0) TO (MAXVALUE)",
+                            "INSERT INTO range_mm VALUES (-5, 1), (5, 2)",
+                        ],
+                    );
                     dynamic_mm_exists = true;
                 }
             }
@@ -782,9 +735,7 @@ fn sql_partitioned_tables_match_reference_model(tc: TestCase) {
         }
     }
 
-    verify_sql_table_query(&db, "range_t", "k", &tables["range_t"], asc, nulls_first, limit, offset);
-    verify_sql_table_query(&db, "list_t", "region", &tables["list_t"], asc, nulls_first, limit, offset);
-    verify_sql_table_query(&db, "plain_t", "k", &tables["plain_t"], asc, nulls_first, limit, offset);
+    verify_all_model_tables(&db, &tables, asc, nulls_first, limit, offset);
     if dynamic_mm_exists {
         assert_eq!(
             db.execute("SELECT k, id FROM range_mm ORDER BY k ASC").unwrap(),
@@ -797,41 +748,10 @@ fn sql_partitioned_tables_match_reference_model(tc: TestCase) {
             }
         );
     }
-    verify_table_file_invariants(&db);
 
     drop(db);
     let reopened = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
-    verify_sql_table_query(
-        &reopened,
-        "range_t",
-        "k",
-        &tables["range_t"],
-        asc,
-        nulls_first,
-        limit,
-        offset,
-    );
-    verify_sql_table_query(
-        &reopened,
-        "list_t",
-        "region",
-        &tables["list_t"],
-        asc,
-        nulls_first,
-        limit,
-        offset,
-    );
-    verify_sql_table_query(
-        &reopened,
-        "plain_t",
-        "k",
-        &tables["plain_t"],
-        asc,
-        nulls_first,
-        limit,
-        offset,
-    );
-    verify_table_file_invariants(&reopened);
+    verify_all_model_tables(&reopened, &tables, asc, nulls_first, limit, offset);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -912,11 +832,7 @@ fn eval_pred_3vl(node: &PredNode, row: &[SqlValue]) -> Option<bool> {
         } => {
             let ge = PredOp::GtEq.eval(&row[*col], low);
             let le = PredOp::LtEq.eval(&row[*col], high);
-            let inside = match (ge, le) {
-                (Some(false), _) | (_, Some(false)) => Some(false),
-                (Some(true), Some(true)) => Some(true),
-                _ => None,
-            };
+            let inside = eval_3vl_and(ge, le);
             if *negated {
                 inside.map(|v| !v)
             } else {
@@ -931,11 +847,7 @@ fn eval_pred_3vl(node: &PredNode, row: &[SqlValue]) -> Option<bool> {
             let mut acc = Some(false);
             for value in values {
                 let eq = PredOp::Eq.eval(&row[*col], value);
-                acc = match (acc, eq) {
-                    (Some(true), _) | (_, Some(true)) => Some(true),
-                    (Some(false), Some(false)) => Some(false),
-                    _ => None,
-                };
+                acc = eval_3vl_or(acc, eq);
             }
             if *negated { acc.map(|v| !v) } else { acc }
         }
@@ -943,16 +855,8 @@ fn eval_pred_3vl(node: &PredNode, row: &[SqlValue]) -> Option<bool> {
             let is_null = row[*col].is_null();
             Some(if *negated { !is_null } else { is_null })
         }
-        PredNode::And(left, right) => match (eval_pred_3vl(left, row), eval_pred_3vl(right, row)) {
-            (Some(false), _) | (_, Some(false)) => Some(false),
-            (Some(true), Some(true)) => Some(true),
-            _ => None,
-        },
-        PredNode::Or(left, right) => match (eval_pred_3vl(left, row), eval_pred_3vl(right, row)) {
-            (Some(true), _) | (_, Some(true)) => Some(true),
-            (Some(false), Some(false)) => Some(false),
-            _ => None,
-        },
+        PredNode::And(left, right) => eval_3vl_and(eval_pred_3vl(left, row), eval_pred_3vl(right, row)),
+        PredNode::Or(left, right) => eval_3vl_or(eval_pred_3vl(left, row), eval_pred_3vl(right, row)),
         PredNode::Not(inner) => eval_pred_3vl(inner, row).map(|v| !v),
     }
 }
@@ -1151,29 +1055,20 @@ fn sql_partition_pruning_soundness_and_explain(tc: TestCase) {
     let dir = tempfile::tempdir().unwrap();
     let db = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
 
-    db.execute(
-        "CREATE TABLE range_p (k BIGINT NOT NULL, id INT NOT NULL, val BIGINT, note TEXT, PRIMARY KEY (k, id)) PARTITION BY RANGE (k)",
-    )
-    .unwrap();
-    db.execute("CREATE TABLE range_neg PARTITION OF range_p FOR VALUES FROM (-100) TO (0)")
-        .unwrap();
-    db.execute("CREATE TABLE range_zero PARTITION OF range_p FOR VALUES FROM (0) TO (100)")
-        .unwrap();
-    db.execute("CREATE TABLE range_pos PARTITION OF range_p FOR VALUES FROM (100) TO (200)")
-        .unwrap();
-    db.execute("CREATE TABLE range_def PARTITION OF range_p DEFAULT")
-        .unwrap();
-
-    db.execute(
-        "CREATE TABLE list_p (region TEXT NOT NULL, id INT NOT NULL, val BIGINT, note TEXT, PRIMARY KEY (region, id)) PARTITION BY LIST (region)",
-    )
-    .unwrap();
-    db.execute("CREATE TABLE list_a PARTITION OF list_p FOR VALUES IN ('alpha', 'beta')")
-        .unwrap();
-    db.execute("CREATE TABLE list_b PARTITION OF list_p FOR VALUES IN ('gamma', 'delta')")
-        .unwrap();
-    db.execute("CREATE TABLE list_def PARTITION OF list_p DEFAULT")
-        .unwrap();
+    exec_sql_all(
+        &db,
+        &[
+            "CREATE TABLE range_p (k BIGINT NOT NULL, id INT NOT NULL, val BIGINT, note TEXT, PRIMARY KEY (k, id)) PARTITION BY RANGE (k)",
+            "CREATE TABLE range_neg PARTITION OF range_p FOR VALUES FROM (-100) TO (0)",
+            "CREATE TABLE range_zero PARTITION OF range_p FOR VALUES FROM (0) TO (100)",
+            "CREATE TABLE range_pos PARTITION OF range_p FOR VALUES FROM (100) TO (200)",
+            "CREATE TABLE range_def PARTITION OF range_p DEFAULT",
+            "CREATE TABLE list_p (region TEXT NOT NULL, id INT NOT NULL, val BIGINT, note TEXT, PRIMARY KEY (region, id)) PARTITION BY LIST (region)",
+            "CREATE TABLE list_a PARTITION OF list_p FOR VALUES IN ('alpha', 'beta')",
+            "CREATE TABLE list_b PARTITION OF list_p FOR VALUES IN ('gamma', 'delta')",
+            "CREATE TABLE list_def PARTITION OF list_p DEFAULT",
+        ],
+    );
 
     let mut range_rows = Vec::new();
     for (idx, &k) in RANGE_KEYS.iter().enumerate() {
@@ -1248,104 +1143,64 @@ fn sql_partition_pruning_soundness_and_explain(tc: TestCase) {
         );
     }
 
-    let (scanned_eq, pruned_eq) = assert_explain_partition_cover(
-        &db,
-        "SELECT * FROM range_p WHERE k = 50",
-        &RANGE_PARTITIONS,
-    );
-    assert_eq!(scanned_eq, BTreeSet::from(["range_zero".to_string()]));
-    assert!(pruned_eq.contains("range_neg"));
-    assert!(pruned_eq.contains("range_pos"));
-    assert!(pruned_eq.contains("range_def"));
-
-    let (scanned_btw, pruned_btw) = assert_explain_partition_cover(
-        &db,
-        "SELECT * FROM range_p WHERE k BETWEEN -50 AND 50",
-        &RANGE_PARTITIONS,
-    );
-    assert_eq!(
-        scanned_btw,
-        BTreeSet::from(["range_neg".to_string(), "range_zero".to_string()])
-    );
-    assert_eq!(
-        pruned_btw,
-        BTreeSet::from(["range_pos".to_string(), "range_def".to_string()])
-    );
-
-    let (scanned_in, pruned_in) = assert_explain_partition_cover(
-        &db,
-        "SELECT * FROM range_p WHERE k IN (-10, 150)",
-        &RANGE_PARTITIONS,
-    );
-    assert_eq!(
-        scanned_in,
-        BTreeSet::from(["range_neg".to_string(), "range_pos".to_string()])
-    );
-    assert_eq!(
-        pruned_in,
-        BTreeSet::from(["range_zero".to_string(), "range_def".to_string()])
-    );
-
-    let (scanned_lt, pruned_lt) = assert_explain_partition_cover(
-        &db,
-        "SELECT * FROM range_p WHERE k < 0",
-        &RANGE_PARTITIONS,
-    );
-    assert_eq!(
-        scanned_lt,
-        BTreeSet::from(["range_neg".to_string(), "range_def".to_string()])
-    );
-    assert_eq!(
-        pruned_lt,
-        BTreeSet::from(["range_zero".to_string(), "range_pos".to_string()])
-    );
-
-    let (scanned_ge, pruned_ge) = assert_explain_partition_cover(
-        &db,
-        "SELECT * FROM range_p WHERE k >= 100",
-        &RANGE_PARTITIONS,
-    );
-    assert_eq!(
-        scanned_ge,
-        BTreeSet::from(["range_pos".to_string(), "range_def".to_string()])
-    );
-    assert_eq!(
-        pruned_ge,
-        BTreeSet::from(["range_neg".to_string(), "range_zero".to_string()])
-    );
-
-    let (scanned_list_eq, pruned_list_eq) = assert_explain_partition_cover(
-        &db,
-        "SELECT * FROM list_p WHERE region = 'alpha'",
-        &LIST_PARTITIONS,
-    );
-    assert_eq!(scanned_list_eq, BTreeSet::from(["list_a".to_string()]));
-    assert_eq!(
-        pruned_list_eq,
-        BTreeSet::from(["list_b".to_string(), "list_def".to_string()])
-    );
-
-    let (scanned_list_in, pruned_list_in) = assert_explain_partition_cover(
-        &db,
-        "SELECT * FROM list_p WHERE region IN ('alpha', 'gamma')",
-        &LIST_PARTITIONS,
-    );
-    assert_eq!(
-        scanned_list_in,
-        BTreeSet::from(["list_a".to_string(), "list_b".to_string()])
-    );
-    assert_eq!(pruned_list_in, BTreeSet::from(["list_def".to_string()]));
-
-    let (scanned_list_def, pruned_list_def) = assert_explain_partition_cover(
-        &db,
-        "SELECT * FROM list_p WHERE region = 'omega'",
-        &LIST_PARTITIONS,
-    );
-    assert_eq!(scanned_list_def, BTreeSet::from(["list_def".to_string()]));
-    assert_eq!(
-        pruned_list_def,
-        BTreeSet::from(["list_a".to_string(), "list_b".to_string()])
-    );
+    for (sql, all_parts, expected_scanned, expected_pruned) in [
+        (
+            "SELECT * FROM range_p WHERE k = 50",
+            &RANGE_PARTITIONS[..],
+            &["range_zero"][..],
+            &["range_neg", "range_pos", "range_def"][..],
+        ),
+        (
+            "SELECT * FROM range_p WHERE k BETWEEN -50 AND 50",
+            &RANGE_PARTITIONS[..],
+            &["range_neg", "range_zero"][..],
+            &["range_pos", "range_def"][..],
+        ),
+        (
+            "SELECT * FROM range_p WHERE k IN (-10, 150)",
+            &RANGE_PARTITIONS[..],
+            &["range_neg", "range_pos"][..],
+            &["range_zero", "range_def"][..],
+        ),
+        (
+            "SELECT * FROM range_p WHERE k < 0",
+            &RANGE_PARTITIONS[..],
+            &["range_neg", "range_def"][..],
+            &["range_zero", "range_pos"][..],
+        ),
+        (
+            "SELECT * FROM range_p WHERE k >= 100",
+            &RANGE_PARTITIONS[..],
+            &["range_pos", "range_def"][..],
+            &["range_neg", "range_zero"][..],
+        ),
+        (
+            "SELECT * FROM list_p WHERE region = 'alpha'",
+            &LIST_PARTITIONS[..],
+            &["list_a"][..],
+            &["list_b", "list_def"][..],
+        ),
+        (
+            "SELECT * FROM list_p WHERE region IN ('alpha', 'gamma')",
+            &LIST_PARTITIONS[..],
+            &["list_a", "list_b"][..],
+            &["list_def"][..],
+        ),
+        (
+            "SELECT * FROM list_p WHERE region = 'omega'",
+            &LIST_PARTITIONS[..],
+            &["list_def"][..],
+            &["list_a", "list_b"][..],
+        ),
+    ] {
+        let (scanned, pruned) = assert_explain_partition_cover(&db, sql, all_parts);
+        let want_scanned: BTreeSet<String> =
+            expected_scanned.iter().map(|s| (*s).to_string()).collect();
+        let want_pruned: BTreeSet<String> =
+            expected_pruned.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(scanned, want_scanned);
+        assert_eq!(pruned, want_pruned);
+    }
 }
 
 #[test]
@@ -1392,51 +1247,39 @@ fn default_partition_conflict_rejects_new_overlapping_partition() {
     let dir = tempfile::tempdir().unwrap();
     let db = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
 
-    db.execute(
-        "CREATE TABLE r (k BIGINT NOT NULL, id INT NOT NULL, PRIMARY KEY (k, id)) PARTITION BY RANGE (k)",
-    )
-    .unwrap();
-    db.execute("CREATE TABLE r_0 PARTITION OF r FOR VALUES FROM (0) TO (10)")
-        .unwrap();
-    db.execute("CREATE TABLE r_def PARTITION OF r DEFAULT")
-        .unwrap();
-    db.execute("INSERT INTO r VALUES (15, 1)").unwrap();
+    exec_sql_all(
+        &db,
+        &[
+            "CREATE TABLE r (k BIGINT NOT NULL, id INT NOT NULL, PRIMARY KEY (k, id)) PARTITION BY RANGE (k)",
+            "CREATE TABLE r_0 PARTITION OF r FOR VALUES FROM (0) TO (10)",
+            "CREATE TABLE r_def PARTITION OF r DEFAULT",
+            "INSERT INTO r VALUES (15, 1)",
+        ],
+    );
+    for (sql, should_ok) in [
+        ("CREATE TABLE r_conflict PARTITION OF r FOR VALUES FROM (10) TO (20)", false),
+        ("CREATE TABLE r_ok PARTITION OF r FOR VALUES FROM (20) TO (30)", true),
+        ("CREATE TABLE r_overlap PARTITION OF r FOR VALUES FROM (5) TO (15)", false),
+        ("CREATE TABLE r_def2 PARTITION OF r DEFAULT", false),
+    ] {
+        assert_eq!(db.execute(sql).is_ok(), should_ok);
+    }
 
-    assert!(
-        db.execute("CREATE TABLE r_conflict PARTITION OF r FOR VALUES FROM (10) TO (20)")
-            .is_err()
+    exec_sql_all(
+        &db,
+        &[
+            "CREATE TABLE l (code TEXT NOT NULL, id INT NOT NULL, PRIMARY KEY (code, id)) PARTITION BY LIST (code)",
+            "CREATE TABLE l_a PARTITION OF l FOR VALUES IN ('a')",
+            "CREATE TABLE l_def PARTITION OF l DEFAULT",
+            "INSERT INTO l VALUES ('b', 1)",
+        ],
     );
-    assert!(
-        db.execute("CREATE TABLE r_ok PARTITION OF r FOR VALUES FROM (20) TO (30)")
-            .is_ok()
-    );
-    assert!(
-        db.execute("CREATE TABLE r_overlap PARTITION OF r FOR VALUES FROM (5) TO (15)")
-            .is_err()
-    );
-    assert!(
-        db.execute("CREATE TABLE r_def2 PARTITION OF r DEFAULT")
-            .is_err()
-    );
-
-    db.execute(
-        "CREATE TABLE l (code TEXT NOT NULL, id INT NOT NULL, PRIMARY KEY (code, id)) PARTITION BY LIST (code)",
-    )
-    .unwrap();
-    db.execute("CREATE TABLE l_a PARTITION OF l FOR VALUES IN ('a')")
-        .unwrap();
-    db.execute("CREATE TABLE l_def PARTITION OF l DEFAULT")
-        .unwrap();
-    db.execute("INSERT INTO l VALUES ('b', 1)").unwrap();
-
-    assert!(
-        db.execute("CREATE TABLE l_conflict PARTITION OF l FOR VALUES IN ('b', 'c')")
-            .is_err()
-    );
-    assert!(
-        db.execute("CREATE TABLE l_ok PARTITION OF l FOR VALUES IN ('d')")
-            .is_ok()
-    );
+    for (sql, should_ok) in [
+        ("CREATE TABLE l_conflict PARTITION OF l FOR VALUES IN ('b', 'c')", false),
+        ("CREATE TABLE l_ok PARTITION OF l FOR VALUES IN ('d')", true),
+    ] {
+        assert_eq!(db.execute(sql).is_ok(), should_ok);
+    }
     verify_table_file_invariants(&db);
 }
 
@@ -1445,16 +1288,15 @@ fn drop_table_requires_cascade_and_removes_partition_files() {
     let dir = tempfile::tempdir().unwrap();
     let db = SqlDatabase::open(dir.path(), SqlConfig::paged_btree()).unwrap();
 
-    db.execute(
-        "CREATE TABLE orders (day INT NOT NULL, id INT NOT NULL, PRIMARY KEY (day, id)) PARTITION BY RANGE (day)",
-    )
-    .unwrap();
-    db.execute("CREATE TABLE orders_d1 PARTITION OF orders FOR VALUES FROM (1) TO (2)")
-        .unwrap();
-    db.execute("CREATE TABLE orders_d2 PARTITION OF orders FOR VALUES FROM (2) TO (3)")
-        .unwrap();
-    db.execute("INSERT INTO orders VALUES (1, 10), (2, 20)")
-        .unwrap();
+    exec_sql_all(
+        &db,
+        &[
+            "CREATE TABLE orders (day INT NOT NULL, id INT NOT NULL, PRIMARY KEY (day, id)) PARTITION BY RANGE (day)",
+            "CREATE TABLE orders_d1 PARTITION OF orders FOR VALUES FROM (1) TO (2)",
+            "CREATE TABLE orders_d2 PARTITION OF orders FOR VALUES FROM (2) TO (3)",
+            "INSERT INTO orders VALUES (1, 10), (2, 20)",
+        ],
+    );
 
     let partition_ids = db.list_partition_files().unwrap();
     assert_eq!(partition_ids.len(), 2);

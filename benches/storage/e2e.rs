@@ -7,7 +7,11 @@ use ceredb::{
     storage::manifest_codec::ManifestManager,
 };
 
-use crate::support::{BenchConfig, BenchResult, DiskUsage, Measurement};
+use crate::support::{
+    BenchConfig, BenchResult, DiskUsage, FtsCorpus, Measurement, bench_fts_query_suite,
+    fts_documents, record_with_disk, require, verify_fts_documents, verify_fts_postings,
+    verify_fts_ranked_hits, verify_fts_search_hits,
+};
 
 const BASELINE_SCENARIOS: &[&str] = &[
     "e2e/open_empty",
@@ -25,6 +29,41 @@ const CHECKPOINT_SCENARIOS: &[&str] = &[
     "e2e/reopen_after_flush",
     "e2e/range_scan_after_flush",
 ];
+const CHECKPOINT_MUTATION_SCENARIOS: &[&str] = &[
+    "e2e/range_scan_after_flush_delete",
+    "e2e/range_scan_after_flush_reinsert",
+    "app/sequential_set_checkpoint",
+];
+const FTS_LIFECYCLE_SCENARIOS: &[&str] = &[
+    "e2e/fts_index_put",
+    "e2e/fts_reopen_before_flush",
+    "e2e/fts_reopen_after_flush",
+    "e2e/fts_search_after_flush",
+    "e2e/fts_search_common",
+    "e2e/fts_search_rare",
+    "e2e/fts_search_missing",
+    "e2e/fts_search_and",
+    "e2e/fts_search_or",
+    "e2e/fts_search_ranked_common",
+    "e2e/fts_search_ranked_rare",
+    "e2e/fts_search_ranked_missing",
+    "e2e/fts_search_ranked_and",
+    "e2e/fts_search_ranked_or",
+    "e2e/fts_ranked_after_flush",
+];
+const APP_FTS_SCENARIOS: &[&str] = &[
+    "app/doc_put_documents",
+    "app/fts_and_search",
+    "app/fts_or_search",
+    "app/fts_ranked_and_search",
+    "app/fts_ranked_or_search",
+];
+const BATCH_SCENARIOS: &[(u64, &str, &str, &str)] = &[
+    (1, "app/batch_1", "e2e/batch_put_1", "e2e/batch_mixed_1"),
+    (16, "app/batch_16", "e2e/batch_put_16", "e2e/batch_mixed_16"),
+    (64, "app/batch_64", "e2e/batch_put_64", "e2e/batch_mixed_64"),
+    (256, "app/batch_256", "e2e/batch_put_256", "e2e/batch_mixed_256"),
+];
 
 type Entries = Vec<(Vec<u8>, Vec<u8>)>;
 
@@ -33,88 +72,33 @@ pub async fn run(
     sample: usize,
     measurements: &mut Vec<Measurement>,
 ) -> BenchResult<()> {
-    if BASELINE_SCENARIOS.iter().any(|name| config.includes(name)) {
+    if config.includes_any(BASELINE_SCENARIOS) {
         baseline(config, sample, measurements).await?;
     }
-    if CHECKPOINT_SCENARIOS
-        .iter()
-        .any(|name| config.includes(name))
-    {
+    if config.includes_any(CHECKPOINT_SCENARIOS) {
         checkpoints(config, sample, measurements).await?;
     }
     if config.includes("e2e/wal_checkpoint_reclamation") {
         wal_checkpoint_reclamation(config, sample, measurements).await?;
     }
-    if [
-        "e2e/range_scan_after_flush_delete",
-        "e2e/range_scan_after_flush_reinsert",
-        "app/sequential_set_checkpoint",
-    ]
-    .iter()
-    .any(|name| config.includes(name))
-    {
+    if config.includes_any(CHECKPOINT_MUTATION_SCENARIOS) {
         checkpoint_mutations(config, sample, measurements).await?;
     }
-    if [
-        "e2e/fts_index_put",
-        "e2e/fts_reopen_before_flush",
-        "e2e/fts_reopen_after_flush",
-        "e2e/fts_search_after_flush",
-        "e2e/fts_search_common",
-        "e2e/fts_search_rare",
-        "e2e/fts_search_missing",
-        "e2e/fts_search_and",
-        "e2e/fts_search_or",
-        "e2e/fts_search_ranked_common",
-        "e2e/fts_search_ranked_rare",
-        "e2e/fts_search_ranked_missing",
-        "e2e/fts_search_ranked_and",
-        "e2e/fts_search_ranked_or",
-        "e2e/fts_ranked_after_flush",
-    ]
-    .iter()
-    .any(|name| config.includes(name))
-    {
+    if config.includes_any(FTS_LIFECYCLE_SCENARIOS) {
         fts_lifecycle(config, sample, measurements).await?;
     }
-    if [
-        "app/doc_put_documents",
-        "app/fts_and_search",
-        "app/fts_or_search",
-        "app/fts_ranked_and_search",
-        "app/fts_ranked_or_search",
-    ]
-    .iter()
-    .any(|name| config.includes(name))
-    {
+    if config.includes_any(APP_FTS_SCENARIOS) {
         app_fts_workloads(config, sample, measurements).await?;
     }
-    if [1, 16, 64, 256].iter().any(|size| {
-        config.includes(&format!("e2e/batch_put_{size}"))
-            || config.includes(&format!("e2e/batch_mixed_{size}"))
-            || config.includes(&format!("app/batch_{size}"))
-    }) || config.includes("e2e/batch_sequential_checkpoint")
+    if BATCH_SCENARIOS
+        .iter()
+        .any(|(_, app, put, mixed)| config.includes_any(&[app, put, mixed]))
+        || config.includes("e2e/batch_sequential_checkpoint")
         || config.includes("app/sequential_set_checkpoint")
     {
         batch_workloads(config, sample, measurements).await?;
     }
     Ok(())
-}
-
-fn fts_documents(config: &BenchConfig) -> BenchResult<Vec<(DocumentId, Vec<u8>)>> {
-    Ok((0..config.records)
-        .map(|number| {
-            let id = DocumentId::new(format!("doc-{number:016x}"))?;
-            let text = if number == 0 {
-                format!("common shared rareterm payload-{number}")
-            } else if number + 1 == config.records && config.records > 1 {
-                format!("common shared deleteterm payload-{number}")
-            } else {
-                format!("common shared payload-{number}")
-            };
-            Ok((id, text.into_bytes()))
-        })
-        .collect::<Result<_, ceredb::error::DBError>>()?)
 }
 
 async fn fts_lifecycle(
@@ -127,103 +111,78 @@ async fn fts_lifecycle(
     settings.max_level0_files = 1;
     let engine = KV2::open(directory.path(), settings.clone()).await?;
     let mut index = FtsIndex::open(engine).await?;
-    let documents = fts_documents(config)?;
-    let replacement = (config.records > 2)
-        .then(|| (documents[1].0.clone(), b"common revised payload-1".to_vec()));
-    let deleted = (config.records > 1).then(|| documents.last().unwrap().0.clone());
-    let live_documents: Vec<_> = documents
-        .iter()
-        .filter(|(id, _)| deleted.as_ref() != Some(id))
-        .map(|(id, document)| {
-            replacement
-                .as_ref()
-                .filter(|(replace_id, _)| replace_id == id)
-                .cloned()
-                .unwrap_or_else(|| (id.clone(), document.clone()))
-        })
-        .collect();
+    let corpus = FtsCorpus::build(config)?;
 
+    let started = Instant::now();
+    let (mutations, bytes) = corpus.apply_to(&mut index).await?;
+    let elapsed = started.elapsed();
     if config.includes("e2e/fts_index_put") {
-        let started = Instant::now();
-        for (id, document) in &documents {
-            index.put_document(id.clone(), document.clone()).await?;
-        }
-        if let Some((id, document)) = &replacement {
-            index.put_document(id.clone(), document.clone()).await?;
-        }
-        if let Some(id) = &deleted {
-            index.delete_document(id).await?;
-        }
-        let elapsed = started.elapsed();
-        verify_fts_documents(&index, &live_documents).await?;
-        if let Some(id) = &deleted {
-            if index.get_document(id).await?.is_some() {
-                return Err("FTS delete left the document readable".into());
-            }
-        }
-        record(
+        verify_fts_documents(&index, &corpus.live_documents).await?;
+        verify_deleted_absent(&index, &corpus.deleted, "FTS delete left the document readable")
+            .await?;
+        record_with_disk(
             config,
             measurements,
-            Measurement::new(
-                "e2e/fts_index_put",
-                sample,
-                config.records + u64::from(replacement.is_some()) + u64::from(deleted.is_some()),
-                documents
-                    .iter()
-                    .map(|(_, document)| document.len() as u64)
-                    .sum::<u64>()
-                    + replacement
-                        .as_ref()
-                        .map_or(0, |(_, document)| document.len() as u64),
-                elapsed,
-            ),
+            Measurement::new("e2e/fts_index_put", sample, mutations, bytes, elapsed),
             directory.path(),
         )?;
-    } else {
-        for (id, document) in &documents {
-            index.put_document(id.clone(), document.clone()).await?;
-        }
-        if let Some((id, document)) = &replacement {
-            index.put_document(id.clone(), document.clone()).await?;
-        }
-        if let Some(id) = &deleted {
-            index.delete_document(id).await?;
-        }
     }
 
-    let persisted = index.into_inner();
-    drop(persisted);
+    drop(index.into_inner());
     let started = Instant::now();
     let engine = KV2::open(directory.path(), settings.clone()).await?;
     let elapsed = started.elapsed();
     let index = FtsIndex::open(engine).await?;
-    verify_fts_documents(&index, &live_documents).await?;
-    if let Some(id) = &deleted {
-        if index.get_document(id).await?.is_some() {
-            return Err("reopened FTS index retained a deleted document".into());
-        }
-    }
+    verify_fts_documents(&index, &corpus.live_documents).await?;
+    verify_deleted_absent(
+        &index,
+        &corpus.deleted,
+        "reopened FTS index retained a deleted document",
+    )
+    .await?;
     verify_fts_postings(&index).await?;
-    if config.includes("e2e/fts_reopen_before_flush") {
-        record(
-            config,
-            measurements,
-            Measurement::new("e2e/fts_reopen_before_flush", sample, 1, 0, elapsed),
-            directory.path(),
-        )?;
-    }
-    bench_fts_queries(&index, config, sample, measurements).await?;
+    record_with_disk(
+        config,
+        measurements,
+        Measurement::new("e2e/fts_reopen_before_flush", sample, 1, 0, elapsed),
+        directory.path(),
+    )?;
+    let limit = (config.records.saturating_sub(u64::from(config.records > 1)) as usize).min(1000);
+    bench_fts_query_suite(
+        &index,
+        config,
+        sample,
+        measurements,
+        limit,
+        [
+            "e2e/fts_search_common",
+            "e2e/fts_search_rare",
+            "e2e/fts_search_missing",
+            "e2e/fts_search_and",
+            "e2e/fts_search_or",
+        ],
+        [
+            "e2e/fts_search_ranked_common",
+            "e2e/fts_search_ranked_rare",
+            "e2e/fts_search_ranked_missing",
+            "e2e/fts_search_ranked_and",
+            "e2e/fts_search_ranked_or",
+        ],
+        false,
+        None,
+    )
+    .await?;
 
-    if config.includes("e2e/fts_reopen_after_flush")
-        || config.includes("e2e/fts_search_after_flush")
-        || config.includes("e2e/fts_ranked_after_flush")
-    {
+    if config.includes_any(&[
+        "e2e/fts_reopen_after_flush",
+        "e2e/fts_search_after_flush",
+        "e2e/fts_ranked_after_flush",
+    ]) {
         let mut checkpoint_settings = storage_config(config, config.flush_bytes);
         checkpoint_settings.max_level0_files = 1;
-        let engine = index.into_inner();
-        drop(engine);
+        drop(index.into_inner());
         let mut engine = KV2::open(directory.path(), checkpoint_settings.clone()).await?;
-        for (id, document) in &documents {
+        for (id, document) in &corpus.documents {
             engine
                 .put(
                     format!("fts-bench-padding-{}", id.as_str()).into_bytes(),
@@ -233,25 +192,25 @@ async fn fts_lifecycle(
         }
         engine.shutdown().await?;
         let registered_sstable_count = registered_sstable_count(directory.path()).await?;
-        if registered_sstable_count == 0 {
-            return Err("FTS checkpoint workload produced no manifest-registered SSTable; increase --records or lower --flush-bytes".into());
-        }
+        require(
+            registered_sstable_count > 0,
+            "FTS checkpoint workload produced no manifest-registered SSTable; increase --records or lower --flush-bytes",
+        )?;
         drop(engine);
         let started = Instant::now();
         let engine = KV2::open(directory.path(), checkpoint_settings).await?;
         let elapsed = started.elapsed();
         let index = FtsIndex::open(engine).await?;
-        verify_fts_documents(&index, &live_documents).await?;
-        if let Some(id) = &deleted {
-            if index.get_document(id).await?.is_some() {
-                return Err("reopened FTS index retained a deleted document".into());
-            }
-        }
+        verify_fts_documents(&index, &corpus.live_documents).await?;
+        verify_deleted_absent(
+            &index,
+            &corpus.deleted,
+            "reopened FTS index retained a deleted document",
+        )
+        .await?;
         verify_fts_postings(&index).await?;
-        verify_fts_queries(&index, config).await?;
+        verify_fts_queries(&index, limit).await?;
         if config.includes("e2e/fts_search_after_flush") {
-            let limit =
-                (config.records.saturating_sub(u64::from(config.records > 1)) as usize).min(1000);
             let started = Instant::now();
             let hits = index
                 .search(
@@ -259,21 +218,17 @@ async fn fts_lifecycle(
                     limit,
                 )
                 .await?;
-            let elapsed = started.elapsed();
-            if hits.len() != limit
-                || hits
-                    .windows(2)
-                    .any(|pair| pair[0].id.as_str() >= pair[1].id.as_str())
-                || hits
-                    .first()
-                    .is_none_or(|hit| hit.id.as_str() != "doc-0000000000000000")
-            {
-                return Err("FTS OR search after flush returned incorrect results".into());
-            }
-            record(
+            let search_elapsed = started.elapsed();
+            verify_fts_search_hits(
+                &hits,
+                limit,
+                true,
+                "FTS OR search after flush returned incorrect results",
+            )?;
+            record_with_disk(
                 config,
                 measurements,
-                Measurement::new("e2e/fts_search_after_flush", sample, 1, 0, elapsed)
+                Measurement::new("e2e/fts_search_after_flush", sample, 1, 0, search_elapsed)
                     .with_registered_sstable_count(registered_sstable_count),
                 directory.path(),
             )?;
@@ -287,34 +242,43 @@ async fn fts_lifecycle(
                     Bm25Config::default(),
                 )
                 .await?;
-            let elapsed = started.elapsed();
-            if hits.len() != live_documents.len().min(100)
-                || hits
-                    .first()
-                    .is_none_or(|hit| hit.id.as_str() != "doc-0000000000000000")
-                || hits
-                    .iter()
-                    .any(|hit| !hit.score.is_finite() || hit.score <= 0.0)
-            {
-                return Err("ranked FTS search after flush returned incorrect results".into());
-            }
-            record(
+            let ranked_elapsed = started.elapsed();
+            verify_fts_ranked_hits(
+                &hits,
+                corpus.live_documents.len().min(100),
+                "ranked FTS search after flush returned incorrect results",
+            )?;
+            require(
+                hits.first()
+                    .is_some_and(|hit| hit.id.as_str() == "doc-0000000000000000"),
+                "ranked FTS search after flush returned incorrect results",
+            )?;
+            record_with_disk(
                 config,
                 measurements,
-                Measurement::new("e2e/fts_ranked_after_flush", sample, 1, 0, elapsed)
+                Measurement::new("e2e/fts_ranked_after_flush", sample, 1, 0, ranked_elapsed)
                     .with_registered_sstable_count(registered_sstable_count),
                 directory.path(),
             )?;
         }
-        if config.includes("e2e/fts_reopen_after_flush") {
-            record(
-                config,
-                measurements,
-                Measurement::new("e2e/fts_reopen_after_flush", sample, 1, 0, elapsed)
-                    .with_registered_sstable_count(registered_sstable_count),
-                directory.path(),
-            )?;
-        }
+        record_with_disk(
+            config,
+            measurements,
+            Measurement::new("e2e/fts_reopen_after_flush", sample, 1, 0, elapsed)
+                .with_registered_sstable_count(registered_sstable_count),
+            directory.path(),
+        )?;
+    }
+    Ok(())
+}
+
+async fn verify_deleted_absent<E: AsyncKVEngine>(
+    index: &FtsIndex<E>,
+    deleted: &Option<DocumentId>,
+    message: &str,
+) -> BenchResult<()> {
+    if let Some(id) = deleted {
+        require(index.get_document(id).await?.is_none(), message)?;
     }
     Ok(())
 }
@@ -343,9 +307,10 @@ async fn app_fts_workloads(
     let directory = config.temporary_directory()?;
     let engine = KV2::open(directory.path(), storage_config(config, u64::MAX)).await?;
     let mut index = FtsIndex::open(engine).await?;
-    let documents = fts_documents(config)?;
+    let documents = fts_documents(config, true)?;
+    let mut seeded = config.includes("app/doc_put_documents");
 
-    if config.includes("app/doc_put_documents") {
+    if seeded {
         let started = Instant::now();
         for (id, document) in &documents {
             let command = format!(
@@ -353,15 +318,15 @@ async fn app_fts_workloads(
                 id.as_str(),
                 String::from_utf8_lossy(document)
             );
-            let parsed = parse_command(&command)
-                .map_err(|error| format!("benchmark generated invalid DOC PUT: {error:?}"))?;
-            if execute_command_async(&mut index, parsed).await? != Response::Ok {
-                return Err("DOC PUT returned a non-OK response".into());
-            }
+            let parsed = parse_bench_command(&command, "DOC PUT")?;
+            require(
+                execute_command_async(&mut index, parsed).await? == Response::Ok,
+                "DOC PUT returned a non-OK response",
+            )?;
         }
         let elapsed = started.elapsed();
         verify_fts_documents(&index, &documents).await?;
-        record(
+        record_with_disk(
             config,
             measurements,
             Measurement::new(
@@ -378,47 +343,31 @@ async fn app_fts_workloads(
         )?;
     }
 
-    for (scenario, command_text, expected_id) in [
-        (
-            "app/fts_and_search",
-            "FTS AND common rareterm",
-            Some("doc-0000000000000000"),
-        ),
+    for (scenario, command_text, expected_count) in [
+        ("app/fts_and_search", "FTS AND common rareterm", 1),
         (
             "app/fts_or_search",
             "FTS OR common rareterm",
-            Some("doc-0000000000000000"),
+            (config.records as usize).min(100),
         ),
     ] {
         if !config.includes(scenario) {
             continue;
         }
-        if !config.includes("app/doc_put_documents") {
-            for (id, document) in &documents {
-                index.put_document(id.clone(), document.clone()).await?;
-            }
-        }
+        ensure_docs_seeded(&mut index, &documents, &mut seeded).await?;
         let started = Instant::now();
-        let command = parse_command(command_text)
-            .map_err(|error| format!("benchmark generated invalid FTS command: {error:?}"))?;
+        let command = parse_bench_command(command_text, "FTS command")?;
         let response = execute_command_async(&mut index, command).await?;
         let elapsed = started.elapsed();
         let Response::SearchResults(hits) = response else {
             return Err(format!("{scenario} returned a non-search response").into());
         };
-        let expected_count = if scenario.ends_with("and_search") {
-            1
-        } else {
-            (config.records as usize).min(100)
-        };
-        if hits.len() != expected_count
-            || hits
-                .windows(2)
-                .any(|pair| pair[0].id.as_str() >= pair[1].id.as_str())
-            || hits.first().map(|hit| hit.id.as_str()) != expected_id
-        {
-            return Err(format!("{scenario} returned incorrect results").into());
-        }
+        verify_fts_search_hits(
+            &hits,
+            expected_count,
+            true,
+            &format!("{scenario} returned incorrect results"),
+        )?;
         measurements.push(Measurement::new(scenario, sample, 1, 0, elapsed));
     }
     for (scenario, command_text, expected_count) in [
@@ -436,236 +385,93 @@ async fn app_fts_workloads(
         if !config.includes(scenario) {
             continue;
         }
-        if !config.includes("app/doc_put_documents") {
-            for (id, document) in &documents {
-                index.put_document(id.clone(), document.clone()).await?;
-            }
-        }
+        ensure_docs_seeded(&mut index, &documents, &mut seeded).await?;
         let started = Instant::now();
-        let command = parse_command(command_text).map_err(|error| {
-            format!("benchmark generated invalid ranked FTS command: {error:?}")
-        })?;
+        let command = parse_bench_command(command_text, "ranked FTS command")?;
         let response = execute_command_async(&mut index, command).await?;
         let elapsed = started.elapsed();
         let Response::RankedSearchResults(hits) = response else {
             return Err(format!("{scenario} returned a non-ranked-search response").into());
         };
-        if hits.len() != expected_count
-            || hits
-                .iter()
-                .any(|hit| !hit.score.is_finite() || hit.score <= 0.0)
-            || hits.windows(2).any(|pair| {
-                pair[0].score < pair[1].score
-                    || (pair[0].score == pair[1].score
-                        && pair[0].id.as_str() >= pair[1].id.as_str())
-            })
-        {
-            return Err(format!("{scenario} returned incorrect ranked results").into());
-        }
-        let repeat_command = parse_command(command_text).map_err(|error| {
-            format!("benchmark generated invalid ranked FTS command: {error:?}")
-        })?;
-        let repeat_response = execute_command_async(&mut index, repeat_command).await?;
-        let Response::RankedSearchResults(repeated) = repeat_response else {
+        verify_fts_ranked_hits(
+            &hits,
+            expected_count,
+            &format!("{scenario} returned incorrect ranked results"),
+        )?;
+        let repeat_command = parse_bench_command(command_text, "ranked FTS command")?;
+        let Response::RankedSearchResults(repeated) =
+            execute_command_async(&mut index, repeat_command).await?
+        else {
             return Err(format!("{scenario} repeat returned a non-ranked response").into());
         };
-        if hits != repeated {
-            return Err(format!("{scenario} returned nondeterministic ranked results").into());
-        }
+        require(
+            hits == repeated,
+            &format!("{scenario} returned nondeterministic ranked results"),
+        )?;
         measurements.push(Measurement::new(scenario, sample, 1, 0, elapsed));
     }
     Ok(())
 }
 
-async fn verify_fts_documents<E: AsyncKVEngine>(
-    index: &FtsIndex<E>,
-    expected: &[(DocumentId, Vec<u8>)],
+async fn ensure_docs_seeded<E: AsyncKVEngine>(
+    index: &mut FtsIndex<E>,
+    documents: &[(DocumentId, Vec<u8>)],
+    seeded: &mut bool,
 ) -> BenchResult<()> {
-    for (id, document) in expected {
-        if index.get_document(id).await?.as_ref() != Some(document) {
-            return Err(format!("FTS document mismatch for {}", id.as_str()).into());
+    if !*seeded {
+        for (id, document) in documents {
+            index.put_document(id.clone(), document.clone()).await?;
         }
+        *seeded = true;
     }
     Ok(())
 }
 
 async fn verify_fts_queries<E: AsyncKVEngine>(
     index: &FtsIndex<E>,
-    config: &BenchConfig,
+    result_limit: usize,
 ) -> BenchResult<()> {
-    let result_limit =
-        (config.records.saturating_sub(u64::from(config.records > 1)) as usize).min(1000);
-    let common = index
-        .search(FtsQuery::And(vec!["common".into()]), result_limit)
-        .await?;
-    if common.len() != result_limit
-        || common
-            .windows(2)
-            .any(|pair| pair[0].id.as_str() >= pair[1].id.as_str())
-        || common
-            .first()
-            .is_none_or(|hit| hit.id.as_str() != "doc-0000000000000000")
-    {
-        return Err("FTS common-term search returned incorrect count or ordering".into());
-    }
-    let rare = index
-        .search(FtsQuery::And(vec!["rareterm".into()]), 10)
-        .await?;
-    if rare.len() != 1 || rare[0].id.as_str() != "doc-0000000000000000" {
-        return Err("FTS rare-term search returned incorrect hits".into());
-    }
-    let missing = index
-        .search(FtsQuery::And(vec!["notindexed".into()]), 10)
-        .await?;
-    if !missing.is_empty() {
-        return Err("FTS missing-term search returned hits".into());
-    }
-    let and_hits = index
-        .search(FtsQuery::And(vec!["common".into(), "rareterm".into()]), 10)
-        .await?;
-    if and_hits.len() != 1 || and_hits[0].id.as_str() != "doc-0000000000000000" {
-        return Err("FTS AND search returned incorrect hits".into());
-    }
-    let or_hits = index
-        .search(
+    for (query, limit, expected_count, require_first, message) in [
+        (
+            FtsQuery::And(vec!["common".into()]),
+            result_limit,
+            result_limit,
+            true,
+            "FTS common-term search returned incorrect count or ordering",
+        ),
+        (
+            FtsQuery::And(vec!["rareterm".into()]),
+            10,
+            1,
+            true,
+            "FTS rare-term search returned incorrect hits",
+        ),
+        (
+            FtsQuery::And(vec!["notindexed".into()]),
+            10,
+            0,
+            false,
+            "FTS missing-term search returned hits",
+        ),
+        (
+            FtsQuery::And(vec!["common".into(), "rareterm".into()]),
+            10,
+            1,
+            true,
+            "FTS AND search returned incorrect hits",
+        ),
+        (
             FtsQuery::Or(vec!["common".into(), "rareterm".into()]),
             result_limit,
-        )
-        .await?;
-    if or_hits.len() != result_limit
-        || or_hits
-            .windows(2)
-            .any(|pair| pair[0].id.as_str() >= pair[1].id.as_str())
-        || or_hits
-            .first()
-            .is_none_or(|hit| hit.id.as_str() != "doc-0000000000000000")
-    {
-        return Err("FTS OR search returned incorrect count or ordering".into());
-    }
-    verify_fts_postings(index).await?;
-    Ok(())
-}
-
-async fn verify_fts_postings<E: AsyncKVEngine>(index: &FtsIndex<E>) -> BenchResult<()> {
-    if !index
-        .search(FtsQuery::And(vec!["revised".into(), "rareterm".into()]), 10)
-        .await?
-        .is_empty()
-    {
-        return Err("FTS overwrite retained a stale posting".into());
-    }
-    if !index
-        .search(FtsQuery::And(vec!["deleteterm".into()]), 10)
-        .await?
-        .is_empty()
-    {
-        return Err("FTS delete retained a posting".into());
-    }
-    Ok(())
-}
-
-async fn bench_fts_queries<E: AsyncKVEngine>(
-    index: &FtsIndex<E>,
-    config: &BenchConfig,
-    sample: usize,
-    measurements: &mut Vec<Measurement>,
-) -> BenchResult<()> {
-    let limit = (config.records.saturating_sub(u64::from(config.records > 1)) as usize).min(1000);
-    for (scenario, query, expected_count) in [
-        (
-            "e2e/fts_search_common",
-            FtsQuery::And(vec!["common".into()]),
-            limit,
-        ),
-        (
-            "e2e/fts_search_rare",
-            FtsQuery::And(vec!["rareterm".into()]),
-            1,
-        ),
-        (
-            "e2e/fts_search_missing",
-            FtsQuery::And(vec!["notindexed".into()]),
-            0,
-        ),
-        (
-            "e2e/fts_search_and",
-            FtsQuery::And(vec!["common".into(), "rareterm".into()]),
-            1,
-        ),
-        (
-            "e2e/fts_search_or",
-            FtsQuery::Or(vec!["common".into(), "rareterm".into()]),
-            limit,
+            result_limit,
+            true,
+            "FTS OR search returned incorrect count or ordering",
         ),
     ] {
-        if !config.includes(scenario) {
-            continue;
-        }
-        let started = Instant::now();
-        let hits = index.search(query, limit.max(1)).await?;
-        let elapsed = started.elapsed();
-        if hits.len() != expected_count
-            || hits
-                .windows(2)
-                .any(|pair| pair[0].id.as_str() >= pair[1].id.as_str())
-            || hits
-                .first()
-                .is_some_and(|hit| hit.id.as_str() != "doc-0000000000000000")
-        {
-            return Err(format!("{scenario} returned incorrect hit count or ordering").into());
-        }
-        measurements.push(Measurement::new(scenario, sample, 1, 0, elapsed));
+        let hits = index.search(query, limit).await?;
+        verify_fts_search_hits(&hits, expected_count, require_first, message)?;
     }
-    for (scenario, query, expected_count) in [
-        (
-            "e2e/fts_search_ranked_common",
-            FtsQuery::And(vec!["common".into()]),
-            limit,
-        ),
-        (
-            "e2e/fts_search_ranked_rare",
-            FtsQuery::And(vec!["rareterm".into()]),
-            1,
-        ),
-        (
-            "e2e/fts_search_ranked_missing",
-            FtsQuery::And(vec!["notindexed".into()]),
-            0,
-        ),
-        (
-            "e2e/fts_search_ranked_and",
-            FtsQuery::And(vec!["common".into(), "rareterm".into()]),
-            1,
-        ),
-        (
-            "e2e/fts_search_ranked_or",
-            FtsQuery::Or(vec!["common".into(), "rareterm".into()]),
-            limit,
-        ),
-    ] {
-        if !config.includes(scenario) {
-            continue;
-        }
-        let started = Instant::now();
-        let hits = index
-            .search_ranked(query, limit.max(1), Bm25Config::default())
-            .await?;
-        let elapsed = started.elapsed();
-        if hits.len() != expected_count
-            || hits.windows(2).any(|pair| {
-                pair[0].score < pair[1].score
-                    || (pair[0].score == pair[1].score
-                        && pair[0].id.as_str() >= pair[1].id.as_str())
-            })
-            || hits
-                .iter()
-                .any(|hit| !hit.score.is_finite() || hit.score <= 0.0)
-        {
-            return Err(format!("{scenario} returned incorrect ranked results").into());
-        }
-        measurements.push(Measurement::new(scenario, sample, 1, 0, elapsed));
-    }
-    Ok(())
+    verify_fts_postings(index).await
 }
 
 async fn batch_workloads(
@@ -684,14 +490,12 @@ async fn batch_workloads(
             engine.put(key, value).await?;
         }
         let elapsed = started.elapsed();
-        if DiskUsage::inspect(directory.path())?.sstable_bytes == 0 {
-            return Err("sequential batch baseline produced no automatic checkpoint; increase --records or lower --flush-bytes".into());
-        }
-        verify(&engine, &expected, false).await?;
-        drop(engine);
-        let reopened = KV2::open(directory.path(), settings).await?;
-        verify(&reopened, &expected, false).await?;
-        record(
+        require_sstable_bytes(
+            directory.path(),
+            "sequential batch baseline produced no automatic checkpoint; increase --records or lower --flush-bytes",
+        )?;
+        verify_and_reopen(&mut engine, directory.path(), &settings, &expected).await?;
+        record_with_disk(
             config,
             measurements,
             Measurement::new(
@@ -704,25 +508,12 @@ async fn batch_workloads(
             directory.path(),
         )?;
     }
-    for batch_size in [1u64, 16, 64, 256] {
-        let app_scenario = match batch_size {
-            1 => "app/batch_1",
-            16 => "app/batch_16",
-            64 => "app/batch_64",
-            _ => "app/batch_256",
-        };
+    for &(batch_size, app_scenario, put_scenario, mixed_scenario) in BATCH_SCENARIOS {
         if config.includes(app_scenario) {
             let directory = config.temporary_directory()?;
-            let mut engine =
-                KV2::open(directory.path(), storage_config(config, config.flush_bytes)).await?;
-            let expected: Entries = (0..config.records)
-                .map(|index| {
-                    (
-                        format!("key-{index:016x}").into_bytes(),
-                        format!("value-{index}").into_bytes(),
-                    )
-                })
-                .collect();
+            let settings = storage_config(config, config.flush_bytes);
+            let mut engine = KV2::open(directory.path(), settings.clone()).await?;
+            let expected = app_sequential_entries(config.records);
             let lines: Vec<String> = (0..config.records)
                 .step_by(batch_size as usize)
                 .map(|start| {
@@ -736,47 +527,29 @@ async fn batch_workloads(
                 .collect();
             let started = Instant::now();
             for line in lines {
-                let command = parse_command(&line).map_err(|error| {
-                    format!("benchmark generated invalid batch command: {error:?}")
-                })?;
+                let command = parse_bench_command(&line, "batch command")?;
                 execute_command_async(&mut engine, command).await?;
             }
             let elapsed = started.elapsed();
-            if DiskUsage::inspect(directory.path())?.sstable_bytes == 0 {
-                return Err("batch workload produced no automatic checkpoint; increase --records or lower --flush-bytes".into());
-            }
-            verify(&engine, &expected, false).await?;
-            drop(engine);
-            let reopened =
-                KV2::open(directory.path(), storage_config(config, config.flush_bytes)).await?;
-            verify(&reopened, &expected, false).await?;
-            let logical_bytes = expected
-                .iter()
-                .map(|(key, value)| (key.len() + value.len()) as u64)
-                .sum();
-            record(
+            require_sstable_bytes(
+                directory.path(),
+                "batch workload produced no automatic checkpoint; increase --records or lower --flush-bytes",
+            )?;
+            verify_and_reopen(&mut engine, directory.path(), &settings, &expected).await?;
+            record_with_disk(
                 config,
                 measurements,
-                Measurement::new(app_scenario, sample, config.records, logical_bytes, elapsed),
+                Measurement::new(
+                    app_scenario,
+                    sample,
+                    config.records,
+                    entries_bytes(&expected),
+                    elapsed,
+                ),
                 directory.path(),
             )?;
         }
-        for mixed in [false, true] {
-            let scenario = if mixed {
-                match batch_size {
-                    1 => "e2e/batch_mixed_1",
-                    16 => "e2e/batch_mixed_16",
-                    64 => "e2e/batch_mixed_64",
-                    _ => "e2e/batch_mixed_256",
-                }
-            } else {
-                match batch_size {
-                    1 => "e2e/batch_put_1",
-                    16 => "e2e/batch_put_16",
-                    64 => "e2e/batch_put_64",
-                    _ => "e2e/batch_put_256",
-                }
-            };
+        for (mixed, scenario) in [(false, put_scenario), (true, mixed_scenario)] {
             if !config.includes(scenario) {
                 continue;
             }
@@ -794,16 +567,11 @@ async fn batch_workloads(
                     operations.push(BatchOperation::Delete {
                         key: config.key(index),
                     });
-                    operations.push(BatchOperation::Put {
-                        key: config.key(index),
-                        value: config.value(index),
-                    });
-                } else {
-                    operations.push(BatchOperation::Put {
-                        key: config.key(index),
-                        value: config.value(index),
-                    });
                 }
+                operations.push(BatchOperation::Put {
+                    key: config.key(index),
+                    value: config.value(index),
+                });
             }
             let batches: Vec<Vec<BatchOperation>> = operations
                 .chunks(batch_size as usize)
@@ -814,25 +582,20 @@ async fn batch_workloads(
                 engine.write_batch(operations).await?;
             }
             let elapsed = started.elapsed();
-            if DiskUsage::inspect(directory.path())?.sstable_bytes == 0 {
-                return Err("batch workload produced no automatic checkpoint; increase --records or lower --flush-bytes".into());
-            }
-            verify(&engine, &expected, false).await?;
-            drop(engine);
-            let reopened = KV2::open(directory.path(), settings).await?;
-            verify(&reopened, &expected, false).await?;
-            let mutations = if mixed {
-                config.records + 2 * (config.records / 2 + config.records % 2)
-            } else {
-                config.records
-            };
+            require_sstable_bytes(
+                directory.path(),
+                "batch workload produced no automatic checkpoint; increase --records or lower --flush-bytes",
+            )?;
+            verify_and_reopen(&mut engine, directory.path(), &settings, &expected).await?;
+            let even_count = config.records / 2 + config.records % 2;
+            let mutations = config.records + if mixed { 2 * even_count } else { 0 };
             let logical_bytes = config.logical_bytes()
                 + if mixed {
-                    (config.records / 2 + config.records % 2) * (40 + config.value_bytes)
+                    even_count * (40 + config.value_bytes)
                 } else {
                     0
                 };
-            record(
+            record_with_disk(
                 config,
                 measurements,
                 Measurement::new(scenario, sample, mutations, logical_bytes, elapsed),
@@ -841,6 +604,46 @@ async fn batch_workloads(
         }
     }
     Ok(())
+}
+
+fn parse_bench_command(
+    line: &str,
+    label: &str,
+) -> BenchResult<ceredb::command::Command> {
+    parse_command(line).map_err(|error| format!("benchmark generated invalid {label}: {error:?}").into())
+}
+
+fn require_sstable_bytes(path: &Path, message: &str) -> BenchResult<()> {
+    require(DiskUsage::inspect(path)?.sstable_bytes > 0, message)
+}
+
+fn app_sequential_entries(records: u64) -> Entries {
+    (0..records)
+        .map(|index| {
+            (
+                format!("key-{index:016x}").into_bytes(),
+                format!("value-{index}").into_bytes(),
+            )
+        })
+        .collect()
+}
+
+fn entries_bytes(entries: &Entries) -> u64 {
+    entries
+        .iter()
+        .map(|(key, value)| (key.len() + value.len()) as u64)
+        .sum()
+}
+
+async fn verify_and_reopen(
+    engine: &mut KV2,
+    path: &Path,
+    settings: &StorageConfig,
+    expected: &Entries,
+) -> BenchResult<()> {
+    verify(engine, expected, false).await?;
+    let reopened = KV2::open(path, settings.clone()).await?;
+    verify(&reopened, expected, false).await
 }
 
 fn storage_config(config: &BenchConfig, threshold: u64) -> StorageConfig {
@@ -859,18 +662,6 @@ fn entries(config: &BenchConfig, overwrite: bool) -> Entries {
             (config.key(index), config.value(value_index))
         })
         .collect()
-}
-
-fn record(
-    config: &BenchConfig,
-    measurements: &mut Vec<Measurement>,
-    measurement: Measurement,
-    path: &Path,
-) -> BenchResult<()> {
-    if config.includes(measurement.scenario) {
-        measurements.push(measurement.with_disk(DiskUsage::inspect(path)?));
-    }
-    Ok(())
 }
 
 async fn verify(engine: &KV2, expected: &Entries, deleted: bool) -> BenchResult<()> {
@@ -901,7 +692,7 @@ async fn baseline(
     if engine.get(&config.key(0)).await?.is_some() {
         return Err("fresh e2e database was not empty".into());
     }
-    record(
+    record_with_disk(
         config,
         measurements,
         Measurement::new("e2e/open_empty", sample, 1, 0, elapsed),
@@ -916,7 +707,7 @@ async fn baseline(
     }
     let elapsed = started.elapsed();
     verify(&engine, &expected, false).await?;
-    record(
+    record_with_disk(
         config,
         measurements,
         Measurement::new(
@@ -935,7 +726,7 @@ async fn baseline(
         engine = KV2::open(directory.path(), settings).await?;
         let elapsed = started.elapsed();
         verify(&engine, &expected, false).await?;
-        record(
+        record_with_disk(
             config,
             measurements,
             Measurement::new(
@@ -950,18 +741,8 @@ async fn baseline(
     }
 
     if config.includes("e2e/get_present_single_pass") {
-        let mut results = Vec::with_capacity(expected.len());
-        let started = Instant::now();
-        for (key, _) in &expected {
-            results.push(black_box(engine.get(key).await?));
-        }
-        let elapsed = started.elapsed();
-        for (index, (actual, (_, value))) in results.iter().zip(&expected).enumerate() {
-            if actual.as_deref() != Some(value) {
-                return Err(format!("e2e present read mismatch at {index}").into());
-            }
-        }
-        record(
+        let elapsed = timed_get_present(&engine, &expected, "e2e present read mismatch").await?;
+        record_with_disk(
             config,
             measurements,
             Measurement::new(
@@ -988,10 +769,11 @@ async fn baseline(
             results.push(black_box(engine.get(key).await?));
         }
         let elapsed = started.elapsed();
-        if results.iter().any(Option::is_some) {
-            return Err("e2e missing key unexpectedly present".into());
-        }
-        record(
+        require(
+            results.iter().all(Option::is_none),
+            "e2e missing key unexpectedly present",
+        )?;
+        record_with_disk(
             config,
             measurements,
             Measurement::new(
@@ -1005,14 +787,11 @@ async fn baseline(
         )?;
     }
 
-    let needs_mutations = [
+    if !config.includes_any(&[
         "e2e/overwrite_durable",
         "e2e/delete_durable",
         "e2e/range_scan",
-    ]
-    .iter()
-    .any(|name| config.includes(name));
-    if !needs_mutations {
+    ]) {
         return Ok(());
     }
     let expected = entries(config, true);
@@ -1023,7 +802,7 @@ async fn baseline(
     }
     let elapsed = started.elapsed();
     verify(&engine, &expected, false).await?;
-    record(
+    record_with_disk(
         config,
         measurements,
         Measurement::new(
@@ -1049,7 +828,7 @@ async fn baseline(
         }
         let elapsed = started.elapsed();
         verify(&engine, &expected, true).await?;
-        record(
+        record_with_disk(
             config,
             measurements,
             Measurement::new(
@@ -1078,10 +857,11 @@ async fn baseline(
         let started = Instant::now();
         let actual = black_box(engine.scan(range).await?);
         let elapsed = started.elapsed();
-        if actual != wanted {
-            return Err(format!("e2e range scan mismatch after overwrite/delete: range {lower}..{upper}, expected {} live entries, got {} entries", wanted.len(), actual.len()).into());
-        }
-        record(
+        require(
+            actual == wanted,
+            &format!("e2e range scan mismatch after overwrite/delete: range {lower}..{upper}, expected {} live entries, got {} entries", wanted.len(), actual.len()),
+        )?;
+        record_with_disk(
             config,
             measurements,
             Measurement::new("e2e/range_scan", sample, 1, logical_bytes, elapsed),
@@ -1089,6 +869,26 @@ async fn baseline(
         )?;
     }
     Ok(())
+}
+
+async fn timed_get_present(
+    engine: &KV2,
+    expected: &Entries,
+    label: &str,
+) -> BenchResult<std::time::Duration> {
+    let mut results = Vec::with_capacity(expected.len());
+    let started = Instant::now();
+    for (key, _) in expected {
+        results.push(black_box(engine.get(key).await?));
+    }
+    let elapsed = started.elapsed();
+    for (index, (actual, (_, value))) in results.iter().zip(expected).enumerate() {
+        require(
+            actual.as_deref() == Some(value),
+            &format!("{label} at {index}"),
+        )?;
+    }
+    Ok(elapsed)
 }
 
 async fn checkpoints(
@@ -1109,19 +909,18 @@ async fn checkpoints(
     let elapsed = started.elapsed();
     verify(&engine, &expected, false).await?;
     let after = DiskUsage::inspect(directory.path())?;
-    if after.sstable_bytes <= before.sstable_bytes {
-        return Err(
-            "automatic checkpoint produced no SSTable; increase --records or lower --flush-bytes"
-                .into(),
-        );
-    }
-    if after.wal_bytes == 0 {
-        return Err("automatic checkpoint unexpectedly retained no WAL bytes".into());
-    }
+    require(
+        after.sstable_bytes > before.sstable_bytes,
+        "automatic checkpoint produced no SSTable; increase --records or lower --flush-bytes",
+    )?;
+    require(
+        after.wal_bytes > 0,
+        "automatic checkpoint unexpectedly retained no WAL bytes",
+    )?;
     eprintln!(
         "e2e checkpoint sample={sample}: before={before:?}, after={after:?}; compaction disabled; page cache uncontrolled"
     );
-    record(
+    record_with_disk(
         config,
         measurements,
         Measurement::new(
@@ -1134,20 +933,9 @@ async fn checkpoints(
         directory.path(),
     )?;
     if config.includes("e2e/get_after_flush") {
-        let mut results = Vec::with_capacity(expected.len());
-        let started = Instant::now();
-        for (key, _) in &expected {
-            results.push(black_box(engine.get(key).await?));
-        }
-        let elapsed = started.elapsed();
-        if results
-            .iter()
-            .zip(&expected)
-            .any(|(actual, (_, value))| actual.as_deref() != Some(value))
-        {
-            return Err("e2e post-flush get verification failed".into());
-        }
-        record(
+        let elapsed =
+            timed_get_present(&engine, &expected, "e2e post-flush get verification failed").await?;
+        record_with_disk(
             config,
             measurements,
             Measurement::new(
@@ -1165,15 +953,15 @@ async fn checkpoints(
         let started = Instant::now();
         let actual = black_box(engine.scan(range).await?);
         let elapsed = started.elapsed();
-        if actual != expected {
-            return Err(format!(
+        require(
+            actual == expected,
+            &format!(
                 "e2e range scan after flush mismatch: expected {} entries, got {} entries",
                 expected.len(),
                 actual.len()
-            )
-            .into());
-        }
-        record(
+            ),
+        )?;
+        record_with_disk(
             config,
             measurements,
             Measurement::new(
@@ -1192,7 +980,7 @@ async fn checkpoints(
         engine = KV2::open(directory.path(), settings).await?;
         let elapsed = started.elapsed();
         verify(&engine, &expected, false).await?;
-        record(
+        record_with_disk(
             config,
             measurements,
             Measurement::new(
@@ -1311,14 +1099,7 @@ async fn checkpoint_mutations(
         let directory = config.temporary_directory()?;
         let settings = storage_config(config, config.flush_bytes);
         let mut engine = KV2::open(directory.path(), settings.clone()).await?;
-        let expected: Entries = (0..config.records)
-            .map(|index| {
-                (
-                    format!("key-{index:016x}").into_bytes(),
-                    format!("value-{index}").into_bytes(),
-                )
-            })
-            .collect();
+        let expected = app_sequential_entries(config.records);
         let commands: Vec<String> = expected
             .iter()
             .map(|(key, value)| {
@@ -1331,30 +1112,23 @@ async fn checkpoint_mutations(
             .collect();
         let started = Instant::now();
         for line in commands {
-            let command = parse_command(&line)
-                .map_err(|error| format!("benchmark generated invalid SET command: {error:?}"))?;
+            let command = parse_bench_command(&line, "SET command")?;
             execute_command_async(&mut engine, command).await?;
         }
         let elapsed = started.elapsed();
-        if DiskUsage::inspect(directory.path())?.sstable_bytes == 0 {
-            return Err("app sequential workload produced no automatic checkpoint; increase --records or lower --flush-bytes".into());
-        }
-        verify(&engine, &expected, false).await?;
-        drop(engine);
-        let reopened = KV2::open(directory.path(), settings).await?;
-        verify(&reopened, &expected, false).await?;
-        let logical_bytes = expected
-            .iter()
-            .map(|(key, value)| (key.len() + value.len()) as u64)
-            .sum();
-        record(
+        require_sstable_bytes(
+            directory.path(),
+            "app sequential workload produced no automatic checkpoint; increase --records or lower --flush-bytes",
+        )?;
+        verify_and_reopen(&mut engine, directory.path(), &settings, &expected).await?;
+        record_with_disk(
             config,
             measurements,
             Measurement::new(
                 "app/sequential_set_checkpoint",
                 sample,
                 config.records,
-                logical_bytes,
+                entries_bytes(&expected),
                 elapsed,
             ),
             directory.path(),
@@ -1367,12 +1141,10 @@ async fn checkpoint_mutations(
     for (key, value) in expected.clone() {
         engine.put(key, value).await?;
     }
-    if DiskUsage::inspect(directory.path())?.sstable_bytes == 0 {
-        return Err(
-            "mutation checkpoint produced no SSTable; increase --records or lower --flush-bytes"
-                .into(),
-        );
-    }
+    require_sstable_bytes(
+        directory.path(),
+        "mutation checkpoint produced no SSTable; increase --records or lower --flush-bytes",
+    )?;
     for index in (0..expected.len()).step_by(2) {
         engine.delete(expected[index].0.clone()).await?;
     }
@@ -1388,12 +1160,11 @@ async fn checkpoint_mutations(
         let started = Instant::now();
         let actual = black_box(engine.scan(range).await?);
         let elapsed = started.elapsed();
-        if actual != surviving {
-            return Err(
-                "post-flush scan resurrected deleted entries or lost surviving values".into(),
-            );
-        }
-        record(
+        require(
+            actual == surviving,
+            "post-flush scan resurrected deleted entries or lost surviving values",
+        )?;
+        record_with_disk(
             config,
             measurements,
             Measurement::new(
@@ -1417,10 +1188,11 @@ async fn checkpoint_mutations(
         let started = Instant::now();
         let actual = black_box(engine.scan(range).await?);
         let elapsed = started.elapsed();
-        if actual != expected {
-            return Err("post-flush scan lost reinserted values or returned older versions".into());
-        }
-        record(
+        require(
+            actual == expected,
+            "post-flush scan lost reinserted values or returned older versions",
+        )?;
+        record_with_disk(
             config,
             measurements,
             Measurement::new(
@@ -1435,13 +1207,13 @@ async fn checkpoint_mutations(
         drop(engine);
         let engine = KV2::open(directory.path(), settings).await?;
         verify(&engine, &expected, false).await?;
-        if engine
-            .scan(config.key(0)..config.key(config.records))
-            .await?
-            != expected
-        {
-            return Err("reopened mutation workload returned inconsistent scan results".into());
-        }
+        require(
+            engine
+                .scan(config.key(0)..config.key(config.records))
+                .await?
+                == expected,
+            "reopened mutation workload returned inconsistent scan results",
+        )?;
     }
     Ok(())
 }

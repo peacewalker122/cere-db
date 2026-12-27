@@ -181,13 +181,6 @@ fn cpu_model() -> Option<String> {
 }
 
 fn filesystem_type(path: &std::path::Path) -> Option<String> {
-    let output = Command::new("findmnt")
-        .args(["-n", "-o", "FSTYPE", "-T"])
-        .arg(path)
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    let target = path.to_str()?;
+    command_output("findmnt", &["-n", "-o", "FSTYPE", "-T", target])
 }

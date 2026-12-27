@@ -141,6 +141,29 @@ fn assert_cli_refused(root: &Path) {
     assert!(!String::from_utf8_lossy(&output.stdout).contains("CLI REPL"));
 }
 
+async fn create_markerless_experimental(root: &Path, clean_sstable: bool, remove_lock: bool) {
+    if clean_sstable {
+        create_experimental_sstable_fixture(root, b"key", b"value").await;
+    } else {
+        create_experimental_fixture(root, b"key", b"value").await;
+    }
+    fs::remove_file(root.join("EXPERIMENTAL-WAL-VALUES")).unwrap();
+    if remove_lock {
+        fs::remove_file(root.join("LOCK")).unwrap();
+    }
+}
+
+fn make_external_sentinel(bytes: &[u8]) -> (TempDir, PathBuf) {
+    let external = TempDir::new().unwrap();
+    let sentinel = external.path().join("sentinel");
+    fs::write(&sentinel, bytes).unwrap();
+    (external, sentinel)
+}
+
+fn first_dir_entry(dir: &Path) -> PathBuf {
+    fs::read_dir(dir).unwrap().next().unwrap().unwrap().path()
+}
+
 fn assert_refused_unchanged(root: &Path) {
     let before = snapshot_tree(root);
     assert_cli_refused(root);
@@ -236,9 +259,7 @@ async fn flushed_experimental_store_reopens_through_real_and_aliased_roots() {
 async fn noncanonical_wal_names_refuse_before_bootstrap_mutation() {
     for name in ["0.log", "+0.log", "000.log"] {
         let root = TempDir::new().unwrap();
-        create_experimental_fixture(root.path(), b"key", b"value").await;
-        fs::remove_file(root.path().join("EXPERIMENTAL-WAL-VALUES")).unwrap();
-        fs::remove_file(root.path().join("LOCK")).unwrap();
+        create_markerless_experimental(root.path(), false, true).await;
         let wal_dir = active_generation_dir(root.path()).join("wal");
         let original = wal_dir.join("00000000000000000000.log");
         let renamed = wal_dir.join(name);
@@ -317,11 +338,8 @@ async fn existing_experimental_database_reopens_through_new_cli_default() {
 #[tokio::test]
 async fn cli_rejects_marker_temp_symlink_without_changing_external_target() {
     let root = TempDir::new().unwrap();
-    let external = TempDir::new().unwrap();
-    let sentinel = external.path().join("sentinel");
-    fs::write(&sentinel, b"external sentinel bytes").unwrap();
-    create_experimental_fixture(root.path(), b"key", b"value").await;
-    fs::remove_file(root.path().join("EXPERIMENTAL-WAL-VALUES")).unwrap();
+    let (_external, sentinel) = make_external_sentinel(b"external sentinel bytes");
+    create_markerless_experimental(root.path(), false, false).await;
     symlink(&sentinel, root.path().join("EXPERIMENTAL-WAL-VALUES.tmp")).unwrap();
 
     let before = snapshot_tree(root.path());
@@ -348,9 +366,7 @@ async fn cli_rejects_unsafe_file_kinds_without_blocking_or_following_links() {
     assert_refused_unchanged(manifest_fifo_root.path());
 
     let index_temp_root = TempDir::new().unwrap();
-    let external_temp = TempDir::new().unwrap();
-    let temp_sentinel = external_temp.path().join("sentinel");
-    fs::write(&temp_sentinel, b"keep index temp target").unwrap();
+    let (_external_temp, temp_sentinel) = make_external_sentinel(b"keep index temp target");
     create_experimental_fixture(index_temp_root.path(), b"key", b"value").await;
     symlink(
         &temp_sentinel,
@@ -361,26 +377,16 @@ async fn cli_rejects_unsafe_file_kinds_without_blocking_or_following_links() {
     assert_eq!(fs::read(temp_sentinel).unwrap(), b"keep index temp target");
 
     let wal_link_root = TempDir::new().unwrap();
-    let external_wal = TempDir::new().unwrap();
-    let wal_sentinel = external_wal.path().join("sentinel");
-    fs::write(&wal_sentinel, b"keep WAL target").unwrap();
+    let (_external_wal, wal_sentinel) = make_external_sentinel(b"keep WAL target");
     create_experimental_fixture(wal_link_root.path(), b"key", b"value").await;
-    let wal_dir = active_generation_dir(wal_link_root.path()).join("wal");
-    let wal_segment = fs::read_dir(&wal_dir)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    let wal_segment = first_dir_entry(&active_generation_dir(wal_link_root.path()).join("wal"));
     fs::remove_file(&wal_segment).unwrap();
     symlink(&wal_sentinel, &wal_segment).unwrap();
     assert_refused_unchanged(wal_link_root.path());
     assert_eq!(fs::read(wal_sentinel).unwrap(), b"keep WAL target");
 
     let lock_root = TempDir::new().unwrap();
-    let external = TempDir::new().unwrap();
-    let sentinel = external.path().join("sentinel");
-    fs::write(&sentinel, b"keep lock target").unwrap();
+    let (_external, sentinel) = make_external_sentinel(b"keep lock target");
     create_experimental_fixture(lock_root.path(), b"key", b"value").await;
     fs::remove_file(lock_root.path().join("LOCK")).unwrap();
     symlink(&sentinel, lock_root.path().join("LOCK")).unwrap();
@@ -391,9 +397,7 @@ async fn cli_rejects_unsafe_file_kinds_without_blocking_or_following_links() {
 #[tokio::test]
 async fn direct_experimental_open_rejects_lock_symlink_without_following_it() {
     let root = TempDir::new().unwrap();
-    let external = TempDir::new().unwrap();
-    let sentinel = external.path().join("sentinel");
-    fs::write(&sentinel, b"keep direct-open target").unwrap();
+    let (_external, sentinel) = make_external_sentinel(b"keep direct-open target");
     create_experimental_fixture(root.path(), b"key", b"value").await;
     fs::remove_file(root.path().join("LOCK")).unwrap();
     symlink(&sentinel, root.path().join("LOCK")).unwrap();
@@ -419,15 +423,8 @@ async fn incomplete_current_bootstrap_recovers_without_falling_back_to_kv2() {
 #[tokio::test]
 async fn markerless_current_recovery_repairs_torn_wal_tail_after_preflight() {
     let root = TempDir::new().unwrap();
-    create_experimental_fixture(root.path(), b"key", b"value").await;
-    fs::remove_file(root.path().join("EXPERIMENTAL-WAL-VALUES")).unwrap();
-    let wal_dir = active_generation_dir(root.path()).join("wal");
-    let segment = fs::read_dir(&wal_dir)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    create_markerless_experimental(root.path(), false, false).await;
+    let segment = first_dir_entry(&active_generation_dir(root.path()).join("wal"));
     let original = fs::read(&segment).unwrap();
     let torn_tail = [0xf1, 0xe2, 0xd3];
     fs::OpenOptions::new()
@@ -451,9 +448,7 @@ async fn markerless_current_recovery_repairs_torn_wal_tail_after_preflight() {
 #[tokio::test]
 async fn incomplete_current_preflight_refuses_corruption_without_mutation() {
     let bad_manifest = TempDir::new().unwrap();
-    create_experimental_fixture(bad_manifest.path(), b"key", b"value").await;
-    fs::remove_file(bad_manifest.path().join("EXPERIMENTAL-WAL-VALUES")).unwrap();
-    fs::remove_file(bad_manifest.path().join("LOCK")).unwrap();
+    create_markerless_experimental(bad_manifest.path(), false, true).await;
     fs::write(
         active_generation_dir(bad_manifest.path()).join("index/MANIFEST"),
         b"\x01",
@@ -462,9 +457,7 @@ async fn incomplete_current_preflight_refuses_corruption_without_mutation() {
     assert_refused_unchanged(bad_manifest.path());
 
     let bad_index_marker = TempDir::new().unwrap();
-    create_experimental_fixture(bad_index_marker.path(), b"key", b"value").await;
-    fs::remove_file(bad_index_marker.path().join("EXPERIMENTAL-WAL-VALUES")).unwrap();
-    fs::remove_file(bad_index_marker.path().join("LOCK")).unwrap();
+    create_markerless_experimental(bad_index_marker.path(), false, true).await;
     fs::write(
         active_generation_dir(bad_index_marker.path()).join("index/EXPERIMENTAL-WAL-VALUES"),
         b"invalid marker",
@@ -473,9 +466,7 @@ async fn incomplete_current_preflight_refuses_corruption_without_mutation() {
     assert_refused_unchanged(bad_index_marker.path());
 
     let bad_current = TempDir::new().unwrap();
-    create_experimental_fixture(bad_current.path(), b"key", b"value").await;
-    fs::remove_file(bad_current.path().join("EXPERIMENTAL-WAL-VALUES")).unwrap();
-    fs::remove_file(bad_current.path().join("LOCK")).unwrap();
+    create_markerless_experimental(bad_current.path(), false, true).await;
     let current_path = bad_current.path().join("CURRENT");
     let mut current = fs::read(&current_path).unwrap();
     *current.last_mut().unwrap() ^= 1;
@@ -483,25 +474,16 @@ async fn incomplete_current_preflight_refuses_corruption_without_mutation() {
     assert_refused_unchanged(bad_current.path());
 
     let missing_sstable = TempDir::new().unwrap();
-    create_experimental_sstable_fixture(missing_sstable.path(), b"key", b"value").await;
-    fs::remove_file(missing_sstable.path().join("EXPERIMENTAL-WAL-VALUES")).unwrap();
-    fs::remove_file(missing_sstable.path().join("LOCK")).unwrap();
+    create_markerless_experimental(missing_sstable.path(), true, true).await;
     let sstable_dir = active_generation_dir(missing_sstable.path()).join("index/sstable/level-0");
-    let sstable = fs::read_dir(sstable_dir)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    fs::remove_file(sstable).unwrap();
+    fs::remove_file(first_dir_entry(&sstable_dir)).unwrap();
     assert_refused_unchanged(missing_sstable.path());
 }
 
 #[tokio::test]
 async fn regular_stale_temporary_artifacts_remain_recoverable() {
     let root = TempDir::new().unwrap();
-    create_experimental_fixture(root.path(), b"key", b"value").await;
-    fs::remove_file(root.path().join("EXPERIMENTAL-WAL-VALUES")).unwrap();
+    create_markerless_experimental(root.path(), false, false).await;
     fs::write(root.path().join("EXPERIMENTAL-WAL-VALUES.tmp"), b"stale").unwrap();
     fs::write(root.path().join("CURRENT.tmp"), b"stale").unwrap();
     fs::write(root.path().join("NEXT-GENERATION.tmp"), b"stale").unwrap();
@@ -520,29 +502,19 @@ async fn regular_stale_temporary_artifacts_remain_recoverable() {
 
 #[tokio::test]
 async fn ambiguous_unknown_and_unrecoverable_roots_refuse_without_mutation() {
-    let unknown = TempDir::new().unwrap();
-    fs::write(unknown.path().join("notes.txt"), b"keep me").unwrap();
-    assert_refused_unchanged(unknown.path());
-
-    let lock_only = TempDir::new().unwrap();
-    fs::write(lock_only.path().join("LOCK"), b"").unwrap();
-    assert_refused_unchanged(lock_only.path());
-
-    let temporary = TempDir::new().unwrap();
-    fs::write(temporary.path().join("CURRENT.tmp"), b"partial").unwrap();
-    assert_refused_unchanged(temporary.path());
-
-    let marker_only = TempDir::new().unwrap();
-    fs::write(
-        marker_only.path().join("EXPERIMENTAL-WAL-VALUES"),
-        b"partial",
-    )
-    .unwrap();
-    assert_refused_unchanged(marker_only.path());
+    for (file_name, bytes) in [
+        ("notes.txt", b"keep me".as_slice()),
+        ("LOCK", b"".as_slice()),
+        ("CURRENT.tmp", b"partial".as_slice()),
+        ("EXPERIMENTAL-WAL-VALUES", b"partial".as_slice()),
+    ] {
+        let root = TempDir::new().unwrap();
+        fs::write(root.path().join(file_name), bytes).unwrap();
+        assert_refused_unchanged(root.path());
+    }
 
     let unrecoverable = TempDir::new().unwrap();
-    create_experimental_fixture(unrecoverable.path(), b"key", b"value").await;
-    fs::remove_file(unrecoverable.path().join("EXPERIMENTAL-WAL-VALUES")).unwrap();
+    create_markerless_experimental(unrecoverable.path(), false, false).await;
     fs::remove_dir_all(unrecoverable.path().join("generations")).unwrap();
     assert_refused_unchanged(unrecoverable.path());
 

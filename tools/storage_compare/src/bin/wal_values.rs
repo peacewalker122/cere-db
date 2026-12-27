@@ -294,6 +294,40 @@ enum OpenStore {
     Rocks(DB),
 }
 
+impl CleanReport {
+    fn from_stats(stats: ceredb::CleanStats) -> Self {
+        Self {
+            old_generation: stats.old_generation,
+            new_generation: stats.new_generation,
+            live_records: stats.live_records,
+            live_logical_bytes: stats.live_logical_bytes,
+            copied_payload_bytes: stats.copied_payload_bytes,
+            copied_transactions: stats.copied_transactions,
+            index_sstables_written: stats.index_sstables_written,
+            total_root_bytes_before: stats.total_root_bytes_before,
+            observed_peak_bytes: stats.observed_peak_bytes,
+            total_root_bytes_after: stats.total_root_bytes_after,
+            deferred_cleanup_bytes: stats.deferred_cleanup_bytes,
+            write_pause_ns: elapsed_ns(stats.write_pause),
+            elapsed_ns: elapsed_ns(stats.elapsed),
+            observed_peak_basis: "sampled before CURRENT publication; not a continuous peak",
+        }
+    }
+}
+
+fn next_unique_path(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+    slot: &mut Option<PathBuf>,
+    flag: &str,
+) -> Result<()> {
+    ensure!(slot.is_none(), "{flag} may be given only once");
+    *slot = Some(PathBuf::from(
+        args.next()
+            .with_context(|| format!("{flag} requires a path"))?,
+    ));
+    Ok(())
+}
+
 fn main_args() -> Result<Option<Args>> {
     let mut args = env::args_os().skip(1);
     let mut data_dir = None;
@@ -304,18 +338,8 @@ fn main_args() -> Result<Option<Args>> {
         match argument.to_str().context("CLI flags must be valid UTF-8")? {
             "--help" | "-h" => return Ok(None),
             "--pilot" => pilot = true,
-            "--data-dir" => {
-                ensure!(data_dir.is_none(), "--data-dir may be given only once");
-                data_dir = Some(PathBuf::from(
-                    args.next().context("--data-dir requires a path")?,
-                ));
-            }
-            "--output" => {
-                ensure!(output.is_none(), "--output may be given only once");
-                output = Some(PathBuf::from(
-                    args.next().context("--output requires a path")?,
-                ));
-            }
+            "--data-dir" => next_unique_path(&mut args, &mut data_dir, "--data-dir")?,
+            "--output" => next_unique_path(&mut args, &mut output, "--output")?,
             other => anyhow::bail!("unknown argument {other:?}\n{USAGE}"),
         }
     }
@@ -428,17 +452,18 @@ async fn main() -> Result<()> {
 }
 
 fn benchmark_specs() -> Vec<CaseSpec> {
-    let mut specs = Vec::with_capacity(8);
-    for batch_size in [1, 16, 64, 256] {
-        specs.push(case_spec(1024, 256, batch_size));
-    }
-    for batch_size in [1, 64] {
-        specs.push(case_spec(512, 4 * 1024, batch_size));
-    }
-    for batch_size in [1, 16] {
-        specs.push(case_spec(64, 64 * 1024, batch_size));
-    }
-    specs
+    [
+        (1024, 256, &[1usize, 16, 64, 256][..]),
+        (512, 4 * 1024, &[1, 64][..]),
+        (64, 64 * 1024, &[1, 16][..]),
+    ]
+    .into_iter()
+    .flat_map(|(records, value_bytes, batches)| {
+        batches
+            .iter()
+            .map(move |&batch_size| case_spec(records, value_bytes, batch_size))
+    })
+    .collect()
 }
 
 fn pilot_specs() -> Vec<CaseSpec> {
@@ -730,26 +755,12 @@ async fn run_one_engine(
     sample_ordinal: usize,
     store_path: &Path,
 ) -> Result<ExecutionReport> {
-    let fresh_open_started = Instant::now();
-    let mut store = open_store(engine, store_path).await?;
-    let fresh_open_ns = elapsed_ns(fresh_open_started.elapsed());
-
-    let append_started = Instant::now();
-    write_appends(&mut store, workload, info.batch_size).await?;
-    let append_ns = elapsed_ns(append_started.elapsed());
-
-    let mutations_started = Instant::now();
-    write_mutations(&mut store, workload, info.batch_size).await?;
-    let mutations_ns = elapsed_ns(mutations_started.elapsed());
-
-    let barrier_started = Instant::now();
-    barrier(&store).await?;
-    let barrier_drain_ns = elapsed_ns(barrier_started.elapsed());
-
-    let close_started = Instant::now();
-    shutdown(&mut store).await?;
-    drop(store);
-    let close_ns = elapsed_ns(close_started.elapsed());
+    let (mut store, fresh_open_ns) = time_async_ns(open_store(engine, store_path)).await?;
+    let ((), append_ns) = time_async_ns(write_appends(&mut store, workload, info.batch_size)).await?;
+    let ((), mutations_ns) =
+        time_async_ns(write_mutations(&mut store, workload, info.batch_size)).await?;
+    let ((), barrier_drain_ns) = time_async_ns(barrier(&store)).await?;
+    let ((), close_ns) = time_async_ns(shutdown_and_drop(store)).await?;
 
     let natural_census = census(store_path)?;
     let closed_levels = if engine == Engine::RocksDb {
@@ -757,9 +768,7 @@ async fn run_one_engine(
     } else {
         Some(cere_manifest_levels(engine, store_path).await?)
     };
-    let reopen_started = Instant::now();
-    let mut reopened = open_store(engine, store_path).await?;
-    let reopen_uncleaned_ns = elapsed_ns(reopen_started.elapsed());
+    let (mut reopened, reopen_uncleaned_ns) = time_async_ns(open_store(engine, store_path)).await?;
     let levels = match (&reopened, closed_levels) {
         (OpenStore::Rocks(db), None) => rocks_level_counts(db)?,
         (_, Some(levels)) => levels,
@@ -788,37 +797,16 @@ async fn run_one_engine(
     let mut post_clean_reads = None;
 
     if let OpenStore::Experimental(experimental) = &mut reopened {
-        let clean_stats = experimental.clean().await?;
-        let clean_elapsed_ns = elapsed_ns(clean_stats.elapsed);
-        clean_report = Some(CleanReport {
-            old_generation: clean_stats.old_generation,
-            new_generation: clean_stats.new_generation,
-            live_records: clean_stats.live_records,
-            live_logical_bytes: clean_stats.live_logical_bytes,
-            copied_payload_bytes: clean_stats.copied_payload_bytes,
-            copied_transactions: clean_stats.copied_transactions,
-            index_sstables_written: clean_stats.index_sstables_written,
-            total_root_bytes_before: clean_stats.total_root_bytes_before,
-            observed_peak_bytes: clean_stats.observed_peak_bytes,
-            total_root_bytes_after: clean_stats.total_root_bytes_after,
-            deferred_cleanup_bytes: clean_stats.deferred_cleanup_bytes,
-            write_pause_ns: elapsed_ns(clean_stats.write_pause),
-            elapsed_ns: clean_elapsed_ns,
-            observed_peak_basis: "sampled before CURRENT publication; not a continuous peak",
-        });
-        let barrier_started = Instant::now();
-        barrier(&reopened).await?;
-        barrier_after_clean_ns = Some(elapsed_ns(barrier_started.elapsed()));
-        let close_started = Instant::now();
-        shutdown(&mut reopened).await?;
-        drop(reopened);
-        close_after_clean_ns = Some(elapsed_ns(close_started.elapsed()));
+        clean_report = Some(CleanReport::from_stats(experimental.clean().await?));
+        let ((), barrier_ns) = time_async_ns(barrier(&reopened)).await?;
+        barrier_after_clean_ns = Some(barrier_ns);
+        let ((), close_ns) = time_async_ns(shutdown_and_drop(reopened)).await?;
+        close_after_clean_ns = Some(close_ns);
 
         let post_clean_census = census(store_path)?;
         let post_clean_levels = cere_manifest_levels(engine, store_path).await?;
-        let reopen_started = Instant::now();
-        let post_clean = open_store(engine, store_path).await?;
-        reopen_post_clean_ns = Some(elapsed_ns(reopen_started.elapsed()));
+        let (post_clean, reopen_ns) = time_async_ns(open_store(engine, store_path)).await?;
+        reopen_post_clean_ns = Some(reopen_ns);
         post_clean_closed = Some(state_snapshot(
             post_clean_census,
             workload.live_logical_bytes,
@@ -827,13 +815,11 @@ async fn run_one_engine(
         ));
         verification_post_clean = Some(verify(&post_clean, workload).await?);
         post_clean_reads = Some(warm_reads(&post_clean, workload).await?);
-        let close_started = Instant::now();
-        shutdown_and_drop(post_clean).await?;
-        close_post_clean_verification_ns = Some(elapsed_ns(close_started.elapsed()));
+        let ((), close_ns) = time_async_ns(shutdown_and_drop(post_clean)).await?;
+        close_post_clean_verification_ns = Some(close_ns);
     } else {
-        let close_started = Instant::now();
-        shutdown_and_drop(reopened).await?;
-        close_after_verification_ns = Some(elapsed_ns(close_started.elapsed()));
+        let ((), close_ns) = time_async_ns(shutdown_and_drop(reopened)).await?;
+        close_after_verification_ns = Some(close_ns);
     }
 
     let mut timings = Timings {
@@ -1169,48 +1155,53 @@ fn rocks_scan(db: &DB, mode: IteratorMode, limit: usize) -> Result<Vec<(Vec<u8>,
         .map_err(Into::into)
 }
 
-async fn warm_reads(store: &OpenStore, workload: &Workload) -> Result<TimedWarmReads> {
-    let mut get_entries = 0;
-    let mut scan_entries = 0;
-    let get_started = Instant::now();
-    match store {
-        OpenStore::Kv2(engine) => {
-            for expected in &workload.warm_gets {
-                let actual = engine.get(&expected.key).await?;
-                ensure!(
-                    actual.as_deref().map(Vec::as_slice) == Some(expected.value.as_slice()),
-                    "warm CereDB get mismatch"
-                );
-                get_entries += usize::from(actual.is_some());
-            }
-        }
-        OpenStore::Experimental(engine) => {
-            for expected in &workload.warm_gets {
-                let actual = engine.get(&expected.key).await?;
-                ensure!(
-                    actual.as_deref().map(Vec::as_slice) == Some(expected.value.as_slice()),
-                    "warm experimental get mismatch"
-                );
-                get_entries += usize::from(actual.is_some());
-            }
-        }
-        OpenStore::Rocks(engine) => {
-            for expected in &workload.warm_gets {
-                let actual = engine.get(&expected.key)?;
-                ensure!(
-                    actual.as_deref() == Some(expected.value.as_slice()),
-                    "warm RocksDB get mismatch"
-                );
-                get_entries += usize::from(actual.is_some());
-            }
-        }
+async fn warm_gets_cere<E: AsyncKVEngine>(
+    engine: &E,
+    warm_gets: &[ExpectedEntry],
+    label: &str,
+) -> Result<usize> {
+    let mut entries = 0;
+    for expected in warm_gets {
+        let actual = engine.get(&expected.key).await?;
+        ensure!(
+            actual.as_deref().map(Vec::as_slice) == Some(expected.value.as_slice()),
+            "warm {label} get mismatch"
+        );
+        entries += usize::from(actual.is_some());
     }
-    let get_ns = elapsed_ns(get_started.elapsed());
-    let scan_started = Instant::now();
-    if let (Some(first), Some(last)) = (
-        workload.warm_scan_rows.first(),
-        workload.warm_scan_rows.last(),
-    ) {
+    Ok(entries)
+}
+
+async fn warm_reads(store: &OpenStore, workload: &Workload) -> Result<TimedWarmReads> {
+    let (get_entries, get_ns) = time_async_ns(async {
+        match store {
+            OpenStore::Kv2(engine) => warm_gets_cere(engine, &workload.warm_gets, "CereDB").await,
+            OpenStore::Experimental(engine) => {
+                warm_gets_cere(engine, &workload.warm_gets, "experimental").await
+            }
+            OpenStore::Rocks(engine) => {
+                let mut entries = 0;
+                for expected in &workload.warm_gets {
+                    let actual = engine.get(&expected.key)?;
+                    ensure!(
+                        actual.as_deref() == Some(expected.value.as_slice()),
+                        "warm RocksDB get mismatch"
+                    );
+                    entries += usize::from(actual.is_some());
+                }
+                Ok(entries)
+            }
+        }
+    })
+    .await?;
+    let (scan_entries, scan_ns) = time_async_ns(async {
+        let Some((first, last)) = workload
+            .warm_scan_rows
+            .first()
+            .zip(workload.warm_scan_rows.last())
+        else {
+            return Ok(0);
+        };
         let rows = match store {
             OpenStore::Kv2(engine) => engine.scan(first.0.clone()..=last.0.clone()).await?,
             OpenStore::Experimental(engine) => {
@@ -1223,9 +1214,9 @@ async fn warm_reads(store: &OpenStore, workload: &Workload) -> Result<TimedWarmR
             )?,
         };
         ensure!(rows == workload.warm_scan_rows, "warm scan mismatch");
-        scan_entries = rows.len();
-    }
-    let scan_ns = elapsed_ns(scan_started.elapsed());
+        Ok(rows.len())
+    })
+    .await?;
     Ok(TimedWarmReads {
         counts: WarmReads {
             get_calls: workload.warm_gets.len(),
@@ -1376,6 +1367,14 @@ fn classify_file(root: &Path, path: &Path) -> Result<&'static str> {
 fn is_rocks_wal_file(name: &str) -> bool {
     name.strip_suffix(".log")
         .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+async fn time_async_ns<T, Fut: std::future::Future<Output = Result<T>>>(
+    fut: Fut,
+) -> Result<(T, u64)> {
+    let started = Instant::now();
+    let value = fut.await?;
+    Ok((value, elapsed_ns(started.elapsed())))
 }
 
 fn elapsed_ns(duration: Duration) -> u64 {
