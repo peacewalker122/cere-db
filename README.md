@@ -1,192 +1,98 @@
 # CereDB
 
-CereDB is an experimental embedded key-value store written in Rust. Single-node mode persists data with a write-ahead log (WAL) and SSTables. Optional Raft mode adds multi-node replication. Optional SQL mode adds a PostgreSQL-dialect SQL engine backed by either a Column Family LSM (default) or one paged B-tree file per partition. The project includes a command-line REPL for trying each mode.
+CereDB is an experimental embedded storage engine and SQL database written in Rust. It is a playground for comparing storage engine designs—log-structured merge trees (LSM), WAL-indexed value logs, paged B-trees, and Raft-replicated state machines—inside one repository with a shared CLI REPL and optional TCP server.
 
-## Install and run
+> **Note:** CereDB is experimental and not production-hardened. This README is a high-level map of what exists today rather than a benchmark dump.
 
-Install a Rust toolchain with Rust 2024 edition support, then run:
+## What CereDB is (high level)
+
+```text
+                CLI REPL  or  Multi-client TCP server (--server-mode)
+                                    │
+            ┌───────────────────────┴───────────────────────┐
+            ▼                                               ▼
+       Key-Value (+ FTS)                                SQL mode
+   (SET / GET / DELETE / BATCH,                     (--sql-mode, PostgreSQL
+    DOC / FTS on standalone)                         dialect via sqlparser)
+            │                                               │
+   ┌────────┼────────┐                         ┌────────────┼────────────┐
+   ▼        ▼        ▼                         ▼            ▼            ▼
+Exp. WAL   KV2    RaftKV2                   cf-lsm        btree     RaftSqlDB
+(default) (legacy) (--raft-mode)           (default)   (--sql-backend  (--raft-mode)
+                                                         btree)
+```
+
+Every mode runs over its own isolated, mutually exclusive on-disk format. There is no automatic migration between engines, and opening an unknown or mixed directory fails before initialization.
+
+| Mode | Use it when you want… |
+|---|---|
+| **Key-Value (standalone)** | Embedded KV (`SET`/`GET`/`DELETE`/`BATCH`) plus exact-term/BM25 full-text search (`DOC`/`FTS`). New directories use `ExperimentalEngine`; existing `KV2` roots stay `KV2`. |
+| **Key-Value (Raft)** | Multi-node replicated KV via OpenRaft (`--raft-mode`). Raw KV only; no `BATCH` or FTS. |
+| **SQL (standalone)** | Partitioned PostgreSQL-dialect tables backed by either a **Column Family LSM** (`cf-lsm`, default) or **one 4 KiB paged B-tree file per partition** (`btree`). |
+| **SQL (Raft)** | Multi-node OpenRaft consensus over CF-LSM with a dedicated segmented Raft WAL, atomic `BEGIN`/`COMMIT`/`ROLLBACK` replication, snapshots, and follower forwarding. |
+
+## Engine comparison
+
+| Engine / Mode | How to open | Root marker | Storage model | Value & index layout | WAL / Durability | Replication | Supported APIs |
+|---|---|---|---|---|---|---|---|
+| **`ExperimentalEngine`** | Default CLI on empty dir | `EXPERIMENTAL-WAL-VALUES` | WAL-indexed value log + LSM | Values live in retained generation WAL; LSM stores 107-byte value references | Retained generation WAL; full replay on reopen; space reclaimed only by explicit `clean()` | Single-node | KV, atomic `BATCH`, FTS |
+| **`KV2`** | Existing KV2 dir, or `KV2::open` | *(none — WAL/SSTable/MANIFEST)* | Classic LSM-tree | Keys and values stored directly in memtable (`SkipMap`) and SSTables | WAL + manifest checkpoints; old WAL segments removed after checkpoint validation | Single-node | KV, atomic `BATCH`, FTS |
+| **`RaftKV2`** | `--raft-mode` (without `--sql-mode`) | `raft/` subdir + KV2 | Replicated KV2 | OpenRaft log store & state machine feeding `KV2`'s write path | Raft log + KV2 WAL | Multi-node (OpenRaft) | Raw KV only (no `BATCH`, no FTS) |
+| **`cf-lsm`** *(SQL default)* | `--sql-mode` (or `--sql-backend cf-lsm`) | `CEREDB-CF-LSM-V1` | Column Family LSM | Shared WAL & `MANIFEST`; isolated `sstable/cf-<id>/level-<n>/` per table/partition (reuses Block/Bloom/SparseIndex codecs) | Shared WAL; optional group commit, preallocated WAL, bg flush/compaction, block cache | Single-node | SQL, DDL/DML, partitioning, optional secondary indexes & binary batch |
+| **`btree`** | `--sql-mode --sql-backend btree` | `CEREDB-SQL-V1` | Slotted paged B-tree | `catalog.db` (`file_id = 0`) + one 4 KiB paged B-tree file per partition (`partitions/<id>.db`), CRC32 pages, overflow chains, in-file freelist | Shared Physical Full-Page-Image (FPI) redo WAL (`wal/sql.wal`) | Single-node | SQL, DDL/DML, partitioning, optional group commit |
+| **`RaftSqlDatabase`** | `--sql-mode --raft-mode` | `CEREDB-RAFT-SQL-V1` | Replicated CF-LSM | `raft-wal/` (`SegmentedRaftLogStore`), `state/` (CF-LSM), `raft-snapshots/` (CRC32 `RFSN` snapshots) | Segmented `RFWL` Raft WAL (`fsync` or `quorum-mem`); optional single-WAL mode skipping local CF-LSM WAL | Multi-node (OpenRaft 0.9.24) | SQL, multi-statement `BEGIN`/`COMMIT`/`ROLLBACK`, leader forwarding, linearizable or stale reads, optional secondary indexes & binary batch |
+
+### Key differences between the engines
+
+- **`ExperimentalEngine` vs `KV2` (KV engines):**
+  - `KV2` writes values inline into SSTables, so compaction rewrites values over time and reads go straight to the SSTable block.
+  - `ExperimentalEngine` keeps values in the retained WAL and only puts fixed-size 107-byte references in the LSM index. That avoids rewriting large values during LSM compaction, but adds overhead for small values, makes point reads re-read the whole referenced WAL transaction, replays the retained log on reopen, and requires an explicit stop-the-world `clean()` (not exposed in the CLI) to reclaim space.
+- **`cf-lsm` vs `btree` (SQL storage backends):**
+  - `cf-lsm` is append-heavy and writes sorted runs (SSTables) organized by Column Family ID (`cf-0` for catalog, one CF per table/partition). Dropping a partition drops its CF directory directly. Reads check memtable + SSTables (with optional Bloom filters, block cache, and secondary index range scans).
+  - `btree` updates 4 KiB slotted pages in place across one file per partition, backed by a Physical Full-Page-Image redo WAL so torn pages recover cleanly. Point reads and ordered scans traverse a B-tree directly without compaction, at the cost of in-place page splits, overflow chains, and freelist management.
+- **`RaftKV2` vs `RaftSqlDatabase` (replicated modes):**
+  - `RaftKV2` is the older KV-only OpenRaft wrapper around `KV2`.
+  - `RaftSqlDatabase` pairs a generic `SegmentedRaftLogStore` (`RFWL` segments with torn-tail recovery and optional preallocation) with `cf-lsm`, replicating SQL DDL/DML and `BEGIN`/`COMMIT`/`ROLLBACK` transactions as single Raft log entries with real `RFSN` snapshots and transparent follower-to-leader HTTP forwarding.
+- **Root isolation:** `KV2`, `ExperimentalEngine`, `CEREDB-CF-LSM-V1`, `CEREDB-SQL-V1`, and `CEREDB-RAFT-SQL-V1` are mutually exclusive. Every SQL and Raft config fails closed (`enabled: false` by default) in the library API before touching disk.
+
+## Quick start
+
+Requires a Rust toolchain supporting the 2024 edition (and `protobuf-compiler` in minimal CI containers).
 
 ```bash
 git clone https://github.com/peacewalker122/cere-db.git
 cd cere-db
+
+# Standalone KV + FTS REPL (opens ExperimentalEngine for a new dir)
 cargo run -- --data-dir ./data
-```
 
-Cargo builds the project and starts the REPL. The `./data` directory stores database files.
-
-## Use
-
-Enter commands at the prompt:
-
-```text
-SET greeting "hello world"
-GET greeting
-DELETE greeting
-BATCH SET greeting "hello again" SET visits 1 DELETE obsolete
-EXIT
-```
-
-`BATCH` accepts a sequence of `SET <key> <value>` and `DELETE <key>` operations
-on one line. Quote keys or values containing whitespace. The full line is
-validated before execution, then submitted as one engine batch; it is not
-implemented as sequential CLI writes. KV2 applies batches atomically and
-durably, preserving operation order (the final operation for a repeated key
-wins). Backends without batch support, including the current Raft backend,
-return an explicit unsupported-operation error rather than falling back to
-individual writes.
-
-Raft mode is available with `--raft-mode`. See `cargo run -- --help` for CLI options. Raft support is experimental and not production-hardened.
-
-## Full-text search
-
-Single-node CLI mode also supports explicit document indexing:
-
-```text
-DOC PUT article-1 "Rust stores text as UTF-8 bytes"
-DOC GET article-1
-FTS AND "rust text"
-FTS OR "utf-8 bytes"
-FTS RANK AND "rust text"
-FTS RANK OR "utf-8 bytes"
-DOC DELETE article-1
-```
-
-Document IDs are non-empty. Text is tokenized into Unicode alphanumeric terms,
-lowercased, and deduplicated; Boolean search uses exact AND or OR term matching,
-orders results by document ID, and returns at most 100 documents per command.
-Ranked search uses the same query normalization and AND/OR matching, with
-positive BM25 IDF and defaults `k1=1.2`, `b=0.75`. It materializes and scores
-all matching candidates, sorts by descending score with ascending document ID
-ties, then applies the 100-result CLI limit; it does not use WAND or top-k
-pruning and makes no performance promises. Documents must contain valid UTF-8
-for indexing. `SET`, `GET`, `DELETE`, and `BATCH` remain
-raw key-value operations and do not update the search index automatically.
-
-The search index and documents persist in a reserved, versioned key namespace
-inside the same database and are updated atomically by document commands. Do
-not use that reserved namespace for raw keys. The index is managed by one open
-`FtsIndex` at a time; separate independently opened writers to the same database
-are not coordinated. The current CLI's Raft backend supports raw key-value
-commands but reports document and search commands as unsupported.
-
-`AsyncKVEngine::await_pending_writes` is the completion barrier used by FTS
-before loading or querying persisted index state. Implementations must wait for
-all writes admitted before the barrier to finish publishing their running
-state, or return an error when they cannot guarantee that. The default is
-unsupported, so custom engines used with `FtsIndex` must implement the barrier;
-it does not prevent writes admitted after the barrier from racing.
-
-The public `FtsIndex::put_documents` method indexes a document batch atomically
-in one format-2 write batch. It accepts at most 256 documents, 4 MiB of input
-document bytes, 8 MiB of encoded mutations, and 16,384 mutations. All input
-must be valid UTF-8; repeated document IDs use the final occurrence in the
-batch. The method returns only after the underlying batch's durable completion,
-so a successful return is the acknowledgment for the whole batch. Cancellation
-before that acknowledgment does not establish whether the write committed;
-callers that need certainty should reopen/read the affected IDs rather than
-assuming cancellation rolled it back. Larger logical imports should be split
-into multiple calls and are therefore not atomic as one whole import.
-
-Use document batches when one caller has a set of FTS documents to index:
-tokenization and index-state updates are prepared for the batch before one
-atomic storage write. Group commit instead benefits overlapping independent
-durable writer calls by coordinating their WAL synchronization; sequential FTS
-batching and concurrent writer group commit are different workload shapes.
-Neither guarantees a performance improvement. Raw `SET`/`BATCH` key-value
-operations still do not update the FTS index; use `DOC PUT` or the FTS library
-API for searchable documents.
-
-This is exact-term retrieval, not phrase search or a full GIN-compatible
-implementation: it has no stemming, stop-word processing, or compatibility
-with PostgreSQL GIN. Corpus statistics are updated in the same atomic batch as
-document/index records. The FTS format change requires rebuilding existing
-indexes before opening them; there is no automatic migration or data deletion.
-The library API allows search limits up to 1000; posting scans and ranked
-candidate materialization are not bounded by the result limit.
-
-## Experimental WAL value storage
-
-New standalone CLI databases use `ExperimentalEngine` by default. Existing KV2 roots keep
-their format and records without conversion; unknown or mixed roots are rejected before
-initialization. This CLI default does not change the `KV2` library API, and `--raft-mode`
-continues to use `RaftKV2`, which does not support this format.
-
-`ExperimentalEngine` is a format-incompatible alternative that keeps values in
-the retained WAL and stores fixed-size value references in the LSM index. It is
-single-node, has no Raft support, retains the full committed generation log (so reopen
-replays it), and reclaims space only through an explicit full-rewrite `clean()` whose
-stop-the-world pause, peak space, and rewrite bytes are part of its cost. The CLI does not
-run `clean()` automatically and has no clean command. Existing `KV2` data cannot be opened
-by it, and there is no migration.
-
-A 107-byte reference per live record is pure overhead and is larger than a 64-byte value,
-so small values can look worse. A point read re-reads and validates the whole referenced
-WAL transaction, so read cost scales with transaction bytes rather than value bytes. Any
-ingest or space benefit is a workload-dependent hypothesis, not a promise. See
-[experimental WAL value storage](docs/experimental-wal-storage.md) for the format, timing
-contract, matched comparison harness, and limitations.
-
-The comparison harness needs a fresh run directory (absent or empty) and never deletes or
-reuses existing paths:
-
-```bash
-cargo build --example experimental_compare
-./target/debug/examples/experimental_compare --pilot \
-  --data-dir target/bench-data/pilot-$(date +%s)
-```
-
-## SQL mode (Column Family LSM or paged B-trees)
-
-SQL mode is opt-in and runs in its own isolated storage format:
-
-```bash
+# Standalone SQL REPL (defaults to cf-lsm; pass --sql-backend btree for paged B-trees)
 cargo run -- --sql-mode --data-dir ./sql-data
-cargo run -- --sql-mode --sql-backend cf-lsm --data-dir ./sql-lsm-data
 cargo run -- --sql-mode --sql-backend btree --data-dir ./sql-btree-data
+
+# Multi-client TCP server over SQL mode (default bind: 127.0.0.1:6380)
+cargo run -- --sql-mode --server-mode --server-bind 127.0.0.1:6380 --data-dir ./sql-data
 ```
 
-`--sql-mode` runs standalone SQL or combines with `--raft-mode` for distributed Raft SQL consensus (see below). `--sql-backend` selects `cf-lsm` (default) or `btree`. The library API (`SqlDatabase::open(path, SqlConfig::column_family_lsm())` or `SqlConfig::paged_btree()`) fails closed when `SqlConfig::default()` (`enabled: false`) is passed, before touching disk.
+See `cargo run -- --help` for the full flag list. Note that `src/main.rs` prints configuration errors and exits with code `0` on invalid flag combinations.
 
-Each backend uses its own root marker and exclusive `LOCK` file, and all four roots (`KV2`, `ExperimentalEngine`, `CEREDB-CF-LSM-V1`, `CEREDB-SQL-V1`) are mutually exclusive:
+## SQL mode
 
-- **`cf-lsm` (`CEREDB-CF-LSM-V1`, default):** dedicated Column Family LSM reusing CereDB's `Block`/`BloomFilter`/`SparseIndex`/`SSTableFooter` codecs, with a shared WAL and `MANIFEST` and isolated `sstable/cf-<id>/level-<n>/sstable-<file_id>.dat` directories per partition (so `DROP PARTITION` removes its CF directory directly and cold CFs are flushed when reclaiming retained WAL segments).
-- **`btree` (`CEREDB-SQL-V1`):** `catalog.db` (`file_id = 0`) plus one 4 KiB slotted paged B-tree file per partition (`partitions/<file_id>.db`) with per-page CRC32 checksums, overflow page chains, an in-file freelist, and a shared Physical Full-Page-Image redo WAL (`wal/sql.wal`).
+SQL mode is opt-in (`--sql-mode` in the CLI, or `SqlDatabase::open(path, SqlConfig::column_family_lsm())` / `SqlConfig::paged_btree()` in Rust). It parses SQL using `sqlparser` with `PostgreSqlDialect`.
 
-```text
-<cf-lsm-dir>/
-  CEREDB-CF-LSM-V1
-  LOCK
-  MANIFEST
-  wal/
-    00000000000000000000.log
-  sstable/
-    cf-00000000000000000000/   # catalog CF
-      level-0/sstable-....dat
-    cf-00000000000000000001/   # partition or unpartitioned table CF
-      level-0/sstable-....dat
-      level-1/sstable-....dat
-```
-
-```text
-<btree-dir>/
-  CEREDB-SQL-V1
-  LOCK
-  catalog.db                  # file_id = 0 (schemas, schema_version, partitions, next file_id)
-  wal/
-    sql.wal                   # shared Physical Full-Page-Image redo WAL
-  partitions/
-    00000000000000000001.db   # one 4 KiB slotted paged B-tree file per partition or unpartitioned table
-    00000000000000000002.db
-```
-
-In both backends, every DDL and DML statement is committed atomically via the shared WAL; uncommitted torn tails stop recovery cleanly while corrupt frames preceding a later valid commit fail closed.
-
-SQL parsing uses `sqlparser` with `PostgreSqlDialect`:
+### Example session
 
 ```sql
-CREATE TABLE orders (id BIGINT NOT NULL, region TEXT NOT NULL, note TEXT, PRIMARY KEY (id, region)) PARTITION BY RANGE (id);
+CREATE TABLE orders (
+    id BIGINT NOT NULL,
+    region TEXT NOT NULL,
+    note TEXT,
+    PRIMARY KEY (id, region)
+) PARTITION BY RANGE (id);
+
 CREATE TABLE orders_2026 PARTITION OF orders FOR VALUES FROM (0) TO (1000);
 CREATE TABLE orders_default PARTITION OF orders DEFAULT;
+
 INSERT INTO orders VALUES (42, 'us', 'first');
 EXPLAIN SELECT id, note FROM orders WHERE id = 42 AND region = 'us';
 SELECT id, note FROM orders WHERE id BETWEEN 0 AND 999 ORDER BY id DESC LIMIT 10;
@@ -195,154 +101,127 @@ DELETE FROM orders WHERE id = 1500;
 DROP TABLE orders CASCADE;
 ```
 
-Supported types are `INT`, `BIGINT`, `DOUBLE`, `BOOLEAN`, `TEXT`, `BLOB`/`BYTEA`, and `TIMESTAMP` (stored as UTC microseconds since epoch). Both unpartitioned tables (1 file) and single-column `NOT NULL` `RANGE` or `LIST` partitioned tables (plus optional `DEFAULT`) are supported. `PRIMARY KEY` is required and must include the partition key (`DOUBLE` is disallowed in primary and partition keys). Direct `SELECT` works on child partitions while writes go through the parent table; adding a new partition is rejected if `DEFAULT` already holds matching rows; `UPDATE` moving a row across partitions executes atomically via the shared WAL.
+### What is supported
 
-Current limits: single-writer / concurrent-reader OS-locked access, native filesystem only (not yet ported to WASM), literal-only `UPDATE SET` assignments, no joins, subqueries, aggregates, secondary indexes, `ALTER TABLE`, or `VACUUM`. `src/main.rs` prints an error and returns exit code `0` on invalid flag combinations, matching existing CLI behavior.
+- **Types:** `INT`, `BIGINT`, `DOUBLE`, `BOOLEAN`, `TEXT`, `BLOB`/`BYTEA`, and `TIMESTAMP` (stored as UTC microseconds since epoch).
+- **Tables & partitioning:** unpartitioned tables (1 CF or 1 `.db` file), or single-column `NOT NULL` `RANGE` / `LIST` partitioned tables with an optional `DEFAULT` partition. `PRIMARY KEY` is required and must include the partition key (`DOUBLE` is disallowed in primary and partition keys).
+- **Atomicity:** every DDL and DML statement commits atomically via the shared WAL. Cross-partition `UPDATE` moves execute atomically in a single commit. Uncommitted torn tails stop recovery cleanly; corrupt frames before a later valid commit fail closed.
+- **Queries & plans:** direct `SELECT` works on child partitions; writes go through the parent table. `EXPLAIN` shows partition pruning and scan access. Adding a partition fails if `DEFAULT` already holds matching rows.
+- **Distributed Raft SQL:** combine `--sql-mode --raft-mode` for 3+ node OpenRaft consensus. Multi-statement `BEGIN`/`COMMIT`/`ROLLBACK` sessions execute as one Raft log entry (and TCP server sessions clear uncommitted buffers on `ROLLBACK`, `EXIT`, or disconnect). Reads are linearizable (`ReadIndex`) by default; `--sql-read-local` opts into local follower reads.
+- **Sharded Multi-Raft (library API):** `MultiRaftCluster` / `MultiRaftConfig` (`src/sql/multi_raft/mod.rs`) runs multiple independent OpenRaft groups across logical nodes with staggered preferred leaders.
 
-## Multi-client server & SQL group commit
+### On-disk layouts
 
-All flags below are opt-in (fail-closed `enabled: false` by default):
-
-```bash
-cargo run -- --sql-mode --sql-group-commit --sql-bg-maintenance --sql-wal-prealloc --sql-group-commit-delay-us 500 --server-mode --server-bind 127.0.0.1:6380 --data-dir ./sql-data
-cargo run -- --server-mode --server-bind 127.0.0.1:6380 --server-max-clients 128 --data-dir ./data
-cargo run -- --raft-mode --server-mode --server-bind 127.0.0.1:6380 --data-dir ./raft-data
+```text
+cf-lsm (CEREDB-CF-LSM-V1)                  btree (CEREDB-SQL-V1)
+├── CEREDB-CF-LSM-V1                       ├── CEREDB-SQL-V1
+├── LOCK                                   ├── LOCK
+├── MANIFEST                               ├── catalog.db                 # file_id = 0
+├── wal/00000000000000000000.log           ├── wal/sql.wal                # shared FPI redo WAL
+└── sstable/                               └── partitions/
+    ├── cf-00000000000000000000/ (catalog)     ├── 00000000000000000001.db
+    └── cf-00000000000000000001/ (table)       └── 00000000000000000002.db
+        ├── level-0/sstable-....dat
+        └── level-1/sstable-....dat
 ```
 
-`src/server/` provides plug-and-play abstractions shared across `SqlEntrypoint` and `KvEntrypoint` (`ExperimentalEngine+FTS`, `KV2+FTS`, `RaftKV2`):
-
-- `TaskSpawner` (`TokioSpawner` for production, `DeterministicSpawner` for single-threaded schedule-driven tests).
-- `ClientTransport` (`TcpTransport` bounded line-request / length-prefixed `<STATUS> <bytes>\n<payload>\n` response framing, and `InProcessTransport`).
-- `MultiClientServer` spawning one task per accepted client up to `max_clients`, with graceful shutdown and `ServerMetricsSnapshot`.
-- `GroupCommitConfig` (`--sql-group-commit`, optional `--sql-group-commit-delay-us` coalescing window): FIFO SQL write admission that coalesces concurrent DML into one shared WAL commit/sync (with DDL barriers and per-statement constraint isolation).
-- CF-LSM `BackgroundMaintenanceConfig` (`--sql-bg-maintenance`) and `WalPreallocateConfig` (`--sql-wal-prealloc`): opt-in frozen-memtable background flush/compaction worker and persistent zero-filled preallocated WAL segments using `sync_data()`. Default `CfLsmConfig` thresholds are 16 MiB memtable/SSTable/WAL segments (`max_level0_files: 4`, `level_base_bytes: 64 MiB`, `max_retained_wal_segments: 4`).
-
-## Outbox replay benchmark (NVMe `btrfs` vs PostgreSQL 17)
-
-```bash
-cargo build --release --example outbox_replay
-./target/release/examples/outbox_replay --backend cf-lsm --optimized --via-tcp --work-dir target/outbox-bench-tmp
+```text
+raft-sql (CEREDB-RAFT-SQL-V1)
+├── CEREDB-RAFT-SQL-V1
+├── raft-wal/          # SegmentedRaftLogStore (META + RFWL .rlog segments)
+├── state/             # CF-LSM state machine (catalog + table/partition CFs)
+└── raft-snapshots/    # CRC32-checked RFSN snapshots
 ```
 
-On NVMe `btrfs` (`i5-1135G7`, exact PG17 scale — keep `--work-dir` off `tmpfs` `/tmp`):
+### Current limits
 
-| Variant | `partitioned_cycle` (1c, 3k) | `partitioned_write` (8c, 16k, 12.8 KB) | `partitioned_write_small` (8c, 16k, `{}`) | `consumer_end_to_end` (5×500) |
-|---|---:|---:|---:|---:|
-| PostgreSQL 17 (Podman `btrfs`) | 137.24 TPS | 582.18 TPS | 543.53 TPS | 27,078 eps |
-| CF-LSM Direct (1 MiB) | 121.79 TPS | 115.71 TPS (p99 349.4 ms) | 158.69 TPS (p99 396.7 ms) | 31,496 eps |
-| CF-LSM +GC +TCP (1 MiB) | 135.26 TPS | 285.70 TPS (p99 279.5 ms) | 559.64 TPS (p99 19.5 ms) | 25,993 eps |
-| CF-LSM +`bg_maint` +`wal_prealloc` (`delay_us=0`) +TCP | 135.78 TPS | 532.96 TPS (p99 30.7 ms) | 562.61 TPS (p99 19.6 ms) | 28,698 eps |
-| CF-LSM +`--optimized` (`delay_us=500`) +TCP | 88.39 TPS | 794.43 TPS (p99 21.4 ms, avg_b 8.00) | 887.59 TPS (p99 12.4 ms, avg_b 8.00) | 21,164 eps |
+- Single-writer / concurrent-reader OS-locked access (`LOCK` file); native filesystem only (no WASM build).
+- No joins, subqueries, aggregates, `ALTER TABLE`, or `VACUUM`.
+- `UPDATE SET` accepts literal assignments only.
+- Secondary indexes (`CREATE INDEX` / `DROP INDEX`) are opt-in via `--sql-secondary-indexes`.
 
-## Distributed Raft SQL & pluggable Raft WAL
+## Key-Value mode & full-text search
 
-Both `RaftWalConfig` (`src/storage/raft_wal/mod.rs`) and `RaftSqlConfig` (`src/sql/raft/`) fail closed (`enabled: false` by default).
+Standalone KV mode supports raw key-value commands and explicit document indexing in the same database:
 
-- `SegmentedRaftLogStore<C>` implements OpenRaft 0.9.24 `RaftLogStorage<C>` generically for any `C: RaftTypeConfig<NodeId = u64>` (plugged into `SqlRaftTypeConfig` and compatible with `ceredb::storage::raft::types::TypeConfig`). Persists CRC32-checked `META` (atomic tmp -> `sync_all` -> rename -> dir sync) and segmented `RFWL` `.rlog` files with inclusive `truncate`/`purge`, optional zero-fill preallocation + `sync_data()`, torn-tail recovery, and fail-closed mid-log corruption detection.
-- `RaftSqlDatabase` runs OpenRaft consensus over CF-LSM (`<root>/CEREDB-RAFT-SQL-V1`, `<root>/raft-wal/`, `<root>/state/`, `<root>/raft-snapshots/`):
-  - Multi-statement `BEGIN`/`COMMIT`/`ROLLBACK` transactions execute as ONE Raft log entry, persisting `b"raft:state"` atomically in the same CF-LSM transaction (and rolling back SQL mutations on conflict while advancing `b"raft:state"`).
-  - Optional `--sql-group-commit` + `--sql-group-commit-delay-us` coalesces concurrent single-statement DML writes into one `IndependentBatch` Raft proposal.
-  - Transparent follower-to-leader HTTP forwarding (`POST /raft/sql/forward`, 64 MiB body limit) for writes and linearizable `ReadIndex` reads (`ensure_linearizable`) by default; `--sql-read-local` opts into local follower reads.
-  - Real CRC32-checked `RFSN` snapshots (`build_snapshot`/`install_snapshot`/`get_current_snapshot`) catch up lagging or restarted nodes after log purge.
-- `RaftSqlEntrypoint` and `SqlEntrypoint` buffer per-client `BEGIN`/`COMMIT`/`ROLLBACK` sessions in `MultiClientServer` and clear uncommitted buffers on `ROLLBACK`, `EXIT`/`QUIT`, or abrupt disconnect (`ClientEntrypoint::on_disconnect`).
+```text
+SET greeting "hello world"
+GET greeting
+DELETE greeting
+BATCH SET greeting "hello again" SET visits 1 DELETE obsolete
 
-```bash
-cargo run -- --sql-mode --raft-mode --raft-init --raft-node-id 1 --raft-http-bind 127.0.0.1:21001 --raft-peers "2:127.0.0.1:21002,3:127.0.0.1:21003" --sql-group-commit --sql-bg-maintenance --sql-wal-prealloc --sql-group-commit-delay-us 500 --sql-secondary-indexes --sql-binary-batch --raft-single-wal --raft-durability fsync --server-mode --server-bind 127.0.0.1:6380 --data-dir ./raft-sql-1
+DOC PUT article-1 "Rust stores text as UTF-8 bytes"
+DOC GET article-1
+FTS AND "rust text"
+FTS OR "utf-8 bytes"
+FTS RANK AND "rust text"
+DOC DELETE article-1
+EXIT
 ```
 
-Opt-in outbox/streaming flags (all default fail-closed: `false` / `fsync`):
+- `BATCH` submits all operations on the line as one atomic, durable engine batch (last op wins for repeated keys). Backends without batch support (including `RaftKV2`) return an explicit error instead of falling back.
+- `DOC`/`FTS` tokenize valid UTF-8 into lowercased Unicode alphanumeric terms inside a reserved versioned key namespace. Exact-term AND/OR matching and BM25 ranking (`k1=1.2`, `b=0.75`) are supported; there is no stemming, stop-word removal, or phrase search. Raw `SET`/`BATCH` writes do not update the FTS index.
+- `FtsIndex::put_documents` batches up to 256 docs / 4 MiB input / 8 MiB encoded mutations / 16,384 mutations atomically, and requires `AsyncKVEngine::await_pending_writes`. Only one open `FtsIndex` per database is supported.
 
-- `--sql-secondary-indexes` (`SecondaryIndexConfig`): `CREATE INDEX` / `DROP INDEX` with per-partition index files, `IndexScan` keyset cursor planning, and `O(log N + LIMIT)` bounded LSM range scans (`SstableRangeIter` + `scan_range_limit`).
-- `--sql-binary-batch` (`BinaryBatchConfig`): zero-SQL-parse `BinaryAppendBatch` / `BinaryIndexFetch` API with cross-partition k-way merge and Raft forwarding/coalescing.
-- `--raft-single-wal` (`SingleWalApplyConfig` / `ExternalWalConfig`): runs CF-LSM without a second local WAL; writes stay in memory until atomic multi-CF `checkpoint_all_cfs` (DDL, membership, memtable threshold, snapshot, or shutdown).
-- `--raft-durability fsync|quorum-mem` (`DurabilityMode`): strict per-batch `fdatasync` (`fsync`, default) or OS page-cache quorum replication (`quorum-mem`, matching Kafka `acks=all`; metadata/votes/segment creation remain `sync_all()`).
-- `MultiRaftCluster` / `MultiRaftConfig` (`src/sql/multi_raft/mod.rs`): runs `shard_count` independent OpenRaft groups across `replication_factor` logical nodes with staggered preferred leaders and per-node kill/restart failover.
+## Multi-client server & opt-in flags
 
-Run the 100k-row indexed polling and Multi-Raft benchmark:
+All performance, indexing, and server features are opt-in and default to fail-closed (`enabled: false` / `fsync`):
+
+| Flag | Scope | What it enables |
+|---|---|---|
+| `--server-mode` | All modes | TCP server (`--server-bind`, default `127.0.0.1:6380`, `--server-max-clients`, default `128`) using bounded line-request / length-prefixed response framing. Built on pluggable `TaskSpawner` and `ClientTransport` traits in `src/server/`. |
+| `--sql-group-commit` | SQL / Raft SQL | Coalesces concurrent DML writes into a single shared WAL commit (or Raft proposal) with DDL barriers and per-statement error isolation. |
+| `--sql-group-commit-delay-us <N>` | SQL / Raft SQL | Optional coalescing delay window in microseconds (requires `--sql-group-commit`). |
+| `--sql-bg-maintenance` | CF-LSM | Background frozen-memtable flush and compaction worker. |
+| `--sql-wal-prealloc` | CF-LSM / Raft WAL | Zero-filled preallocated WAL segments using `sync_data()`. |
+| `--sql-block-cache` | CF-LSM | Block cache (`--sql-block-cache-mb`, default `256`, or `--sql-block-cache-auto`). |
+| `--sql-secondary-indexes` | SQL / Raft SQL | `CREATE INDEX` / `DROP INDEX` with per-partition index files and bounded range scans. |
+| `--sql-binary-batch` | SQL / Raft SQL | Zero-SQL-parse `BinaryAppendBatch` / `BinaryIndexFetch` API with cross-partition k-way merge. |
+| `--sql-read-local` | Raft SQL | Opt into local (potentially stale) follower reads instead of linearizable `ReadIndex`. |
+| `--raft-single-wal` | Raft SQL | Skip the local CF-LSM WAL and rely on the Raft WAL + atomic multi-CF checkpoints. |
+| `--raft-async-checkpoint` | Raft SQL | Asynchronous checkpointing (requires `--raft-single-wal`). |
+| `--raft-binary-rpc` | Raft SQL | Binary TCP framing for inter-node Raft RPCs. |
+| `--raft-durability fsync\|quorum-mem` | Raft SQL | Strict per-batch `fdatasync` (`fsync`, default) or OS page-cache quorum replication (`quorum-mem`). Metadata, votes, and segment creation stay `sync_all()`. |
+
+Example 3-node Raft SQL launch (node 1):
 
 ```bash
-cargo build --release --example kafka_outbox_bench
-./target/release/examples/kafka_outbox_bench --work-dir target/kafka-bench-tmp
+cargo run -- \
+  --sql-mode --raft-mode --raft-init \
+  --raft-node-id 1 \
+  --raft-http-bind 127.0.0.1:21001 \
+  --raft-peers "2:127.0.0.1:21002,3:127.0.0.1:21003" \
+  --server-mode --server-bind 127.0.0.1:6380 \
+  --data-dir ./raft-sql-1
 ```
 
-On NVMe `btrfs` (`i5-1135G7`, all replicas on one drive, 100k rows / 50 polls × `LIMIT 100`):
-
-| Poll Mode | Avg | p99 | Events/sec |
-|---|---:|---:|---:|
-| `sql_full_scan` (no index) | 109.183 ms | 158.551 ms | 910 |
-| `sql_index_scan` (`(shard_key, txid, id)`) | 0.114 ms | 0.210 ms | 850,302 |
-| `binary_index_fetch` (no SQL parse) | 0.073 ms | 0.090 ms | 1,283,500 |
-
-Replicated 8-client writes on NVMe `btrfs` (vs single-node PG17 Podman `btrfs`: `543.53 TPS` small / `582.18 TPS` large):
-
-| Variant | Msgs/sec | MB/s | Avg | p99 |
-|---|---:|---:|---:|---:|
-| 1-raft single-wal `fsync` small `1r` | 813 | 0.00 | 9.84 ms | 24.45 ms |
-| 1-raft single-wal `fsync` 12.8 KB `1r` | 723 | 8.84 | 11.04 ms | 20.07 ms |
-| 1-raft single-wal `quorum-mem` small `1r` | 3,062 | 0.01 | 2.61 ms | 5.79 ms |
-| 4-raft single-wal `fsync` small `1r` | 643 | 0.00 | 12.43 ms | 18.61 ms |
-| 4-raft single-wal `quorum-mem` small `1r` | 3,786 | 0.01 | 2.10 ms | 4.40 ms |
-| 4-raft single-wal `quorum-mem` small `64r` | 154,582 | 0.29 | 3.24 ms | 5.72 ms |
-| 4-raft single-wal `quorum-mem` 12.8 KB `64r` | 6,720 | 82.11 | 71.43 ms | 784.01 ms |
-
-Run the live 3-node cluster walkthrough and durable 8-client NVMe `btrfs` benchmark:
+## Testing & verification
 
 ```bash
-cargo build --release --example raft_sql_cluster
-./target/release/examples/raft_sql_cluster --optimized --work-dir target/raft-bench-tmp --write-tx 4000 --write-small-tx 4000 --clients 8
+cargo test --lib
+cargo test --test integration
 ```
 
-On NVMe `btrfs` (all 3 nodes on one drive, `routing=leader`, `--optimized`, `avg_b 8.00`):
+Integration tests include property-based suites built with `hegeltest` covering differential models, crash/corruption recovery, partition pruning, root isolation, group commit, Raft log/cluster invariants, and secondary indexes:
 
-| Variant | `partitioned_write` (8c, 12.8 KB) | `partitioned_write_small` (8c, `{}`) |
-|---|---:|---:|
-| 3-node Raft SQL (`4000 tx`, `btrfs`) | 507.93 TPS (avg 15.72 ms, p99 46.7 ms) | 629.07 TPS (avg 12.71 ms, p99 18.8 ms) |
-| Single-node CF-LSM `--optimized` +TCP (`16000 tx`) | 794.43 TPS (avg 10.05 ms, p99 21.4 ms) | 887.59 TPS (avg 9.01 ms, p99 12.4 ms) |
-| PostgreSQL 17 Podman `btrfs` (`16000 tx`) | 582.18 TPS (avg 13.74 ms) | 543.53 TPS (avg 14.72 ms) |
-
-## Benchmark
-
-Run the public storage-module and end-to-end benchmarks with:
+- `tests/integration/properties.rs` (`KV2`, `ExperimentalEngine`, `FtsIndex`, CLI parser)
+- `tests/integration/sql_properties.rs` (paged B-tree, FPI WAL, SQL on `btree`)
+- `tests/integration/cf_lsm_properties.rs` (CF-LSM, prealloc WAL, bg maintenance, SQL on `cf-lsm`)
+- `tests/integration/multi_client_properties.rs` (TCP server, group commit, serializability)
+- `tests/integration/raft_sql_properties.rs` (`SegmentedRaftLogStore`, 3-node replication, snapshots, failover)
+- `tests/integration/secondary_index_properties.rs` (composite secondary indexes, binary batch, single-WAL durability)
 
 ```bash
-cargo bench --bench storage -- --run
-```
-
-See [benchmark workloads and measurement boundaries](benches/storage/README.md)
-for filtering, filesystem selection, checkpoint/recovery comparisons, and JSON
-results.
-
-## Property-based testing
-
-Integration tests include property-based suites built with `hegeltest`:
-
-- `tests/integration/properties.rs`: differential model checks for `KV2`, `ExperimentalEngine`, `FtsIndex`, and the CLI command parser.
-- `tests/integration/sql_properties.rs`: paged B-tree + overflow + freelist invariants, FPI WAL crash/corruption recovery, partitioned SQL differential model, and partition-pruning soundness with `EXPLAIN` (plus deterministic tests for the fail-closed flag, symmetric root isolation, `DEFAULT` conflict rejection, and `DROP TABLE ... CASCADE`).
-- `tests/integration/cf_lsm_properties.rs`: Column Family LSM multi-CF flush/compaction/tombstone/reopen model, CF-LSM WAL crash/corruption atomicity, preallocated WAL zero-tail & corruption invariants, background maintenance concurrent read/drop model, partitioned SQL differential model on `cf-lsm`, partition-pruning soundness + `EXPLAIN`, 4-way symmetric root isolation, `DROP TABLE ... CASCADE` CF directory removal, and cold-CF WAL reclamation.
-- `tests/integration/multi_client_properties.rs`: fail-closed `ServerConfig`/`GroupCommitConfig`/`CommitDelayConfig` defaults, deterministic single-threaded group-commit coalescing + error isolation + torn-tail recovery, Hegel schedule-driven serializability across `cf-lsm`/`btree` and `max_clients` cap checks on `KvEntrypoint(Experimental)`, and concurrent TCP multi-client SQL/KV tests (including `commit_delay` coalescing).
-- `tests/integration/raft_sql_properties.rs`: fail-closed `RaftSqlConfig`/`RaftWalConfig` defaults, Hegel differential `SegmentedRaftLogStore` model (inclusive `truncate`/`purge`, prealloc zero-tail, torn-tail, non-final corruption), 3-node atomic commit/rollback/forwarding/linearizable + `LocalStale` reads, follower snapshot catch-up + leader failover, Hegel 3-node replica convergence model, and end-to-end TCP `RaftSqlEntrypoint` `BEGIN`/`COMMIT`/`ROLLBACK` + disconnect cleanup.
-- `tests/integration/secondary_index_properties.rs`: fail-closed index/binary/single-WAL/durability flags, Hegel composite secondary index differential model across `INSERT`/`UPDATE`/cross-partition move/`DELETE`/partition churn/`Reopen`, Hegel `BinaryAppendBatch` + `BinaryIndexFetch` cross-partition pagination model, and 3-node single-WAL `Fsync`/`QuorumMemory` tests.
-
-```bash
-cargo test --test integration properties
-cargo test --test integration sql_properties
 cargo test --test integration cf_lsm_properties
-cargo test --test integration multi_client_properties
-cargo test --test integration raft_sql_properties
-cargo test --test integration secondary_index_properties
-HEGEL_TEST_CASES=200 cargo test --test integration cf_lsm_properties
-HEGEL_TEST_CASES=20 cargo test --test integration raft_sql_properties
-HEGEL_TEST_CASES=20 cargo test --test integration secondary_index_properties
+HEGEL_TEST_CASES=200 cargo test --test integration raft_sql_properties
 ```
 
-## Tombstone reclamation
+## Benchmarks & deeper docs
 
-Compaction removes a winning delete record when its key falls outside every SSTable range excluded from that merge. Overlapping ranges retain the tombstone, even if the other table might not contain that exact key. Reclamation runs during the existing compaction process; a lone source file does not trigger compaction.
+Benchmarks live outside this README so the overview stays readable:
 
-The output is synced before one checksummed manifest entry replaces all inputs together. A changed manifest aborts publication so concurrent flushes or compactions cannot invalidate the range check. Obsolete input files are deleted after publication. Interrupted cleanup can leave unregistered files; output creation skips occupied filenames.
-
-Checkpointing also authorizes WAL reclamation in KV2. After the SSTable and its directory are synced and registered in the manifest, the engine rotates the active WAL and records a trusted recovery checkpoint. On a later open, KV2 validates the complete contents of registered SSTables and every WAL segment at or after the checkpoint's replay floor before removing covered earlier segments. SSTable preflight currently reads each complete table into memory, so startup validation can temporarily require memory proportional to the largest table. Missing required files or invalid contents fail closed; failures deleting covered files are logged and retried at startup. A public flush or a foreign `WriteComponent` does not receive checkpoint ownership merely by writing or publishing a table. Only the engine's trusted checkpoint path can grant cleanup authority. Legacy manifest checkpoint metadata remains informational and does not grant deletion authority.
-
-The checkpoint's committed sequence is an application/MVCC sequence, while WAL record LSNs and segment IDs are physical recovery positions; they are not interchangeable. WAL space is bounded by checkpoint progress and the active/post-checkpoint history, not by a fixed-size ring. Segments are deleted only after they are covered; identifiers are not reused. Standalone WAL managers and the public raw WAL append API do not acquire KV2 checkpoint ownership, so rotating or appending through those APIs alone cannot authorize reclamation. The public `KV2::wal_manager()` handle originates from the engine-owned manager; the standalone `WALManager::new` constructor does not carry that authority.
-
-This reclamation is separate from SSTable tombstone compaction. The public database API has no retained historical snapshots. Manifest entries interrupted during append still fail closed on reopen; automatic manifest tail repair is not implemented. Databases written with the new compaction entry require a reader that supports that entry.
+- Storage module & end-to-end harness: `cargo bench --bench storage -- --run` — see [benches/storage/README.md](benches/storage/README.md).
+- Experimental WAL value storage format & matched comparison harness: [docs/experimental-wal-storage.md](docs/experimental-wal-storage.md).
+- Standalone comparison examples under `examples/`: `experimental_compare`, `outbox_replay`, `kafka_outbox_bench`, and `raft_sql_cluster`.
+- Interactive architecture / anatomy files (if generated locally): [docs/anatomy/](docs/anatomy/).
+- Paged B-tree notes: [docs/paged-btree-implementation-guide.md](docs/paged-btree-implementation-guide.md) and [docs/handling-large-data-in-btree.md](docs/handling-large-data-in-btree.md).
